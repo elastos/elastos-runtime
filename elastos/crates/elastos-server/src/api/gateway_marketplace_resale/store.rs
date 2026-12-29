@@ -128,6 +128,24 @@ pub(super) fn deci_percent_display(value: u64) -> String {
     }
 }
 
+pub(super) fn resale_rate_summary(price: &str, reseller_cut: u64, royalty_cut: u64) -> String {
+    let seller = deci_percent_display(reseller_cut);
+    let royalty = deci_percent_display(royalty_cut);
+    // Only prices below 1,000 base units can round a positive rate to zero.
+    // Larger uint256 values need no conversion for this display warning.
+    let small_price = price
+        .strip_prefix("0x")
+        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+    let warning = if reseller_cut > 0
+        && small_price.is_some_and(|units| u64::from(units) <= 999 / reseller_cut)
+    {
+        " Your share may round to zero."
+    } else {
+        ""
+    };
+    format!("Seller rate {seller}, royalties {royalty}.{warning}")
+}
+
 pub(super) fn copy_noun(qty_hex: &str) -> String {
     if qty_hex == "0x1" {
         "1 copy".to_string()
@@ -650,5 +668,26 @@ pub(super) fn map_chain_resale_failure(err: WalletChainProviderFailure) -> Respo
             "resale_unavailable",
             &message,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resale_rate_summary;
+
+    #[test]
+    fn resale_approval_warns_when_one_copy_can_round_to_zero() {
+        for (price, cut, warns) in [
+            ("0x1", 900, true),
+            ("0x2", 900, false),
+            ("0x3e7", 1, true),
+            ("0x3e8", 1, false),
+            ("0x1", 1000, false),
+            ("0x1", 0, false),
+            ("0x10000000000000000", 900, false),
+        ] {
+            let summary = resale_rate_summary(price, cut, 1000 - cut);
+            assert_eq!(summary.contains("round to zero"), warns, "{summary}");
+        }
     }
 }

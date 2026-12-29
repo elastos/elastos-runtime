@@ -68,7 +68,7 @@ import {
   shortContractAddress,
   validateResaleForm,
   withdrawAttemptStatusCopy,
-} from "./src/earnings-resale.js?v=marketplace-20261229b";
+} from "./src/earnings-resale.js?v=marketplace-20261229c";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -468,7 +468,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     reloadMyListings();
-    ensureMediaTabData();
+    // A Wallet decision can arrive while Marketplace is in the background.
+    ensureMediaTabData({ refreshEarnings: true });
   }
 
   function bindEvents() {
@@ -1730,6 +1731,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // The chrome each surface needs. Open link and Explore filters belong on Explore only.
   function syncMediaChrome(onMedia) {
+    if (!onMedia || state.mediaTab !== "earnings") {
+      state.earningsLoaded = false;
+      state.earningsError = null;
+    }
     const explore = onMedia && state.mediaTab === "explore";
     els.importForm.classList.toggle("hidden", !explore);
     els.importToggle?.classList.toggle("hidden", !explore);
@@ -1816,7 +1821,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   //
   // Asking is what raises an approval, so a surface nobody opens asks for
   // nothing.
-  function ensureMediaTabData() {
+  function ensureMediaTabData(options) {
     if (state.destination !== "media") {
       return;
     }
@@ -1827,7 +1832,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.mediaTab === "explore" && catalogStale && !state.catalogLoading) {
       loadCatalogItems({ retryOnce: true }).then(render);
     }
-    if (state.mediaTab === "earnings" && !state.earningsLoaded && !state.earningsLoading) {
+    if (state.mediaTab === "earnings" && !state.earningsLoading && !state.earningsBusyKey
+        && (options?.refreshEarnings || (!state.earningsLoaded && !state.earningsError))) {
       loadEarningsData().then(render);
     }
   }
@@ -2133,6 +2139,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     renderExploreSections();
   }
 
+  function withdrawalKey(operative, payToken) {
+    return `${String(operative || "").toLowerCase()}|${String(payToken || "").toLowerCase()}`;
+  }
+
+  function isPendingWalletResult(status) {
+    return ["awaiting_approval", "awaiting_chain_settlement", "awaiting_external_wallet_result"].includes(status);
+  }
+
   async function loadEarningsData({ afterWithdrawal = false } = {}) {
     // A refresh started before the withdrawal cannot settle its outcome.
     if (state.earningsLoading && !afterWithdrawal) return;
@@ -2150,6 +2164,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.earningsError = payload.message || "Earnings could not be loaded right now.";
         return;
       }
+      const hasCurrentAttempt = Array.isArray(payload.pending_attempts) && payload.pending_attempts.some(
+        attempt => withdrawalKey(attempt?.operative, attempt?.pay_token) === state.earningsBusyKey,
+      );
+      if (!afterWithdrawal || state.earningsData?.account !== payload.account || (hasCurrentAttempt && !state.earningsStatusError)) {
+        state.earningsStatusNote = "";
+        state.earningsStatusError = false;
+      }
       state.earningsData = payload;
       state.earningsLoaded = true;
     } catch {
@@ -2161,7 +2182,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   async function submitEarningsWithdraw(operative, payToken, title) {
-    const busyKey = `${String(operative || "").toLowerCase()}|${String(payToken || "").toLowerCase()}`;
+    const busyKey = withdrawalKey(operative, payToken);
     if (state.earningsBusyKey) return;
     state.earningsBusyKey = busyKey;
     state.earningsStatusNote = "";
@@ -2181,15 +2202,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.earningsStatusNote = `Withdrew ${payload.withdrawn_display || payload.symbol || "earnings"}.`;
         state.earningsStatusError = false;
         showToast(state.earningsStatusNote);
-      } else if (payload.status === "awaiting_approval") {
-        state.earningsStatusNote = `Approve withdrawal of ${payload.amount_display || payload.symbol || "earnings"} in Wallet or Inbox.`;
-        state.earningsStatusError = false;
-      } else if (payload.status === "awaiting_chain_settlement") {
-        state.earningsStatusNote = "Withdrawal submitted — waiting for network confirmation.";
-        state.earningsStatusError = false;
-      } else if (payload.status === "awaiting_external_wallet_result") {
-        state.earningsStatusNote = "Waiting for your connected wallet to confirm this withdrawal.";
-        state.earningsStatusError = false;
+      } else if (isPendingWalletResult(payload.status)) {
+        // Use a neutral fallback if the next read no longer includes this attempt.
+        state.earningsStatusNote = "Check Wallet for the latest withdrawal status.";
       } else if (payload.status === "declined") {
         state.earningsStatusNote = "Withdrawal declined. No funds were moved.";
         state.earningsStatusError = false;
@@ -2202,7 +2217,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
     } catch {
       state.earningsStatusNote = "Withdrawal response interrupted. Check Wallet before trying again.";
-      state.earningsStatusError = true;
+      state.earningsStatusError = false;
     } finally {
       // Runtime may have recorded the withdrawal even if its reply was lost.
       // Only read its status. A new POST needs a separate user action.
@@ -2242,6 +2257,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const totalsMarkup = totals.length
       ? totals.map((entry) => `<span class="earnings-total-amount">${escapeHtml(entry.display)}</span>`).join("")
       : `<span class="earnings-total-amount earnings-reward-zero">0</span>`;
+    // Runtime enumerates saved requests independently of the current balance rows.
+    const unlinked = new Map();
+    for (const attempt of Array.isArray(data.pending_attempts) ? data.pending_attempts : []) {
+      if (attempt?.operative && attempt.pay_token) {
+        unlinked.set(withdrawalKey(attempt.operative, attempt.pay_token), attempt);
+      }
+    }
+    const statusActions = `
+      <button type="button" class="btn btn-sm" data-action="check-earnings-status">Check status</button>
+      <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>`;
     const listMarkup = positions.length
       ? `<div class="earnings-list">${positions.map((pos) => {
           const op = String(pos.operative || "");
@@ -2253,16 +2278,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             const payToken = String(reward.pay_token || "");
             const amountDisplay = String(reward.amount_display || `0 ${reward.symbol || ""}`).trim();
             const claimable = Boolean(reward.claimable);
-            const pending = reward.pending_attempt || null;
-            const busyKey = `${op.toLowerCase()}|${payToken.toLowerCase()}`;
+            const busyKey = withdrawalKey(op, payToken);
+            const pending = reward.pending_attempt || unlinked.get(busyKey);
+            unlinked.delete(busyKey);
             const busy = state.earningsBusyKey === busyKey;
             const pendingNote = pending
               ? `<p class="earnings-pending-note" role="status">${escapeHtml(withdrawAttemptStatusCopy(pending))}</p>`
               : "";
             const actionsMarkup = pending
               ? `<div class="earnings-reward-actions">
-                  <button type="button" class="btn btn-sm" data-action="check-earnings-status">Check status</button>
-                  <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>
+                  ${statusActions}
                   <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : "Resume withdrawal"}</button>
                 </div>`
               : claimable
@@ -2296,11 +2321,25 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             </article>
           `;
         }).join("")}</div>`
-      : emptyState(
+      : unlinked.size ? "" : emptyState(
           "No earnings positions yet",
           "Creator sales, royalties, and secondary resale proceeds appear here once settled on chain.",
           `<svg class="icon" style="width:40px;height:40px" aria-hidden="true"><use href="#i-earnings"/></svg>`,
         );
+    // A saved attempt alone is not a balance for the selected account. Keep it read-only.
+    const savedMarkup = Array.from(unlinked.values(), attempt => {
+      const progress = attempt.progress === "signed_awaiting_broadcast"
+        ? "Signed in Wallet. Resume when the balance appears."
+        : withdrawAttemptStatusCopy(attempt);
+      return `<article class="earnings-item">
+        <div class="earnings-item-title">Pending withdrawal · ${escapeHtml(shortContractAddress(attempt.operative))}</div>
+        <div class="earnings-reward-row">
+          <span class="earnings-reward-amount">${escapeHtml(attempt.amount_display || attempt.symbol || "")}</span>
+          <div class="earnings-reward-actions">${statusActions}</div>
+        </div>
+        <p class="earnings-pending-note" role="status">${escapeHtml(progress)}</p>
+      </article>`;
+    }).join("");
     els.storeSections.innerHTML = `
       <section class="earnings-view">
         <div class="earnings-header-actions">
@@ -2322,6 +2361,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             <span class="earnings-dash-value">${withRewards}</span>
           </div>
         </div>
+        ${savedMarkup}
         ${listMarkup}
       </section>
     `;
@@ -2335,10 +2375,37 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function resaleUiState(key) {
     let ui = resaleUiByKey.get(key);
     if (!ui) {
-      ui = { editing: false, busy: false, error: "", note: "", priceText: "", payToken: "", quantityText: "1" };
+      ui = { editing: false, busy: false, interrupted: false, error: "", note: "", priceText: "", payToken: "", quantityText: "1" };
       resaleUiByKey.set(key, ui);
     }
     return ui;
+  }
+
+  // A confirmed transaction and the current transfer permission are separate facts.
+  function permissionScope(terms) {
+    if (!terms?.account || !terms.operative || !terms.authority_gateway) return "";
+    return [terms.chain_namespace, terms.account, terms.operative, terms.authority_gateway].join("|").toLowerCase();
+  }
+
+  function reconcileRevocation(ui, terms, key) {
+    if (!ui.revokeScope) return;
+    if (ui.revokeScope !== permissionScope(terms) || terms.pending_attempt) {
+      ui.revokeScope = "";
+      ui.note = "";
+      return;
+    }
+    ui.note = "";
+    if (terms.approved_for_all === false) {
+      ui.revokeScope = "";
+      ui.note = "Transfer permission revoked.";
+    } else {
+      ui.error = terms.approved_for_all === true
+        ? "Revocation confirmed, but transfer permission still appears active. Check status."
+        : "Revocation confirmed. Check status to verify transfer permission.";
+    }
+    if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+      showToast(ui.error || ui.note, Boolean(ui.error));
+    }
   }
 
   async function loadResaleTerms(ledger, tokenId, title, { force = false } = {}) {
@@ -2362,6 +2429,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (response.ok) {
         resaleTermsByKey.set(key, payload);
         const ui = resaleUiState(key);
+        if (!ui.busy) {
+          ui.error = "";
+          ui.note = "";
+        }
+        if (!ui.busy || payload.pending_attempt) ui.interrupted = false;
+        reconcileRevocation(ui, payload, key);
         const payTokens = Array.isArray(payload.pay_tokens) ? payload.pay_tokens : [];
         if (!ui.payToken && payTokens.length) {
           const activeTok = payload.active_listing?.pay_token;
@@ -2387,6 +2460,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
+  function resaleRateHint(terms) {
+    return terms.reseller_percent_display && terms.royalty_percent_display
+      ? `Seller rate ${terms.reseller_percent_display} · Royalty rate ${terms.royalty_percent_display}.`
+      : "Resale rates unavailable.";
+  }
+
   function renderResalePanelMarkup(listing) {
     const key = resaleKey(listing.item.ledger, listing.item.tokenId);
     const terms = resaleTermsByKey.get(key);
@@ -2395,10 +2474,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Checking resale options…</p></section>`;
     }
     if (terms.status === "error") {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-error-note">${escapeHtml(terms.message || "Resale options unavailable.")}</p><div class="resale-actions"><button type="button" class="btn btn-sm" data-action="check-resale-status">Try again</button></div></section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-error-note">${escapeHtml(terms.message || "Resale options unavailable.")}</p><div class="resale-actions"><button type="button" class="modal-btn secondary" data-action="check-resale-status">Try again</button></div></section>`;
     }
     if (terms.status === "wallet_missing") {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Set up a default wallet to manage resale for this copy.</p><div class="resale-actions"><button type="button" class="btn btn-sm btn-primary" data-action="open-wallet">Open Wallet</button></div></section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Set up a default wallet to manage resale for this copy.</p><div class="resale-actions"><button type="button" class="modal-btn primary" data-action="open-wallet">Open Wallet</button></div></section>`;
     }
     if (!terms.resellable) {
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Personal license — this item cannot be resold.</p></section>`;
@@ -2427,30 +2506,46 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const pendingMarkup = pending
       ? `<p class="resale-pending-note" role="status">${escapeHtml(resaleAttemptStatusCopy(pending))}</p>
          <div class="resale-actions">
-           <button type="button" class="btn btn-sm" data-action="check-resale-status">Check status</button>
-           <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>
-           <button type="button" class="btn btn-sm btn-primary" data-action="${resumeAction}"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Resume"}</button>
+           <button type="button" class="modal-btn secondary" data-action="check-resale-status">Check status</button>
+           <button type="button" class="modal-btn secondary" data-action="open-wallet">Open Wallet</button>
+           <button type="button" class="modal-btn primary" data-action="${resumeAction}"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Resume"}</button>
          </div>`
       : "";
     const noteMarkup = ui.note
       ? `<p class="resale-pending-note" role="status">${escapeHtml(ui.note)}</p>`
       : "";
-    const errorMarkup = ui.error
-      ? `<p class="resale-error-note" role="alert">${escapeHtml(ui.error)}</p>
-         ${pending ? "" : '<button type="button" class="btn btn-sm" data-action="check-resale-status">Check status</button>'}`
+    const error = ui.error || (ui.interrupted ? "Response interrupted. Check the current status before trying again." : "");
+    const errorMarkup = error
+      ? `<p class="resale-error-note" role="alert">${escapeHtml(error)}</p>
+         ${pending ? "" : '<button type="button" class="modal-btn secondary" data-action="check-resale-status">Check status</button>'}`
       : "";
 
     if (pending) {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${permissionMarkup}${pendingMarkup}${noteMarkup}${errorMarkup}</section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${permissionMarkup}${pendingMarkup}${errorMarkup}</section>`;
     }
-    if (balance <= 0n && !activeListing) {
+    const noCopyMarkup = balance <= 0n && !activeListing
+      ? '<p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p>'
+      : "";
+    if (ui.revokeScope && ui.error) {
+      return `<section class="resale-panel">
+        <div class="modal-section-title">Resale</div>
+        ${noCopyMarkup}
+        ${terms.approved_for_all ? permissionMarkup : ""}
+        <p class="resale-pending-note" role="status">${escapeHtml(ui.error)}</p>
+        <div class="resale-actions">
+          <button type="button" class="modal-btn primary" data-action="check-resale-status">Check status</button>
+        </div>
+      </section>`;
+    }
+    if (noCopyMarkup) {
       const revokeMarkup = terms.approved_for_all
-        ? `${permissionMarkup}<div class="resale-actions"><button type="button" class="btn btn-sm" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Revoke transfer permission"}</button></div>`
+        ? `${permissionMarkup}<div class="resale-actions"><button type="button" class="modal-btn secondary" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Revoke transfer permission"}</button></div>`
         : "";
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p>${revokeMarkup}${noteMarkup}${errorMarkup}</section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${noCopyMarkup}${revokeMarkup}${noteMarkup}${errorMarkup}</section>`;
     }
     if (activeListing && !ui.editing) {
       const qtyText = formatTokenDecimal(activeListing.quantity, 0) || "1";
+      const proceeds = computeResaleSplitPreview(activeListing.price, activeListing.decimals, activeListing.symbol, terms.reseller_cut);
       const revokeHint = terms.approved_for_all
         ? `<p class="resale-terms-hint" data-resale-revoke-hint>Cancel your active listing first to revoke transfer permission.</p>`
         : "";
@@ -2458,13 +2553,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="resale-panel">
           <div class="modal-section-title">Resale listing</div>
           <p class="resale-active-summary">Listed for resale: ${escapeHtml(qtyText)} ${qtyText === "1" ? "copy" : "copies"} at ${escapeHtml(activeListing.price_display || "")}</p>
-          <p class="resale-terms-hint">When sold, ${escapeHtml(terms.reseller_percent_display || "90%")} goes to your Earnings to withdraw and ${escapeHtml(terms.royalty_percent_display || "10%")} goes to royalties. You keep access until someone buys it.</p>
+          <p class="resale-terms-hint">${escapeHtml(proceeds || "Resale estimate unavailable.")}</p>
+          <p class="resale-terms-hint">You keep access until someone buys it.</p>
           ${noteMarkup}${errorMarkup}
           ${permissionMarkup}
           ${revokeHint}
           <div class="resale-actions">
-            <button type="button" class="btn btn-sm" data-action="edit-resale-listing"${ui.busy ? " disabled" : ""}>Update price</button>
-            <button type="button" class="btn btn-sm" data-action="cancel-resale-listing"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Cancel listing"}</button>
+            <button type="button" class="modal-btn secondary" data-action="edit-resale-listing"${ui.busy ? " disabled" : ""}>Update price</button>
+            <button type="button" class="modal-btn secondary" data-action="cancel-resale-listing"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Cancel listing"}</button>
           </div>
         </section>
       `;
@@ -2493,18 +2589,27 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             </div>
             ${showQty ? `<div class="resale-field"><label for="resale-qty-input">Copies</label><input id="resale-qty-input" name="resale_qty" type="text" inputmode="numeric" value="${escapeAttr(ui.quantityText)}"></div>` : ""}
           </div>
-          <p class="resale-split-preview" data-resale-split>${escapeHtml(splitPreview || `Proceeds split: ${terms.reseller_percent_display || "90%"} to your Earnings (withdraw anytime) · ${terms.royalty_percent_display || "10%"} royalties.`)}</p>
+          <p class="resale-split-preview" data-resale-split>${escapeHtml(splitPreview || resaleRateHint(terms))}</p>
           <p class="resale-terms-hint">${escapeHtml(approvalNotice)}</p>
           ${permissionMarkup}
           ${noteMarkup}${errorMarkup}
           <div class="resale-actions">
-            <button type="submit" class="btn btn-sm btn-primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
-            ${terms.approved_for_all && !activeListing ? `<button type="button" class="btn btn-sm" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>Revoke transfer permission</button>` : ""}
-            ${activeListing ? `<button type="button" class="btn btn-sm" data-action="cancel-resale-edit"${ui.busy ? " disabled" : ""}>Cancel</button>` : ""}
+            <button type="submit" class="modal-btn primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
+            ${terms.approved_for_all && !activeListing ? `<button type="button" class="modal-btn secondary" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>Revoke transfer permission</button>` : ""}
+            ${activeListing ? `<button type="button" class="modal-btn secondary" data-action="cancel-resale-edit"${ui.busy ? " disabled" : ""}>Cancel</button>` : ""}
           </div>
         </form>
       </section>
     `;
+  }
+
+  function beginResaleAction(ui, listing) {
+    ui.busy = true;
+    ui.error = "";
+    ui.note = "";
+    ui.interrupted = false;
+    ui.revokeScope = "";
+    renderOfferSheetContent(listing);
   }
 
   async function submitResaleList(listing, { resumePending = false } = {}) {
@@ -2548,10 +2653,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         title: listing.asset?.title || "",
       };
     }
-    ui.busy = true;
-    ui.error = "";
-    ui.note = "";
-    renderOfferSheetContent(listing);
+    beginResaleAction(ui, listing);
     try {
       const response = await fetchWithTimeout("/api/apps/marketplace/resale/list", {
         method: "POST",
@@ -2567,12 +2669,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.note = payload.updating_existing ? "Resale listing updated." : "Listed for resale.";
         showToast(ui.note);
         await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
-      } else if (payload.status === "awaiting_approval") {
-        ui.note = payload.stage === "operator_approval"
-          ? "Step 1 of 2: Approve \"Resale approval\" in Wallet or Inbox."
-          : `Approve "List for resale" in Wallet or Inbox.`;
-      } else if (payload.status === "awaiting_chain_settlement") {
-        ui.note = "Submitted — waiting for network confirmation.";
+      } else if (isPendingWalletResult(payload.status)) {
+        ui.note = "Check Wallet for the latest status.";
       } else if (payload.status === "declined") {
         ui.note = payload.stage === "list_resale" ? "Listing declined." : "Transfer permission declined.";
       } else if (payload.status === "expired") {
@@ -2581,7 +2679,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.error = payload.message || "Could not submit resale listing.";
       }
     } catch {
-      ui.error = "Response interrupted. Check the current status before trying again.";
+      ui.interrupted = true;
     } finally {
       await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
@@ -2595,10 +2693,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const key = resaleKey(listing.item.ledger, listing.item.tokenId);
     const ui = resaleUiState(key);
     if (ui.busy) return;
-    ui.busy = true;
-    ui.error = "";
-    ui.note = "";
-    renderOfferSheetContent(listing);
+    beginResaleAction(ui, listing);
     try {
       const response = await fetchWithTimeout("/api/apps/marketplace/resale/cancel", {
         method: "POST",
@@ -2618,10 +2713,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.note = "Resale listing cancelled.";
         showToast(ui.note);
         await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
-      } else if (payload.status === "awaiting_approval") {
-        ui.note = "Approve \"Cancel resale listing\" in Wallet or Inbox.";
-      } else if (payload.status === "awaiting_chain_settlement") {
-        ui.note = "Cancellation submitted — waiting for network confirmation.";
+      } else if (isPendingWalletResult(payload.status)) {
+        ui.note = "Check Wallet for the latest status.";
       } else if (payload.status === "declined") {
         ui.note = "Cancellation declined.";
       } else if (payload.status === "expired") {
@@ -2630,7 +2723,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.error = payload.message || "Could not cancel listing.";
       }
     } catch {
-      ui.error = "Response interrupted. Check the current status before trying again.";
+      ui.interrupted = true;
     } finally {
       await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
@@ -2644,10 +2737,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const key = resaleKey(listing.item.ledger, listing.item.tokenId);
     const ui = resaleUiState(key);
     if (ui.busy) return;
-    ui.busy = true;
-    ui.error = "";
-    ui.note = "";
-    renderOfferSheetContent(listing);
+    const scope = permissionScope(resaleTermsByKey.get(key));
+    beginResaleAction(ui, listing);
     try {
       const response = await fetchWithTimeout("/api/apps/marketplace/resale/revoke", {
         method: "POST",
@@ -2664,20 +2755,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const payload = await response.json().catch(() => ({}));
       if (payload.status === "confirmed") {
         ui.editing = false;
-        if (payload.approved_for_all === false) {
-          ui.note = "Transfer permission revoked.";
-          showToast(ui.note);
-        } else if (payload.approved_for_all === true) {
-          ui.note = "Revocation confirmed, but transfer permission still appears active. Check status.";
-          showToast(ui.note, true);
-        } else {
-          ui.note = "Revocation confirmed — verifying updated permission.";
-          showToast(ui.note);
-        }
-      } else if (payload.status === "awaiting_approval") {
-        ui.note = "Approve \"Revoke resale approval\" in Wallet or Inbox.";
-      } else if (payload.status === "awaiting_chain_settlement") {
-        ui.note = "Revocation submitted — waiting for network confirmation.";
+        ui.revokeScope = scope;
+        ui.note = "Revocation confirmed. Checking transfer permission.";
+      } else if (isPendingWalletResult(payload.status)) {
+        ui.note = "Check Wallet for the latest status.";
       } else if (payload.status === "declined") {
         ui.note = "Permission revocation declined.";
       } else if (payload.status === "expired") {
@@ -2686,7 +2767,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.error = payload.message || "Could not revoke transfer permission.";
       }
     } catch {
-      ui.error = "Response interrupted. Check the current status before trying again.";
+      ui.interrupted = true;
     } finally {
       await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
@@ -2710,9 +2791,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const dec = Number(tok?.decimals || 0);
       const sym = String(tok?.symbol || "");
       const parsed = parseDecimalToHex(ui.priceText, dec);
-      previewEl.textContent = parsed.ok
-        ? computeResaleSplitPreview(parsed.hex, dec, sym, terms.reseller_cut)
-        : `Proceeds split: ${terms.reseller_percent_display || "90%"} to your Earnings (withdraw anytime) · ${terms.royalty_percent_display || "10%"} royalties.`;
+      const estimate = parsed.ok ? computeResaleSplitPreview(parsed.hex, dec, sym, terms.reseller_cut) : "";
+      previewEl.textContent = estimate || resaleRateHint(terms);
     };
     form.querySelector("#resale-price-input")?.addEventListener("input", (event) => {
       ui.priceText = event.target.value;

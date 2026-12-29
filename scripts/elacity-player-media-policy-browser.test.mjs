@@ -82,7 +82,7 @@ function pendingOpen(stage) {
 }
 
 /** The Player's own files under `policy`, and a provider that serves `item`. */
-async function startPlayerHome(item, policyFor, waitForFinality) {
+async function startPlayerHome(item, policyFor, waitForFinality, canOpen = () => true) {
   const calls = { open_viewer: 0, read_viewer: 0, close_viewer: 0 };
   const openRequests = [];
   let nextPart = 0;
@@ -112,8 +112,22 @@ async function startPlayerHome(item, policyFor, waitForFinality) {
         const json = (data) => send(200, "application/json", JSON.stringify({ status: "ok", data }));
         if (op === "open_viewer") {
           openRequests.push(JSON.parse(body));
+          if (!canOpen()) {
+            // Object provider returns a typed refusal in a successful HTTP response.
+            return send(200, "application/json", JSON.stringify({
+              status: "error",
+              code: "library_error",
+              message: "Runtime custody open is denied before purchase",
+              detail: "This account no longer holds access to this item",
+              open_progress: {
+                schema: "elastos.protected-content.open-progress/v1",
+                stage: "denied", resumable: false, awaits_person: false,
+              },
+            }));
+          }
           const stage = waitForFinality && ["finalizing", "rights_approval"][openRequests.length - 1];
           if (stage) return send(409, "application/json", JSON.stringify(pendingOpen(stage)));
+          if (nextPart === item.parts.length) nextPart = 0;
           return json(item.open);
         }
         if (op === "close_viewer") return json({ closed: true });
@@ -121,14 +135,14 @@ async function startPlayerHome(item, policyFor, waitForFinality) {
           const request = JSON.parse(body);
           const part = item.parts[nextPart];
           const asked = request.segment_index ?? null;
-          if (!part || asked !== part.segmentIndex) {
+          if (request.viewer_session_handle !== item.open.viewer_session_handle || !part || asked !== part.segmentIndex) {
             return send(409, "application/json", JSON.stringify({ status: "error", message: "out of order" }));
           }
           nextPart += 1;
           return json({
             schema: "elastos.library.runtime-custody-viewer-part/v1",
             mint_id: MINT,
-            viewer_session_handle: HANDLE,
+            viewer_session_handle: item.open.viewer_session_handle,
             encoding: "base64",
             data: part.bytes.toString("base64"),
           });
@@ -257,6 +271,64 @@ async function playUnder(policyFor, { waitForFinality = false, replay = false, a
     home?.close();
   }
 }
+
+test("a simulated last-copy resale stops playback on reopen and lets the buyer play the same item", async (t) => {
+  // Runtime responses are simulated. Each Home has its own origin, browser context and handle.
+  let owner = "seller";
+  const { chromium } = await importProductSmokePlaywright();
+  const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+  t.after(() => browser.close());
+  async function actor(name, handle, width) {
+    const item = readDashItem(MINT, handle);
+    const home = await startPlayerHome(item, runtimePlayerPolicy, false, () => owner === name);
+    t.after(() => home.close());
+    const url = `${home.origin}/apps/elacity-player/?mint_id=${MINT}#home_token=demo-home-token`;
+    return { home, item, url, width };
+  }
+  async function playAll({ home, url, width }) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    page.setDefaultTimeout(10_000);
+    const before = { ...home.calls };
+    await page.goto(url);
+    const status = page.locator('#player-status:is([data-state="ready"], [data-state="error"])');
+    await status.waitFor();
+    assert.notEqual(await status.getAttribute("data-state"), "error", await status.innerText());
+    if (await status.innerText() === "Tap Play to start") await page.locator("#player-video[controls]").click();
+    await page.waitForFunction(() => document.querySelector("video").ended);
+    const playback = await page.locator("video").evaluate(v => ({
+      frames: v.getVideoPlaybackQuality().totalVideoFrames,
+      audio: v.webkitAudioDecodedByteCount,
+      rate: v.playbackRate,
+    }));
+    assert.equal(playback.rate, 1);
+    assert.ok(playback.frames > 2 && playback.audio > 0, JSON.stringify(playback));
+    assert.equal(home.partsRead(), home.partsTotal);
+    assert.equal(home.calls.read_viewer - before.read_viewer, home.partsTotal);
+    assert.equal(home.calls.close_viewer - before.close_viewer, 1);
+    return page;
+  }
+
+  const seller = await actor("seller", HANDLE, 1280);
+  const buyer = await actor("buyer", "6".repeat(64), 390);
+  const formerOwner = await playAll(seller);
+  owner = "buyer";
+  const before = { ...seller.home.calls };
+  await formerOwner.reload();
+  const refusal = formerOwner.locator("#player-overlay-text");
+  await refusal.filter({ hasText: "This account no longer holds access to this item" }).waitFor();
+  const firstPlay = await playAll(buyer);
+  await firstPlay.close();
+  // A clean Player context must request a new session for the same mint.
+  buyer.item.open.viewer_session_handle = "7".repeat(64);
+  await playAll(buyer);
+  assert.equal(await refusal.isVisible(), true);
+  assert.equal(await formerOwner.locator(".player-action:visible").count(), 0);
+  assert.deepEqual(await formerOwner.locator("video").evaluate(v => ({
+    frames: v.getVideoPlaybackQuality().totalVideoFrames, source: v.currentSrc, controls: v.controls,
+  })), { frames: 0, source: "", controls: false });
+  assert.deepEqual(seller.home.calls, { ...before, open_viewer: before.open_viewer + 1 });
+  assert.deepEqual(buyer.home.openRequests, [{ mint_id: MINT }, { mint_id: MINT }]);
+});
 
 test("a paused viewer can seek beyond the first buffered fragment", async () => {
   const item = readDashItem(MINT, HANDLE);

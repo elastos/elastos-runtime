@@ -458,8 +458,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
             let clean_title = sanitize_purchase_display_title(body.title.as_deref());
             let title_label = clean_title.as_deref().unwrap_or("protected item");
             let price_display = format_amount_with_unit(&price, decimals, &symbol);
-            let reseller_pct = deci_percent_display(reseller_cut);
-            let royalty_pct = deci_percent_display(royalty_cut);
+            let rates = resale_rate_summary(&price, reseller_cut, royalty_cut);
             let attempt_id = random_attempt_id();
 
             let mut approval_stage = None;
@@ -540,7 +539,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                         &format!("{verb} {} of", copy_noun(&quantity)),
                         title_label,
                         &operative,
-                        &format!(" at {price_display} each. You get {reseller_pct}, royalties {royalty_pct}. Gas applies"),
+                        &format!(" at {price_display} each. {rates} Gas applies"),
                     ) else {
                         return resale_error_response(
                             StatusCode::BAD_REQUEST,

@@ -21,15 +21,31 @@ test("exact BigInt token formatting and parsing for 6 and 18 decimals", () => {
   assert.equal(parseDecimalToHex("1.1234567", 6).ok, false);
 });
 
-test("computeResaleSplitPreview matches deployed 90/10 operative math", () => {
+test("computeResaleSplitPreview shows 90/10 rates for exact splits", () => {
   assert.equal(
     computeResaleSplitPreview("0x5b8d80", 6, "USDC", 900),
-    "5.4 USDC to your Earnings (90%) · 0.6 USDC royalties (10%)",
+    "Estimate per copy · 5.4 USDC to your Earnings (90%) · 0.6 USDC royalties (10%)",
   );
   assert.equal(
     computeResaleSplitPreview("0x2386f26fc10000", 18, "ETH", 900),
-    "0.009 ETH to your Earnings (90%) · 0.001 ETH royalties (10%)",
+    "Estimate per copy · 0.009 ETH to your Earnings (90%) · 0.001 ETH royalties (10%)",
   );
+});
+
+test("rounded proceeds show estimated amounts per copy without attaching nominal rates", () => {
+  for (const [price, decimals, currency, amount] of [
+    ["0x1", 6, "USDC", "0 USDC"],
+    ["0x2", 6, "USDC", "0.000001 USDC"],
+    ["0x1", 18, "ETH", "0 ETH"],
+  ]) {
+    const preview = computeResaleSplitPreview(price, decimals, currency, 900);
+    assert.match(preview, /per copy after rounding/i);
+    assert.ok(preview.includes(`${amount} to your Earnings`));
+    assert.doesNotMatch(preview, /%/);
+  }
+  for (const cut of [null, undefined, -1, 1001, 900.1]) {
+    assert.equal(computeResaleSplitPreview("0x1", 6, "USDC", cut), "");
+  }
 });
 
 test("earningsTotalBadges keeps currencies separate and drops zeros", () => {

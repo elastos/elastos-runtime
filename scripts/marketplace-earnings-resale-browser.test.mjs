@@ -63,10 +63,10 @@ function makeCatalogItems() {
   ];
 }
 
-async function startFixtureServer({ sold = false, revokePending = false } = {}) {
+async function startFixtureServer({ sold = false, revokePending = false, approved = false } = {}) {
   const calls = { earningsGet: 0, withdrawPost: 0, termsPost: 0, listPost: 0, cancelPost: 0, revokePost: 0, lastListBody: null };
   let withdrawState = "ready"; // ready | pending | done
-  let approvedForAll = sold || revokePending;
+  let approvedForAll = approved || sold || revokePending;
   let activeListing = null;
   let resalePending = null;
 
@@ -420,8 +420,47 @@ for (const engineName of ["chromium", "webkit"]) {
       await (await read).finished();
       await page.getByRole("button", { name: "Resume withdrawal" }).waitFor();
       await page.goto("about:blank");
+      // Saved withdrawals can outlive the set of positions in a balance read.
+      await page.route(earnings, async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.pending_attempts[0].progress = "awaiting_chain_settlement";
+        await route.fulfill({ response, json: { ...data, positions: [], totals: [] } });
+      }, { times: 1 });
       await enter();
+      const view = page.locator(".earnings-view");
+      assert.equal(await check.count(), 1, "Saved withdrawal must survive a missing balance row");
+      assert.match(await view.innerText(), /1\.9 USDC/);
+      assert.match(await view.innerText(), /waiting for network confirmation/);
+      assert.doesNotMatch(await view.innerText(), /No earnings positions|Withdrew/);
+      assert.equal(await view.locator('[data-action="open-wallet"]').count(), 1);
+      assert.equal(await view.locator('[data-action="withdraw-earnings"]').count(), 0);
+      assert.equal(await view.locator(".earnings-total-list").innerText(), "0");
+      await check.click();
+      await usdc.waitFor();
+      assert.equal(await check.count(), 1, "A linked attempt should appear once");
       assert.equal(await usdc.innerText(), "Resume withdrawal");
+      // Returning from another view must read current progress, even without a reload.
+      await tab("explore");
+      await page.route(earnings, async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.pending_attempts[0].progress = "awaiting_external_wallet_result";
+        data.positions[0].rewards.find(row => row.pay_token === USDC).pending_attempt = data.pending_attempts[0];
+        await route.fulfill({ response, json: data });
+      }, { times: 1 });
+      await tab("earnings");
+      await view.getByText(/Waiting for your connected wallet/).waitFor();
+      assert.doesNotMatch(await view.innerText(), /Approve withdrawal/);
+      // Simulate returning to this same document after opening Wallet.
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await view.getByText(/Approve withdrawal/).waitFor();
+      assert.doesNotMatch(await view.innerText(), /connected wallet/);
       assert.equal(fixture.calls.withdrawPost, 1, "Checking and reopening must not resubmit");
       await page.route(endpoint, async route => {
         const response = await route.fetch();
@@ -439,6 +478,127 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
     } finally {
       await browser.close();
+    }
+  });
+
+  test(`Marketplace follows connected wallet progress for resale in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
+    const fixture = await startFixtureServer({ approved: true });
+    t.after(() => new Promise(resolve => { fixture.server.closeAllConnections?.(); fixture.server.close(resolve); }));
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.setDefaultTimeout(5_000);
+    // Hold the last terms until the simulated wallet and network have both replied.
+    let terms;
+    let pending = null;
+    await page.route("**/api/apps/marketplace/resale/*", async route => {
+      const kind = route.request().url().split("/").pop();
+      const response = await route.fetch();
+      if (kind === "terms") {
+        if (!pending) terms = await response.json();
+        return route.fulfill({ response, json: { ...terms, pending_attempt: pending } });
+      }
+      const stage = { list: "list_resale", cancel: "cancel_resale", revoke: "revoke_approval" }[kind];
+      pending = { kind, stage, progress: "awaiting_external_wallet_result", step: 1, total_steps: 1 };
+      return route.fulfill({ response, json: { status: pending.progress, stage } });
+    });
+    await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+    const card = page.locator(`.pc2-card[data-mint="${"1".repeat(64)}"]`);
+    await card.locator('[data-action="card-menu"]').click();
+    await card.locator('[data-action="list-catalog-item"]').click();
+    const panel = page.locator("#detail-modal.active .resale-panel");
+    const check = panel.locator('[data-action="check-resale-status"]');
+    await page.fill("#resale-price-input", "6");
+    for (const action of ['button[type="submit"]', '[data-action="cancel-resale-listing"]', '[data-action="revoke-resale-permission"]']) {
+      await panel.locator(action).click();
+      await panel.getByText(/Waiting for your connected wallet/).first().waitFor();
+      assert.equal(await panel.locator('[role="alert"]').count(), 0, "Wallet is waiting, not failed");
+      assert.equal(await panel.locator('[role="status"]').count(), 1);
+      pending.progress = "awaiting_chain_settlement";
+      await check.click();
+      await panel.getByText(/waiting for network confirmation/).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /connected wallet/);
+      pending = null;
+      await check.click();
+      await check.waitFor({ state: "detached" });
+      assert.doesNotMatch(await panel.innerText(), /connected wallet|waiting for network confirmation/);
+    }
+    assert.deepEqual([fixture.calls.listPost, fixture.calls.cancelPost, fixture.calls.revokePost], [1, 1, 1]);
+    assert.match(await panel.innerText(), /Requires 2 separate Wallet approvals/);
+  });
+
+  test(`Marketplace checks transfer permission after a confirmed revocation in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    t.after(() => browser.close());
+    for (const [receipt, live, width, switchAccount] of [
+      [true, true, 390], [null, false, 1280], [false, true, 1280], [null, false, 390, true],
+    ]) {
+      const fixture = await startFixtureServer({ sold: true });
+      t.after(() => new Promise(resolve => { fixture.server.closeAllConnections?.(); fixture.server.close(resolve); }));
+      const page = await browser.newPage({ viewport: { width, height: 844 } });
+      page.setDefaultTimeout(5_000);
+      await page.route("**/api/apps/marketplace/resale/revoke", async route => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { status: "confirmed", approved_for_all: receipt } });
+      });
+      // The first terms read can disagree with the earlier observation in the receipt.
+      let approval = live;
+      await page.route("**/api/apps/marketplace/resale/terms", async route => {
+        const response = await route.fetch();
+        const terms = await response.json();
+        if (fixture.calls.revokePost) {
+          terms.approved_for_all = approval;
+          if (switchAccount) terms.account = `0x${"66".repeat(20)}`;
+        }
+        await route.fulfill({ response, json: terms });
+      });
+      await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+      if (width === 390) await page.evaluate(() => document.documentElement.setAttribute("data-el-form-factor", "phone"));
+      const card = page.locator(`.pc2-card[data-mint="${"1".repeat(64)}"]`);
+      await card.locator('[data-action="card-menu"]').click();
+      await card.locator('[data-action="list-catalog-item"]').click();
+      const panel = page.locator("#detail-modal.active .resale-panel");
+      const revoke = panel.locator('[data-action="revoke-resale-permission"]');
+      const check = panel.locator('[data-action="check-resale-status"]');
+      await revoke.click();
+      if (switchAccount) {
+        await revoke.waitFor({ state: "detached" });
+        assert.doesNotMatch(await panel.innerText(), /permission revoked|revocation confirmed/i);
+        assert.doesNotMatch(await page.locator("#toast").innerText(), /permission revoked/i);
+        assert.equal(fixture.calls.revokePost, 1);
+        await page.close();
+        continue;
+      }
+      await panel.getByText(/Transfer permission revoked|still appears active|verifying updated permission/).first().waitFor();
+      if (live) {
+        assert.match(await panel.innerText(), /still appears active/);
+        assert.match(await panel.innerText(), /do not currently hold a transferable copy/);
+        assert.equal(await check.count(), 1, "A confirmed transaction with active permission needs a read-only check");
+        assert.match(await page.locator("#toast.error").innerText(), /still appears active/);
+        const box = await check.boundingBox();
+        assert.ok(box && box.height >= (width === 390 ? 44 : 32), "Match the dialog's touch target");
+        assert.equal(await panel.locator("button").count(), 1, "Check status without another transaction action");
+        const oldControl = await check.elementHandle();
+        const read = page.waitForResponse("**/api/apps/marketplace/resale/terms");
+        await check.click();
+        await (await read).finished();
+        await oldControl.waitForElementState("hidden");
+        assert.equal(await check.count(), 1, "Keep the read control while permission is active");
+        approval = false;
+        await check.click();
+      }
+      await panel.getByText("Transfer permission revoked.", { exact: true }).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /still appears active|verifying updated permission/);
+      assert.equal(await check.count() + await revoke.count(), 0);
+      assert.equal(await page.locator("#toast.error").count(), 0);
+      assert.equal(fixture.calls.revokePost, 1, "Refreshing permission must not repeat the revocation");
+      await page.close();
     }
   });
 
@@ -493,6 +653,7 @@ for (const engineName of ["chromium", "webkit"]) {
         return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
       assert.equal(await resume.count(), 1, "old terms cannot replace a pending revocation");
+      assert.equal(await panel.locator('[role="alert"]').count(), 0, "A recovered request supersedes a lost reply");
       assert.equal(fixture.calls.revokePost, 1);
       const read = page.waitForResponse("**/api/apps/marketplace/resale/terms");
       await panel.locator('[data-action="check-resale-status"]').click();
@@ -570,8 +731,19 @@ for (const engineName of ["chromium", "webkit"]) {
         await page.waitForSelector('[data-action="check-earnings-status"]');
         assert.equal(fixture.calls.withdrawPost, withdrawCallsBefore + 1);
         const postsBeforeCheck = fixture.calls.withdrawPost;
+        const earningsView = page.locator(".earnings-view");
+        assert.equal(await earningsView.locator('[role="status"]').count(), 1);
+        await page.route("**/api/apps/marketplace/earnings", async route => {
+          const response = await route.fetch();
+          const data = await response.json();
+          data.pending_attempts[0].progress = "awaiting_chain_settlement";
+          data.positions[0].rewards.find(row => row.pay_token === USDC).pending_attempt = null;
+          await route.fulfill({ response, json: data });
+        }, { times: 1 });
         await page.click('[data-action="check-earnings-status"]');
-        await page.waitForTimeout(150);
+        await earningsView.getByText(/waiting for network confirmation/).waitFor();
+        assert.doesNotMatch(await earningsView.innerText(), /Approve withdrawal|Withdraw 1\.9 USDC/);
+        assert.equal(await earningsView.getByRole("button", { name: "Resume withdrawal" }).count(), 1);
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck, "Check status must stay observational");
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
         await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
@@ -606,21 +778,34 @@ for (const engineName of ["chromium", "webkit"]) {
       assert.match(await permission.innerText(), /all your tokens on this contract/i);
       assert.match(await permission.innerText(), /until you revoke/i);
       assert.match(await permission.innerText(), /0x1234…5678/);
+      await page.fill("#resale-price-input", "0.000001");
+      const smallest = await page.textContent("[data-resale-split]");
+      assert.match(smallest, /per copy after rounding.*0 USDC to your Earnings/i);
+      assert.doesNotMatch(smallest, /90%/);
       await page.fill("#resale-price-input", "6");
       assert.match(await page.textContent("[data-resale-split]"), /5\.4 USDC to your Earnings \(90%\) · 0\.6 USDC royalties \(10%\)/);
       await page.click('#detail-modal button[type="submit"]');
       await page.waitForSelector('[data-action="check-resale-status"]');
       assert.match(await permission.innerText(), /until you revoke/i);
+      assert.equal(await page.locator('.resale-panel [role="status"]').count(), 1);
       assert.equal(fixture.calls.listPost, 1);
       assert.equal(fixture.calls.lastListBody.ledger, LEDGER);
       assert.equal(fixture.calls.lastListBody.token_id, "0x1");
       assert.equal(fixture.calls.lastListBody.price, "0x5b8d80");
       assert.equal(fixture.calls.lastListBody.quantity, "0x1");
 
+      // A real Runtime error still matters when the saved attempt is present.
+      await page.route("**/api/apps/marketplace/resale/list", route => route.fulfill({
+        status: 409, json: { status: "error", code: "approval_not_visible", message: "Open Inbox to review this request." },
+      }), { times: 1 });
+      await page.click('[data-action="resume-resale-list"]');
+      const alert = page.locator('.resale-panel [role="alert"]').filter({ hasText: "Open Inbox" });
+      await alert.waitFor();
+
       // Observational Check status calls /resale/terms only (0 extra /resale/list calls)
       const termsBefore = fixture.calls.termsPost;
       await page.click('[data-action="check-resale-status"]');
-      await page.waitForTimeout(150);
+      await alert.waitFor({ state: "detached" });
       assert.ok(fixture.calls.termsPost > termsBefore);
       assert.equal(fixture.calls.listPost, 1, "Check status must stay observational");
 
@@ -629,6 +814,7 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.waitForSelector(".resale-active-summary");
       assert.equal(fixture.calls.listPost, 2);
       assert.match(await page.textContent(".resale-active-summary"), /6 USDC/);
+      assert.match(await page.textContent(".resale-panel"), /per copy.*5\.4 USDC to your Earnings/i);
 
       // Edit opens Update form; cancel edit restores active summary
       await page.click('[data-action="edit-resale-listing"]');

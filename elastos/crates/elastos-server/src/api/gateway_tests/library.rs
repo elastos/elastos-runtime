@@ -16306,7 +16306,15 @@ async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_sell
     )
     .await;
     assert_eq!(opened["status"], "ok", "{opened}");
-    let viewer_handle = opened["data"]["viewer_session_handle"].clone();
+    let viewer_handle = opened["data"]["viewer_session_handle"].as_str().unwrap();
+    assert_runtime_custody_dash_media_reads(
+        &buyer.app,
+        &player_token,
+        &package.mint_id,
+        viewer_handle,
+        json!({}),
+    )
+    .await;
     let (_, closed) = post_library(
         buyer.app.clone(),
         &player_token,
@@ -16315,6 +16323,54 @@ async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_sell
     )
     .await;
     assert_eq!(closed["status"], "ok", "{closed}");
+
+    // Now simulate that buyer losing the last copy. A completed purchase
+    // remains in history, but reopening requires current access.
+    reset_mock_chain_raw_requests();
+    set_mock_protected_content_purchase_access_denied();
+    let approvals = buyer.wallet.provider.approvals.lock().await.len();
+    let (_, denied) = post_library(
+        buyer.app.clone(),
+        &player_token,
+        "open_viewer",
+        json!({"mint_id": package.mint_id}),
+    )
+    .await;
+    assert_eq!(denied["status"], "error", "{denied}");
+    assert_eq!(
+        denied["detail"],
+        "This account no longer holds access to this item"
+    );
+    assert_eq!(denied["open_progress"]["stage"], "denied");
+    assert_eq!(denied["open_progress"]["resumable"], false);
+    assert!(denied.pointer("/data/viewer_session_handle").is_none());
+    assert_eq!(
+        buyer.wallet.provider.approvals.lock().await.len(),
+        approvals
+    );
+    assert!(mock_chain_raw_requests()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| {
+            request["op"] == "resolve_protected_content_purchase_access"
+                && request["block"] == "latest"
+                && request["wallet"] == purchase.address
+                && request["content_access_id"] == package.content_access_id
+        }));
+    let history = crate::protected_content_runtime::load_runtime_custody_purchase(
+        buyer.runtime.path(),
+        &buyer.buyer.principal_id,
+        mint_id,
+    )
+    .unwrap()
+    .expect("the recorded resale purchase survives loss of access");
+    assert!(matches!(
+        history.progress,
+        crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+    ));
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
 
     // Mismatched content key commitment on the held listing must still refuse adoption.
     let base64 = base64::engine::general_purpose::STANDARD;

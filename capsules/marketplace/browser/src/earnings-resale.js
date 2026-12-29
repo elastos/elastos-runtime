@@ -69,21 +69,22 @@ export function formatDeciPercent(cut) {
   return frac === 0 ? `${whole}%` : `${whole}.${frac}%`;
 }
 
-/**
- * Computes exact payout split matching the deployed Operative contract:
- * reseller receives floor(price * resellerCut / 1000) in Earnings to withdraw,
- * and royalty holders share the remainder.
- */
+// Estimate a single sale in token base units. A nominal percentage is not
+// the effective share when the seller amount rounds down.
 export function computeResaleSplitPreview(priceHex, decimals, symbol, resellerCut) {
   const price = parseHexBigInt(priceHex);
-  const cut = Math.max(0, Math.min(1000, Math.trunc(Number(resellerCut) || 0)));
   if (price === null || price <= 0n) return "";
-  const resellerAmt = (price * BigInt(cut)) / 1000n;
+  if (!Number.isInteger(resellerCut) || resellerCut < 0 || resellerCut > 1000) return "";
+  const scaled = price * BigInt(resellerCut);
+  const resellerAmt = scaled / 1000n;
   const royaltyAmt = price - resellerAmt;
   const unit = symbol || "units";
-  const resellerText = formatTokenDecimal(`0x${resellerAmt.toString(16)}`, decimals);
-  const royaltyText = formatTokenDecimal(`0x${royaltyAmt.toString(16)}`, decimals);
-  return `${resellerText} ${unit} to your Earnings (${formatDeciPercent(cut)}) · ${royaltyText} ${unit} royalties (${formatDeciPercent(1000 - cut)})`;
+  const seller = formatTokenDecimal(`0x${resellerAmt.toString(16)}`, decimals);
+  const royalties = formatTokenDecimal(`0x${royaltyAmt.toString(16)}`, decimals);
+  if (scaled % 1000n !== 0n) {
+    return `Estimate per copy after rounding · ${seller} ${unit} to your Earnings · ${royalties} ${unit} royalties`;
+  }
+  return `Estimate per copy · ${seller} ${unit} to your Earnings (${formatDeciPercent(resellerCut)}) · ${royalties} ${unit} royalties (${formatDeciPercent(1000 - resellerCut)})`;
 }
 
 /**
