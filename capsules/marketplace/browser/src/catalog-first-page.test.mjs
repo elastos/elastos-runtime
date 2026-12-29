@@ -467,6 +467,40 @@ test("download and buy answers turn the card, and a completed download is this H
   assert.equal(deps.cardOverrides.get(bare), "already_owned");
 });
 
+test("an open sheet learns that its item opens only on ela.city, and only its own item", async () => {
+  const item = { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a" };
+  const other = { ...item, tokenId: "0x2b" };
+  for (const [shown, code, readability] of [
+    [item, "foreign", "foreign"],
+    [item, "no_holder", "unknown"],
+    [other, "foreign", "unknown"],
+  ]) {
+    const currentOfferListing = { item: shown, asset: { readability: "unknown" } };
+    const painted = [];
+    const deps = {
+      currentOfferListing,
+      pendingMarketDownloads: new Set(),
+      catalogLedgerKey,
+      marketItemClaim: (value) => value,
+      newActionId: () => "action-1",
+      overrideFromOpenRefusal,
+      setCardOverride: () => {},
+      markListingCustodyUnresolved: () => {},
+      postObjectProvider: async () => { throw Object.assign(new Error("no"), { answer: { code } }); },
+      offerSheetShowingItem: (value) => marketItemKey(value) === marketItemKey(currentOfferListing.item),
+      renderOfferSheetIfShowing: () => painted.push(currentOfferListing.asset.readability),
+      downloadRefusalCopy: () => "",
+      showToast: () => {},
+      render: () => {},
+    };
+    const names = Object.keys(deps);
+    const download = new Function(...names, `${pageFunction("downloadMarketCopy")}\nreturn downloadMarketCopy;`)(
+      ...names.map((name) => deps[name]));
+    await download(item, { open: true });
+    assert.equal(painted.at(-1), readability, `${shown.tokenId} ${code}`);
+  }
+});
+
 test("buyOffer leaves its outcome on the card and sends one action id per Confirm", () => {
   const source = pageFunction("buyOffer");
   assert.match(source, /overrideFromBuyOutcome\(outcome\.kind\)/);

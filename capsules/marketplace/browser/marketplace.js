@@ -4481,6 +4481,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else if (override) {
         setCardOverride(item, override);
       }
+      if (code === "foreign" && offerSheetShowingItem(item)) {
+        // The sheet says where it opens, and offers no Open or Download.
+        currentOfferListing.asset.readability = "foreign";
+      }
       showToast(downloadRefusalCopy(error), true);
     } finally {
       pendingMarketDownloads.delete(key);
