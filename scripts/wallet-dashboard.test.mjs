@@ -162,7 +162,7 @@ for (const engine of ['chromium','webkit']) {
       const total=f.wallet.locator('#wallet-total-balance');
       await total.filter({hasText:'USDC balance unavailable'}).waitFor();
       assert.doesNotMatch(await total.textContent(),/\$4,524/);
-      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'Total unavailable until all balances load.');
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'USDC (Base) could not load — total is hidden until all balances load. Loaded balances appear below.');
       await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'USDC unavailable'}).waitFor();
       const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
       assert.match(cardBalance,/USDC unavailable/);
