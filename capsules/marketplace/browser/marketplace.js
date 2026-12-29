@@ -3421,6 +3421,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       && listing.accessUnknown && Boolean(listing.accessSubject);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
     const downloadState = downloadControl(download && pendingMarketDownloads.has(catalogLedgerKey(listing.item)));
+    const downloadBusy = downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : "";
     const notes = [];
     const openWarning = buyOpenWarning(listing);
     if (properties || ownership) {
@@ -3494,7 +3495,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
             : ""}
           ${download
-            ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
+            ? `<button class="modal-btn primary" type="button" data-action="open-catalog-item" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}"${downloadBusy}>Open</button>
+          <button class="modal-btn secondary" type="button" data-action="download-market-copy"${downloadBusy}>${escapeHtml(downloadState.label)}</button>`
             : ""}
           <button class="modal-btn secondary" type="button" data-action="close-detail">Close</button>
         </div>
@@ -3812,7 +3814,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         || outcome.kind === "insufficient_gas"
       ) {
         pendingOfferBuys.delete(key);
-        showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
+        const owned = outcome.kind === "already_owned";
+        if (owned) {
+          // The chain says this person holds it: the sheet shows the item with
+          // Open and Download, as a listing read of an owned item does.
+          listing.accessState = "purchased";
+          if (offerSheetShowingItem(listing.item)) {
+            currentOfferListing.accessState = "purchased";
+          }
+        }
+        showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), !owned);
         renderOfferSheetIfShowing(listing.item);
         render();
         return;

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
-import { marketItemClaim, marketItemKey } from "./market-listing.js";
+import { downloadControl, marketItemClaim, marketItemKey } from "./market-listing.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -262,6 +262,78 @@ test("buyOffer leaves its outcome on the card and sends one action id per Confir
   assert.match(source, /postObjectProvider\("buy_offer", body, actionId\)/);
   assert.match(source, /walletMissing = true/);
   assert.doesNotMatch(source, /checkBalance|buyerBalances/);
+});
+
+test("a Buy refused as already owned leaves a sheet that offers Open and Download, not Buy", async () => {
+  const listing = offerListingFromCatalogRow(row());
+  // Closed and opened again while Runtime checked: the same item, a new object.
+  const onScreen = offerListingFromCatalogRow(row());
+  const calls = { toasts: [], posted: [] };
+  const els = { detailContent: { innerHTML: "" } };
+  const deps = {
+    els,
+    calls,
+    state: { catalog: [row()] },
+    shown: onScreen,
+    pendingOfferBuys: new Map(),
+    recordedOfferAttempts: new Map(),
+    pendingMarketDownloads: new Set(),
+    BUY_POLL_BUDGET_MS: 1000,
+    CUSTODY_ELSEWHERE_COPY: "",
+    OFFER_IN_PROGRESS_COPY: "",
+    MAX_MARKET_OFFERS: 50,
+    icons: { close: "" },
+    catalogLedgerKey,
+    downloadControl,
+    buyOpenWarning: () => "",
+    offerPurchaseKey: () => "purchase",
+    offerItemPurchaseInProgress: () => null,
+    offersWithRecordedAttempt: (offers) => offers,
+    buyOfferRequestBody: () => ({}),
+    purchaseSubject: () => "",
+    newActionId: () => "click",
+    postObjectProvider: async (operation) => {
+      calls.posted.push(operation);
+      throw Object.assign(new Error("no"), { answer: { code: "already_owned" } });
+    },
+    parseBuyOfferAnswer: (answer) => ({ kind: answer.code }),
+    overrideFromBuyOutcome,
+    setCardOverride: () => {},
+    offerSheetShowingItem: () => true,
+    offerBareOutcomeMessage: () => "You already own this.",
+    showToast: (text, error) => calls.toasts.push({ text, error }),
+    render: () => {},
+    offerSheetFocusMark: () => null,
+    restoreOfferSheetFocus: () => {},
+    offerSheetIcon: () => "",
+    offerSheetReadabilityCopy: () => "",
+    offerBuyStateFor: () => null,
+    renderOfferRow: () => '<button data-action="buy-offer">Buy</button>',
+    itemPropertiesSection: () => "",
+    bindAppActions: () => {},
+    escapeHtml: String,
+    escapeAttr: String,
+  };
+  const names = Object.keys(deps);
+  const api = new Function(...names, `let currentOfferListing = shown;
+    ${["offerSheetOwnershipCopy", "renderOfferSheetContent", "renderOfferSheetIfShowing", "buyOffer"].map(pageFunction).join("\n")}
+    return { buyOffer, renderOfferSheetIfShowing };`)(...names.map((name) => deps[name]));
+
+  api.renderOfferSheetIfShowing(onScreen.item);
+  assert.match(els.detailContent.innerHTML, /data-action="buy-offer"/);
+  assert.doesNotMatch(els.detailContent.innerHTML, /open-catalog-item|download-market-copy/);
+
+  await api.buyOffer(listing, listing.offers[0]);
+  assert.deepEqual(calls.posted, ["buy_offer"], "the refusal alone changes the sheet: nothing more is read");
+  assert.deepEqual(calls.toasts, [{ text: "You already own this.", error: false }]);
+  assert.doesNotMatch(els.detailContent.innerHTML, /data-action="buy-offer"/);
+  assert.match(els.detailContent.innerHTML,
+    new RegExp(`data-action="open-catalog-item" data-ledger="${LEDGER}" data-token="0x2a"[^>]*>Open<`));
+  assert.match(els.detailContent.innerHTML, /data-action="download-market-copy"[^>]*>Download copy</);
+
+  deps.pendingMarketDownloads.add(catalogLedgerKey(onScreen.item));
+  api.renderOfferSheetIfShowing(onScreen.item);
+  assert.match(els.detailContent.innerHTML, /data-action="open-catalog-item"[^>]* disabled aria-busy="true"/);
 });
 
 test("pending buys are one per account: a catalog sheet keys the last account its chain answered", () => {

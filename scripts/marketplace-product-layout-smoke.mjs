@@ -3761,13 +3761,30 @@ async function run() {
     );
     for (const [seller, toast] of [
       [marketSellerOwn, "You can’t buy your own offer."],
-      [marketSellerOwned, "You already own this."],
       [marketSellerMismatch, "This listing no longer matches the item."],
       [marketSellerDeclined, "You declined this in your wallet."],
     ]) {
       await pressBuy(seller);
       await waitForToast(toast);
     }
+    // Runtime answers that this person already holds the item: the sheet they
+    // pressed Buy on now offers Open and Download copy, and no Buy.
+    await pressBuy(marketSellerOwned);
+    await waitForToast("You already own this.");
+    const ownedSheet = await frame.locator("#detail-modal").evaluate((node) => ({
+      text: node.textContent || "",
+      actions: [...node.querySelectorAll(".modal-footer-actions [data-action]")].map((button) => button.dataset.action),
+      buys: node.querySelectorAll('[data-action="buy-offer"], .offer-row').length,
+    }));
+    assert(
+      /You own this\./.test(ownedSheet.text) && ownedSheet.buys === 0
+        && JSON.stringify(ownedSheet.actions) === JSON.stringify(["open-catalog-item", "download-market-copy", "close-detail"]),
+      "A Buy refused as already owned must leave Open and Download copy on the sheet, and no Buy",
+      ownedSheet,
+    );
+    await closeSheet();
+    await pasteLink(marketScenarioLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
 
     // A buy whose answer is still on its way holds every other seller's Buy
     // (UI-DEF1), and its answer lands on the sheet that is showing -- even
