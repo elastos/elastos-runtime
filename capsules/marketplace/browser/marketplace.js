@@ -3321,7 +3321,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // The next Buy on screen to ask the chain about, or null. Nothing starts
+  // The next card on screen to ask the chain about, or null: a Buy, or an
+  // Open this page learned, which another account may not have. Nothing starts
   // while the person has a sheet open or something of theirs is running: the
   // chain answers one read at a time, and theirs comes first.
   function nextCardToCheck() {
@@ -3330,13 +3331,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       || [...pendingOfferBuys.values()].some((pending) => !pending.paused)) {
       return null;
     }
-    for (const button of els.storeSections.querySelectorAll('[data-action="buy-listing"]')) {
+    for (const button of els.storeSections.querySelectorAll('[data-action="buy-listing"], [data-action="open-catalog-item"]')) {
       const { top, bottom, left, right, width, height } = button.getBoundingClientRect();
       if (!width || !height || bottom <= 0 || right <= 0 || top >= window.innerHeight || left >= window.innerWidth) {
         continue;
       }
       const row = catalogRowFor(button.dataset.ledger, button.dataset.token);
-      if (row && !cardOverrides.get(row) && !checkedCards.has(cardIdentityKey(row))) {
+      if (!row || row.cardAction === "open" || checkedCards.has(cardIdentityKey(row))) {
+        continue;
+      }
+      if (["", "already_owned"].includes(cardOverrides.get(row))) {
         return row;
       }
     }
@@ -3352,6 +3356,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     checkingCards = true;
     try {
       for (let row = nextCardToCheck(); row; row = nextCardToCheck()) {
+        const before = cardOverrides.get(row);
         const asked = new Map(knownAccessSubjects);
         try {
           const start = { item: { ledger: row.ledger, token_id: row.tokenId } };
@@ -3368,7 +3373,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           // Unreachable now: the card keeps its Buy.
         }
         checkedCards.add(cardIdentityKey(row));
-        if (cardOverrides.get(row)) render();
+        if (cardOverrides.get(row) !== before) render();
       }
     } finally {
       checkingCards = false;
@@ -4051,7 +4056,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Runtime builds one (`download_owned_copy`), which checks access on chain
   // and never pays, and the copy opens in its viewer.
   async function openCatalogItem(ledger, tokenId, actionId = newActionId()) {
-    const row = catalogRowFor(ledger, tokenId);
+    // A pasted item is on no catalog row: its sheet names it.
+    const shown = currentOfferListing?.item;
+    const row = catalogRowFor(ledger, tokenId)
+      || (shown && catalogLedgerKey(shown) === catalogLedgerKey({ ledger, tokenId }) ? { ...shown, item: shown } : null);
     const copy = localCopyFor(row || { ledger, tokenId });
     if (copy) {
       openMintInViewer(copy.mintId, copy.contentKind);

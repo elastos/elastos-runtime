@@ -781,13 +781,28 @@ impl ListingEnv {
 
     /// The request exactly as bytes, the way the page's `fetch` sends it.
     pub(super) async fn buy_offer_raw(&self, token: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
+        self.object_raw("buy_offer", token, bytes).await
+    }
+
+    /// Open or Download of the listing's item, as the page asks it.
+    pub(super) async fn download_owned_copy(&self, item: &Value) -> (StatusCode, Value) {
+        let body = json!({ "item": item });
+        self.object_raw(
+            "download_owned_copy",
+            &self.token,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await
+    }
+
+    async fn object_raw(&self, op: &str, token: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
         let response = self
             .app
             .clone()
             .oneshot(
                 test_browser_request("localhost:61180", "null")
                     .method("POST")
-                    .uri("/api/provider/object/buy_offer")
+                    .uri(format!("/api/provider/object/{op}"))
                     .header("x-elastos-home-token", token)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(bytes))

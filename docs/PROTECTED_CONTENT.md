@@ -606,7 +606,8 @@ Each card is asked once, until a Refresh or a return to the page, where the
 Wallet account may have changed. Runtime names the account by an opaque
 `access_subject`; when that changes, Marketplace drops everything it learned
 for the previous account. Open checks access again before it reads any
-protected content.
+protected content. An item with no ElastOS copy answers `foreign`, and its
+card then says where it opens.
 
 ## Listing metadata
 

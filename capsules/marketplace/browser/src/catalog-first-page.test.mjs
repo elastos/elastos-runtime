@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromListing, overrideFromOpenRefusal } from "./card-overrides.js";
+import { cardIdentityKey, createCardOverrides, effectiveCardAction, overrideFromBuyOutcome, overrideFromListing, overrideFromOpenRefusal } from "./card-overrides.js";
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
 import { MARKET_CARD_ACCESS_SCHEMA_V1, downloadControl, marketItemClaim, marketItemKey, parseMarketCardAccess } from "./market-listing.js";
@@ -99,14 +99,16 @@ function accessPage({ rows, answers }) {
     getBoundingClientRect() { return this.rect; },
   }));
   const calls = { reads: [], renders: 0, active: 0, most: 0 };
-  let painted = buttons;
+  const paint = () => rows.map((entry) =>
+    (effectiveCardAction(entry, deps.cardOverrides.get(entry)) === "open" ? "open-catalog-item" : "buy-listing"));
+  let painted = [];
   const deps = {
     document: { hidden: false },
     window: { innerHeight: 1000, innerWidth: 1000 },
     els: {
-      // What is painted: a card that turned to Open has no Buy to find until
-      // a repaint puts one back.
-      storeSections: { querySelectorAll: () => painted },
+      // What is painted: a card keeps its last control until a repaint.
+      storeSections: { querySelectorAll: (selector) => buttons.filter((button, index) =>
+        selector.includes(`"${painted[index]}"`)) },
       detailModal: { classList: { contains: () => deps.sheetOpen } },
     },
     state: { catalog: rows },
@@ -134,10 +136,11 @@ function accessPage({ rows, answers }) {
     },
     render: () => {
       calls.renders += 1;
-      painted = buttons.filter((button, index) => !deps.cardOverrides.get(rows[index]));
+      painted = paint();
     },
     ensureMediaTabData: () => {},
   };
+  painted = paint();
   const names = Object.keys(deps);
   const functions = ["onVisibilityChange", "catalogRowFor", "setCardOverride", "noteListingOnCard", "noteAccessSubject", "nextCardToCheck", "checkShownCards"];
   const api = new Function(...names, `let checkingCards = false;
@@ -232,8 +235,24 @@ test("coming back to the page asks again: the Wallet account may have changed th
   page.answers["0x2"] = accessAnswer("0x2", "available", "cd".repeat(16));
   page.api.onVisibilityChange();
   await new Promise((resolve) => { setImmediate(resolve); });
-  assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x2", "0x1"]);
+  assert.deepEqual(page.calls.reads, ["0x1", "0x2", "0x1", "0x2"]);
   assert.equal(page.deps.cardOverrides.get(rows[0]), "", "the first account's Open is gone");
+});
+
+test("a new account is noticed with only Open cards on screen", async () => {
+  const rows = [itemRow("0x1"), { ...itemRow("0x2"), cardAction: "open" }];
+  const page = accessPage({ rows, answers: { "0x1": accessAnswer("0x1", "purchased") } });
+  await page.api.checkShownCards();
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "already_owned");
+  page.answers["0x1"] = accessAnswer("0x1", "available");
+  page.api.onVisibilityChange();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "already_owned", "the same account keeps its Open");
+  page.answers["0x1"] = accessAnswer("0x1", "available", "cd".repeat(16));
+  page.api.onVisibilityChange();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(page.deps.cardOverrides.get(rows[0]), "");
+  assert.deepEqual(page.calls.reads, ["0x1", "0x1", "0x1"], "an Open the index gave is not asked");
 });
 
 test("an answer read for the last account is dropped when the account changed meanwhile", async () => {
@@ -253,7 +272,7 @@ test("an answer read for the last account is dropped when the account changed me
 
 // --- Step 3: the Buy click -------------------------------------------------
 
-function buyPage({ catalog = [row()], mediaListings = [], listing = null, readError = null } = {}) {
+function buyPage({ catalog = [row()], mediaListings = [], listing = null, readError = null, sheet = null } = {}) {
   const calls = { toasts: [], opened: [], sheets: [], reads: [], downloads: [] };
   const state = { catalog, mediaListings };
   const deps = {
@@ -286,6 +305,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     els: { detailModal: { classList: { contains: () => false } } },
     downloadMarketCopy: async (item, options) => calls.downloads.push({ item, options }),
     NOT_FOR_SALE_COPY: "This item is not for sale right now.",
+    currentOfferListing: sheet,
   };
   const names = Object.keys(deps);
   const functions = ["catalogRowFor", "localListingFor", "localCopyFor", "buyCatalogItem", "openCatalogItem", "catalogItemClaimFor"]
@@ -362,6 +382,18 @@ test("Open uses this Home's own copy first, else downloads with the row's claim 
     chain_namespace: CHAIN, network: "base", ledger: LEDGER, token_id: "0x2a",
   });
   assert.deepEqual(remote.calls.downloads[0].options, { open: true, actionId: "action-1" });
+});
+
+test("Open on the sheet of a pasted item uses this Home's copy, or the sheet's own item", async () => {
+  const item = { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a" };
+  const local = { mintId: MINT, chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", accessState: "purchased" };
+  const held = buyPage({ catalog: [], mediaListings: [local], sheet: { item } });
+  await held.api.openCatalogItem(LEDGER, "0x2a");
+  assert.deepEqual(held.calls.opened, [MINT]);
+  const remote = buyPage({ catalog: [], sheet: { item } });
+  await remote.api.openCatalogItem(LEDGER, "0x2a");
+  assert.equal(remote.calls.reads.length, 0);
+  assert.equal(remote.calls.downloads[0].item, item);
 });
 
 test("Open reads the listing for its claim only when the catalog named none", async () => {
