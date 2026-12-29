@@ -69,7 +69,11 @@ test("validateResaleForm rejects unsupported token, zero price, too many decimal
 });
 
 test("attempt status copy differentiates awaiting approval, signed, settlement, and unknown", () => {
-  assert.match(withdrawAttemptStatusCopy({ progress: "awaiting_approval", amount_display: "1.9 USDC" }), /Approve withdrawal/);
+  assert.equal(
+    withdrawAttemptStatusCopy({ progress: "awaiting_approval", amount_display: "1.9 USDC" }),
+    "Approve withdrawal in Wallet or Inbox. The estimated amount is 1.9 USDC.",
+  );
+  assert.equal(withdrawAttemptStatusCopy({ progress: "awaiting_approval" }), "Approve withdrawal in Wallet or Inbox.");
   assert.match(withdrawAttemptStatusCopy({ progress: "signed_awaiting_broadcast" }), /Signed in Wallet/);
   assert.match(withdrawAttemptStatusCopy({ progress: "outcome_unknown" }), /unconfirmed/);
   assert.match(resaleAttemptStatusCopy({ kind: "list", stage: "operator_approval", step: 1, total_steps: 2, progress: "awaiting_approval" }), /Step 1 of 2/);

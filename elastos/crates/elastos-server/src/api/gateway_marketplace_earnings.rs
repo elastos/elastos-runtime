@@ -503,27 +503,8 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                     if snapshot.mined_status.as_deref() == Some("0x1") =>
                 {
                     remove_withdraw_attempt(&state.data_dir, &principal_id, &operative, &pay_token);
-                    let remaining = read_single_reward(
-                        &state,
-                        &source.network,
-                        &existing.address,
-                        &operative,
-                        &pay_token,
-                    )
-                    .await;
-                    return Json(json!({
-                        "status": "confirmed",
-                        "tx_hash": snapshot.tx_hash,
-                        "effect_id": existing.effect_id,
-                        "operative": operative,
-                        "pay_token": pay_token,
-                        "symbol": existing.symbol,
-                        "withdrawn_amount": existing.amount_hex,
-                        "withdrawn_display": format_amount_with_unit(&existing.amount_hex, existing.decimals, &existing.symbol),
-                        "remaining_amount": remaining,
-                        "account": existing.address,
-                    }))
-                    .into_response();
+                    return confirmed_withdrawal(&state, &existing, snapshot.tx_hash.as_deref())
+                        .await;
                 }
                 _ if existing.account_id != account.account_id
                     || !existing.address.eq_ignore_ascii_case(&account.address) =>
@@ -602,7 +583,7 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             let net_label = network_display_label(&source.chain_namespace, &source.network);
             let title_label = clean_title.as_deref().unwrap_or("protected asset");
             let Some(approval_reason) = market_approval_reason(
-                &format!("Withdraw {amount_display} from"),
+                &format!("Withdraw all (estimated {amount_display}) from"),
                 title_label,
                 &operative,
                 &format!(" to {} on {net_label}. Gas applies", account.address),
@@ -823,27 +804,7 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                 attempt.title.as_deref(),
                 "",
             );
-            let remaining = read_single_reward(
-                &state,
-                &attempt.network,
-                &attempt.address,
-                &attempt.operative,
-                &attempt.pay_token,
-            )
-            .await;
-            Json(json!({
-                "status": "confirmed",
-                "tx_hash": completion.transaction_hash,
-                "effect_id": attempt.effect_id,
-                "operative": attempt.operative,
-                "pay_token": attempt.pay_token,
-                "symbol": attempt.symbol,
-                "withdrawn_amount": attempt.amount_hex,
-                "withdrawn_display": amount_display,
-                "remaining_amount": remaining,
-                "account": attempt.address,
-            }))
-            .into_response()
+            confirmed_withdrawal(&state, &attempt, Some(&completion.transaction_hash)).await
         }
         Err(err) => {
             tracing::warn!(
@@ -871,6 +832,39 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             earnings_error_response(StatusCode::BAD_REQUEST, code, public_msg)
         }
     }
+}
+
+// withdrawRewards takes only a token. New sales can change the balance
+// between the quote and mining. Neither success nor a later balance read
+// establishes the amount transferred by this transaction.
+async fn confirmed_withdrawal(
+    state: &GatewayState,
+    attempt: &EarningsWithdrawAttemptRecord,
+    tx_hash: Option<&str>,
+) -> Response {
+    let remaining = read_single_reward(
+        state,
+        &attempt.network,
+        &attempt.address,
+        &attempt.operative,
+        &attempt.pay_token,
+    )
+    .await;
+    Json(json!({
+        "status": "confirmed",
+        "tx_hash": tx_hash,
+        "effect_id": attempt.effect_id,
+        "operative": attempt.operative,
+        "pay_token": attempt.pay_token,
+        "symbol": attempt.symbol,
+        "estimated_amount": attempt.amount_hex,
+        "estimated_display": format_amount_with_unit(&attempt.amount_hex, attempt.decimals, &attempt.symbol),
+        "withdrawn_amount": null,
+        "withdrawn_display": null,
+        "remaining_amount": remaining,
+        "account": attempt.address,
+    }))
+    .into_response()
 }
 
 async fn read_single_reward(

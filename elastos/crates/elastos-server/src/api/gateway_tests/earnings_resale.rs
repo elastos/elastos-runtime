@@ -663,7 +663,9 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
     assert_eq!(first["status"], "awaiting_approval");
     let summary = first["approval_summary"].as_str().unwrap();
     assert!(summary.len() <= 160);
-    assert!(summary.contains("1.9 USDC") && summary.contains("Gas applies"));
+    assert!(
+        summary.contains("Withdraw all (estimated 1.9 USDC)") && summary.contains("Gas applies")
+    );
     assert!(summary.contains(first["account"].as_str().unwrap()));
     let effect_id = first["effect_id"].as_str().unwrap().to_string();
 
@@ -706,8 +708,13 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
     assert_eq!(inbox_status, StatusCode::OK);
     let _ = &env.wallet_token;
 
-    // Complete approval, confirm mined 0x1 clears rewardsOf on live re-read.
-    env.chain.lock().unwrap().clear_rewards_on_receipt = Some(USDC.to_string());
+    // Another sale arrives before approval. The call takes a token, not
+    // a fixed quantity, and the mined receipt has no transfer amount.
+    {
+        let mut chain = env.chain.lock().unwrap();
+        chain.usdc_rewards = "0x200b20".to_string(); // 2.1 USDC
+        chain.clear_rewards_on_receipt = Some(USDC.to_string());
+    }
     env.wallet.complete_latest_transaction_approval().await;
     let (status, done) = env
         .call(
@@ -720,7 +727,10 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["status"], "confirmed");
     assert_eq!(done["remaining_amount"], "0x0");
-    assert_eq!(done["withdrawn_display"], "1.9 USDC");
+    assert_eq!(done["estimated_amount"], "0x1cfde0");
+    assert_eq!(done["estimated_display"], "1.9 USDC");
+    assert!(done["withdrawn_amount"].is_null());
+    assert!(done["withdrawn_display"].is_null());
     assert_eq!(env.chain.lock().unwrap().broadcast_calls, 1);
 }
 

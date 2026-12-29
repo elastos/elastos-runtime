@@ -68,7 +68,7 @@ import {
   shortContractAddress,
   validateResaleForm,
   withdrawAttemptStatusCopy,
-} from "./src/earnings-resale.js?v=marketplace-20261229c";
+} from "./src/earnings-resale.js?v=marketplace-20261229g";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -2199,7 +2199,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }, 30_000);
       const payload = await response.json();
       if (payload.status === "confirmed") {
-        state.earningsStatusNote = `Withdrew ${payload.withdrawn_display || payload.symbol || "earnings"}.`;
+        state.earningsStatusNote = "Withdrawal transaction confirmed.";
         state.earningsStatusError = false;
         showToast(state.earningsStatusNote);
       } else if (isPendingWalletResult(payload.status)) {
@@ -2292,7 +2292,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                 </div>`
               : claimable
               ? `<div class="earnings-reward-actions">
-                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw ${escapeHtml(amountDisplay)}`}</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw all ${escapeHtml(reward.symbol || "earnings")}`}</button>
                 </div>`
               : `<div class="earnings-reward-actions">
                   <button type="button" class="btn btn-sm" disabled>Nothing to withdraw</button>

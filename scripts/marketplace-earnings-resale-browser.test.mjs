@@ -726,6 +726,7 @@ for (const engineName of ["chromium", "webkit"]) {
         await page.locator(".pc2-card").first().waitFor();
         await page.locator('[data-media-tab="earnings"]').click();
         await page.waitForSelector(".earnings-dashboard-cards");
+        await page.getByRole("button", { name: "Withdraw all USDC", exact: true }).waitFor();
         const withdrawCallsBefore = fixture.calls.withdrawPost;
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
         await page.waitForSelector('[data-action="check-earnings-status"]');
@@ -742,12 +743,16 @@ for (const engineName of ["chromium", "webkit"]) {
         }, { times: 1 });
         await page.click('[data-action="check-earnings-status"]');
         await earningsView.getByText(/waiting for network confirmation/).waitFor();
-        assert.doesNotMatch(await earningsView.innerText(), /Approve withdrawal|Withdraw 1\.9 USDC/);
+        assert.doesNotMatch(await earningsView.innerText(), /Approve withdrawal|Withdraw all USDC/);
         assert.equal(await earningsView.getByRole("button", { name: "Resume withdrawal" }).count(), 1);
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck, "Check status must stay observational");
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
         await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck + 1);
+        // Older gateways echo the pre-approval quote as withdrawn_display.
+        // A mined transaction alone cannot prove the quantity received.
+        const confirmation = await earningsView.locator('[role="status"]').innerText();
+        assert.equal(confirmation, "Withdrawal transaction confirmed.");
         await context.close();
       }
 

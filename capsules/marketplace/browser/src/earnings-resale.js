@@ -155,7 +155,9 @@ export function withdrawAttemptStatusCopy(attempt) {
   if (!attempt || typeof attempt !== "object") return "";
   switch (attempt.progress) {
     case "awaiting_approval":
-      return `Approve withdrawal of ${attempt.amount_display || attempt.symbol || "earnings"} in Wallet or Inbox.`;
+      return attempt.amount_display
+        ? `Approve withdrawal in Wallet or Inbox. The estimated amount is ${attempt.amount_display}.`
+        : "Approve withdrawal in Wallet or Inbox.";
     case "signed_awaiting_broadcast":
       return "Signed in Wallet — resume to send this withdrawal.";
     case "awaiting_chain_settlement":
