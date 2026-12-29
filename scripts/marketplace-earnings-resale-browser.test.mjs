@@ -63,10 +63,10 @@ function makeCatalogItems() {
   ];
 }
 
-async function startFixtureServer() {
+async function startFixtureServer({ sold = false, revokePending = false } = {}) {
   const calls = { earningsGet: 0, withdrawPost: 0, termsPost: 0, listPost: 0, cancelPost: 0, revokePost: 0, lastListBody: null };
   let withdrawState = "ready"; // ready | pending | done
-  let approvedForAll = false;
+  let approvedForAll = sold || revokePending;
   let activeListing = null;
   let resalePending = null;
 
@@ -90,7 +90,7 @@ async function startFixtureServer() {
       mime_type: "video/mp4",
       readability: "verified",
     },
-    access_state: "purchased",
+    access_state: sold && tokenId === "0x1" ? "available" : "purchased",
     access_subject: SUBJECT,
     custody_route: "pool",
     playback_compatibility: "elastos",
@@ -228,7 +228,7 @@ async function startFixtureServer() {
         reseller_percent_display: "90%",
         royalty_percent_display: "10%",
         settlement_mode: "earnings_claim",
-        access_balance: "0x1",
+        access_balance: sold ? "0x0" : "0x1",
         approved_for_all: approvedForAll,
         active_listing: activeListing,
         pay_tokens: [
@@ -277,6 +277,10 @@ async function startFixtureServer() {
       calls.revokePost += 1;
       if (activeListing !== null) {
         return json(409, { status: "error", code: "active_listing_exists", message: "Cancel your active resale listing before revoking transfer permission." });
+      }
+      if (revokePending && !resalePending) {
+        resalePending = { kind: "revoke", stage: "revoke", progress: "awaiting_approval", step: 1, total_steps: 1 };
+        return json(200, { status: "awaiting_approval" });
       }
       approvedForAll = false;
       resalePending = null;
@@ -438,6 +442,79 @@ for (const engineName of ["chromium", "webkit"]) {
     }
   });
 
+  test(`Marketplace revokes after the final sale and recovers lost replies in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    t.after(() => browser.close());
+    for (const [width, height, sold] of [[390, 844, true], [844, 390, true], [1280, 800, false]]) {
+      const fixture = await startFixtureServer({ sold, revokePending: true });
+      t.after(() => new Promise((resolve) => { fixture.server.closeAllConnections?.(); fixture.server.close(resolve); }));
+      const page = await browser.newPage({ viewport: { width, height } });
+      page.setDefaultTimeout(5_000);
+      await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`, { waitUntil: "networkidle" });
+      if (width < 1000) await page.evaluate(() => document.documentElement.setAttribute("data-el-form-factor", "phone"));
+      const card = page.locator(`.pc2-card[data-mint="${"1".repeat(64)}"]`);
+      await card.locator('[data-action="card-menu"]').click();
+      await card.locator('[data-action="list-catalog-item"]').click();
+      const panel = page.locator("#detail-modal.active .resale-panel");
+      const revoke = panel.locator('[data-action="revoke-resale-permission"]');
+      await revoke.waitFor();
+      if (sold) {
+        assert.equal(await panel.locator("#resale-price-input").count(), 0);
+        assert.doesNotMatch(await page.innerText("#detail-modal"), /You own this/);
+      }
+      // A pre-submit read can arrive after the recovery read. Hold it back.
+      await page.evaluate(() => {
+        const original = window.fetch;
+        const held = Promise.withResolvers();
+        window.releaseTerms = held.resolve;
+        window.fetch = async (...args) => {
+          if (args[0] !== "/api/apps/marketplace/resale/terms") return original(...args);
+          window.fetch = original;
+          const response = await original(...args);
+          await held.promise;
+          return response;
+        };
+      });
+      const previous = page.waitForResponse("**/api/apps/marketplace/resale/terms");
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await (await previous).finished();
+      await page.route("**/api/apps/marketplace/resale/revoke", async (route) => {
+        await route.fetch();
+        await route.abort("failed");
+      }, { times: 1 });
+      await revoke.click();
+      const resume = panel.locator('[data-action="resume-resale-revoke"]');
+      await resume.waitFor();
+      await page.evaluate(() => {
+        window.releaseTerms();
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      assert.equal(await resume.count(), 1, "old terms cannot replace a pending revocation");
+      assert.equal(fixture.calls.revokePost, 1);
+      const read = page.waitForResponse("**/api/apps/marketplace/resale/terms");
+      await panel.locator('[data-action="check-resale-status"]').click();
+      await (await read).finished();
+      assert.equal(fixture.calls.revokePost, 1, "Check status only reads terms");
+      if (sold) {
+        await page.reload({ waitUntil: "networkidle" });
+        await page.evaluate(() => document.documentElement.setAttribute("data-el-form-factor", "phone"));
+        await card.locator('[data-action="card-menu"]').click();
+        await card.locator('[data-action="list-catalog-item"]').click();
+        await resume.waitFor();
+        assert.equal(fixture.calls.revokePost, 1, "reloading does not submit");
+      }
+      await resume.click();
+      await panel.getByText("Transfer permission revoked.", { exact: true }).waitFor();
+      assert.equal(fixture.calls.revokePost, 2, "only explicit Resume can retry");
+      assert.equal(await revoke.count(), 0);
+      assert.equal(fixture.calls.listPost + fixture.calls.cancelPost + fixture.calls.withdrawPost, 0);
+      await page.close();
+    }
+  });
+
   test(`Marketplace Earnings tab and Resale sheet pass desktop, portrait, and landscape in ${engineName}`, windowTestOptions(engineName, 60_000), async (t) => {
     const fixture = await startFixtureServer();
     t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
@@ -579,16 +656,31 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.waitForSelector('.resale-panel:has-text("Requires 2 separate Wallet approvals")');
       assert.equal(fixture.calls.revokePost, 1);
 
-      // Re-list the same copy again (2 steps again after revoke).
+      // Drop only the reply after the fixture records each action.
+      const loseReply = action => page.route(`**/api/apps/marketplace/resale/${action}`, async route => {
+        await route.fetch();
+        await route.abort("failed");
+      }, { times: 1 });
+      await loseReply("list");
       await page.fill("#resale-price-input", "7");
       await page.click('#detail-modal button[type="submit"]');
-      await page.waitForSelector('[data-action="check-resale-status"]');
+      await page.waitForSelector('[data-action="resume-resale-list"]');
+      assert.equal(fixture.calls.listPost, 4, "a lost listing response does not repeat the request");
       await page.click('[data-action="resume-resale-list"]');
       await page.waitForSelector('.resale-active-summary:has-text("7 USDC")');
       assert.equal(fixture.calls.listPost, 5);
       assert.equal(fixture.calls.lastListBody.price, "0x6acfc0");
       assert.equal(fixture.calls.lastListBody.ledger, LEDGER);
       assert.equal(fixture.calls.lastListBody.token_id, "0x1");
+
+      await loseReply("cancel");
+      await page.click('[data-action="cancel-resale-listing"]');
+      await page.waitForSelector("#detail-modal #resale-price-input");
+      const read = page.waitForResponse("**/api/apps/marketplace/resale/terms");
+      await page.click('[data-action="check-resale-status"]');
+      await (await read).finished();
+      assert.equal(fixture.calls.cancelPost, 2, "a lost cancellation response does not repeat the request");
+      assert.equal(fixture.calls.listPost, 5);
       await context.close();
     } finally {
       await browser.close();

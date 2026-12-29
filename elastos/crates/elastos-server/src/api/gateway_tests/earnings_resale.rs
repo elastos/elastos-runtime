@@ -1145,7 +1145,10 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
     assert_eq!(revoke_ask["status"], "awaiting_approval");
     assert_eq!(revoke_ask["stage"], "revoke_approval");
     let summary = revoke_ask["approval_summary"].as_str().unwrap();
-    assert!(summary.len() <= 160, "summary exceeded 160 bytes: {summary}");
+    assert!(
+        summary.len() <= 160,
+        "summary exceeded 160 bytes: {summary}"
+    );
     assert!(summary.contains(GW) && summary.contains(OP_A), "{summary}");
     let ops = approval_product_operations(&env.state_for_check(), &env.authority.principal_id);
     assert_eq!(
@@ -1203,8 +1206,14 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
         .await;
     assert_eq!(status, StatusCode::OK, "{w_ask}");
     let w_summary = w_ask["approval_summary"].as_str().unwrap();
-    assert!(w_summary.len() <= 160, "withdraw summary exceeded 160 bytes: {w_summary}");
-    assert!(w_summary.contains("5 USDC") && w_summary.contains("Gas applies"), "{w_summary}");
+    assert!(
+        w_summary.len() <= 160,
+        "withdraw summary exceeded 160 bytes: {w_summary}"
+    );
+    assert!(
+        w_summary.contains("5 USDC") && w_summary.contains("Gas applies"),
+        "{w_summary}"
+    );
 
     let (status, l_ask) = env
         .call(
@@ -1223,13 +1232,21 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
         .await;
     assert_eq!(status, StatusCode::OK, "{l_ask}");
     let l_summary = l_ask["approval_summary"].as_str().unwrap();
-    assert!(l_summary.len() <= 160, "list summary exceeded 160 bytes: {l_summary}");
-    assert!(l_summary.contains("5 USDC") && l_summary.contains("90%") && l_summary.contains("10%"), "{l_summary}");
+    assert!(
+        l_summary.len() <= 160,
+        "list summary exceeded 160 bytes: {l_summary}"
+    );
+    assert!(
+        l_summary.contains("5 USDC") && l_summary.contains("90%") && l_summary.contains("10%"),
+        "{l_summary}"
+    );
 
     // 7) Cross-session TRANSACTION_APPROVAL_NOT_VISIBLE maps to 409 approval_not_visible.
     let not_vis_res = super::super::gateway_marketplace_earnings::resale_stage_error_response(
         "resale_list_failed",
-        anyhow::anyhow!(super::super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE),
+        anyhow::anyhow!(
+            super::super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE
+        ),
     );
     assert_eq!(not_vis_res.status(), StatusCode::CONFLICT);
     let not_vis_bytes = axum::body::to_bytes(not_vis_res.into_body(), usize::MAX)
@@ -1257,7 +1274,12 @@ async fn earnings_prefers_clean_display_title_over_raw_filename() {
     )
     .unwrap();
     let (status, list_raw) = env
-        .call(&env.market_token, "GET", "/api/apps/marketplace/earnings", None)
+        .call(
+            &env.market_token,
+            "GET",
+            "/api/apps/marketplace/earnings",
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{list_raw}");
     assert_eq!(list_raw["positions"][0]["title"], "valley-atlas-final");
@@ -1283,7 +1305,12 @@ async fn earnings_prefers_clean_display_title_over_raw_filename() {
     )
     .unwrap();
     let (status, list_clean) = env
-        .call(&env.market_token, "GET", "/api/apps/marketplace/earnings", None)
+        .call(
+            &env.market_token,
+            "GET",
+            "/api/apps/marketplace/earnings",
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{list_clean}");
     assert_eq!(list_clean["positions"][0]["title"], "Valley Atlas");

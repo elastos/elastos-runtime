@@ -854,11 +854,7 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             );
             let msg = err.to_string();
             if msg == super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE {
-                return earnings_error_response(
-                    StatusCode::CONFLICT,
-                    "approval_not_visible",
-                    &msg,
-                );
+                return earnings_error_response(StatusCode::CONFLICT, "approval_not_visible", &msg);
             }
             let code = if msg.to_ascii_lowercase().contains("insufficient") {
                 "insufficient_funds"

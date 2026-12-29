@@ -24,9 +24,9 @@ mod revoke;
 #[path = "gateway_marketplace_resale/store.rs"]
 mod store;
 pub(super) use revoke::marketplace_resale_revoke;
+use store::*;
 #[cfg(test)]
 pub(in crate::api::gateway) use store::{resale_lock, resale_stage_error_response};
-use store::*;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

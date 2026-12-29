@@ -883,8 +883,8 @@ mod tests {
     }
 
     #[test]
-    fn purchase_approval_reason_keeps_financial_terms_within_160_utf8_bytes_for_long_unicode_titles()
-    {
+    fn purchase_approval_reason_keeps_financial_terms_within_160_utf8_bytes_for_long_unicode_titles(
+    ) {
         let binding = RuntimePurchaseBinding::Market {
             asset_uri: "elastos://bafybeibpcitd7onjczhqgn7rk7xogfhx7vkqsc5zigk6aqdcafp5ybeafe",
             attempt_id: "00112233445566778899aabbccddeeff",
@@ -896,7 +896,10 @@ mod tests {
             Some(&long_unicode),
             &binding,
         );
-        assert!(approval.len() <= 160, "approval exceeded 160 bytes: {approval}");
+        assert!(
+            approval.len() <= 160,
+            "approval exceeded 160 bytes: {approval}"
+        );
         assert!(approval.contains("12.5 USDC"), "{approval}");
         assert!(approval.contains("step 1 of 2"), "{approval}");
 

@@ -366,7 +366,8 @@ fn format_channel_create_approval_summary(
     fee_display: &str,
 ) -> Option<String> {
     let prefix = "Create private channel '";
-    let terms_suffix = format!(" on {network_label} · Channel fee: {fee_display} (plus network gas)");
+    let terms_suffix =
+        format!(" on {network_label} · Channel fee: {fee_display} (plus network gas)");
     let suffix = format!("'{terms_suffix}");
     let full_summary = format!("{prefix}{trimmed_name}{suffix}");
     if full_summary.len() <= 160 {
@@ -1213,7 +1214,10 @@ mod approval_summary_tests {
         let long_name = "チャンネル🎬".repeat(25);
         let summary = format_channel_create_approval_summary(&long_name, "Base", "0.001 ETH")
             .expect("summary should fit");
-        assert!(summary.len() <= 160, "summary exceeded 160 bytes: {summary}");
+        assert!(
+            summary.len() <= 160,
+            "summary exceeded 160 bytes: {summary}"
+        );
         assert!(
             summary.contains("on Base · Channel fee: 0.001 ETH (plus network gas)"),
             "{summary}"

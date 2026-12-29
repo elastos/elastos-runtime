@@ -1,4 +1,4 @@
-import { readText } from "./wallet-format.js?v=wallet-20261229a";
+import { readText } from "./wallet-format.js?v=wallet-20261229b";
 
 export function readQueryParam(name) {
   const value = new URLSearchParams(window.location.search).get(name);

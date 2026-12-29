@@ -919,12 +919,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             .map_err(purchase_unavailable!())?;
             existing = None;
         } else if preflight_existing_market_attempt(
-            state,
-            authority,
-            attempt,
-            &item,
-            &asset_uri,
-            &agreed,
+            state, authority, attempt, &item, &asset_uri, &agreed,
         )
         .await?
         {
@@ -974,7 +969,10 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         line!(),
                     ));
                 }
-                let check_id = format!("market-purchase-listing-recheck:{}:{}", item.ledger, item.token_id);
+                let check_id = format!(
+                    "market-purchase-listing-recheck:{}:{}",
+                    item.ledger, item.token_id
+                );
                 let still_owned =
                     super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
                         state,
@@ -989,11 +987,12 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         line!(),
                     ));
                 }
-                let _ = crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
-                    &state.data_dir,
-                    &listing_purchase,
-                )
-                .map_err(purchase_unavailable!())?;
+                let _ =
+                    crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
+                        &state.data_dir,
+                        &listing_purchase,
+                    )
+                    .map_err(purchase_unavailable!())?;
             }
             if runtime_market_item_already_owned(state, &input.principal_id, &item, &buyer_account)
                 .await?

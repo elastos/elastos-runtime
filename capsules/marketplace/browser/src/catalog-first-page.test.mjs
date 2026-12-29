@@ -144,6 +144,18 @@ test("Buy on an item this Home listed says so and opens it, with no chain read",
   assert.equal(page.calls.reads.length, 0);
 });
 
+test("Buy checks current access when a past purchase conflicts with the catalog", async () => {
+  const local = { mintId: MINT, chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", accessState: "purchased" };
+  for (const accessState of ["available", "purchased"]) {
+    const listing = { item: row(), accessState, offers: [{ seller: SELLER }] };
+    const page = buyPage({ mediaListings: [local], listing });
+    await page.api.buyCatalogItem(LEDGER, "0x2a");
+    assert.deepEqual(page.calls.opened, []);
+    assert.equal(page.calls.reads.length, 1);
+    assert.deepEqual(page.calls.sheets, [listing]);
+  }
+});
+
 test("Buy opens the offer sheet from the catalog's own offers, with no chain read", async () => {
   const page = buyPage();
   await page.api.buyCatalogItem(LEDGER, "0x2a");
@@ -862,7 +874,7 @@ test("refreshOfferSheetItem refreshes in place, keeps focus inside the sheet, an
   const refreshOfferSheetItem = new Function(
     "catalogLedgerKey", "catalogListingLoading", "offerSheetFocusMark", "catalogRowFor", "newActionId",
     "markCatalogListingBusy", "readMarketListing", "catalogQuoteInvalidated", "noteListingOnCard",
-    "offerSheetShowingItem", "offerSheetOwnershipCopy", "showToast", "renderOfferSheetContent",
+    "offerSheetShowingItem", "offerSheetOwnershipCopy", "showToast", "renderOfferSheetContent", "currentOfferListing",
     "els", "document", "restoreOfferSheetFocus", "notePendingFinality", "setCardOverride", "publicError", "render",
     `${pageFunction("refreshOfferSheetItem")}\nreturn refreshOfferSheetItem;`,
   )(
@@ -879,6 +891,7 @@ test("refreshOfferSheetItem refreshes in place, keeps focus inside the sheet, an
     () => "",
     () => {},
     (next) => { rendered.push(next); activeEl = null; },
+    { ...listing, manageResale: true },
     { detailContent, detailModal: { classList: { contains: () => sheetOpen } } },
     { get activeElement() { return activeEl; } },
     () => { activeEl = closeBtn; },
@@ -895,6 +908,7 @@ test("refreshOfferSheetItem refreshes in place, keeps focus inside the sheet, an
   await first;
   assert.equal(rendered.length, 1);
   assert.equal(rendered[0].checkAvailability, true);
+  assert.equal(rendered[0].manageResale, true, "a fresh listing retains the permission controls");
   assert.equal(activeEl, closeBtn);
   assert.equal(detailContent.contains(activeEl), true);
 

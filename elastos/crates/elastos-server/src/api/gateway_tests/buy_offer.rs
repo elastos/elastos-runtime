@@ -2621,7 +2621,10 @@ async fn buy_offer_distinguishes_former_owner_from_active_owner_and_preserves_hi
     // history/, fresh attempt_id created, fresh explicit Wallet approval raised.
     env.chain.lock().unwrap().access_unanswered = false;
     let (_, rebuy_ask) = env.buy_offer(body.clone()).await;
-    assert_eq!(rebuy_ask["buy_progress"]["stage"], "purchase_approval", "{rebuy_ask}");
+    assert_eq!(
+        rebuy_ask["buy_progress"]["stage"], "purchase_approval",
+        "{rebuy_ask}"
+    );
     assert_eq!(env.wallet_transaction_requests().await, 2);
     let second = env.market_purchase().expect("second attempt recorded");
     assert_ne!(second.attempt_id, first.attempt_id);
@@ -2632,26 +2635,36 @@ async fn buy_offer_distinguishes_former_owner_from_active_owner_and_preserves_hi
         let hist_dir = entry.path().join("history");
         if hist_dir.is_dir() {
             for h in std::fs::read_dir(&hist_dir).unwrap().flatten() {
-                let raw: Value =
-                    serde_json::from_slice(&std::fs::read(h.path()).unwrap()).unwrap();
+                let raw: Value = serde_json::from_slice(&std::fs::read(h.path()).unwrap()).unwrap();
                 if raw["attempt_id"] == json!(first.attempt_id) {
                     archived_found = true;
                 }
             }
         }
     }
-    assert!(archived_found, "previous completed purchase must remain archived in history/");
+    assert!(
+        archived_found,
+        "previous completed purchase must remain archived in history/"
+    );
 
     // 5) Listing-package completed purchase with has_access == false also archives cleanly.
     let env2 = buy_env().await;
-    let prior_listing = completed_listing_purchase(&env2.authority.principal_id, &env2.buyer_address);
+    let prior_listing =
+        completed_listing_purchase(&env2.authority.principal_id, &env2.buyer_address);
     crate::protected_content_runtime::persist_runtime_custody_purchase(
         env2._dir.path(),
         &prior_listing,
     )
     .unwrap();
     let (_, rebuy_listing) = env2.buy_offer(native_buy_body()).await;
-    assert_eq!(rebuy_listing["buy_progress"]["stage"], "purchase_approval", "{rebuy_listing}");
+    assert_eq!(
+        rebuy_listing["buy_progress"]["stage"], "purchase_approval",
+        "{rebuy_listing}"
+    );
     assert_eq!(env2.wallet_transaction_requests().await, 1);
-    assert!(env2._dir.path().join("protected-content/purchases-history").is_dir());
+    assert!(env2
+        ._dir
+        .path()
+        .join("protected-content/purchases-history")
+        .is_dir());
 }

@@ -212,9 +212,8 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
             let clean_title = sanitize_purchase_display_title(body.title.as_deref());
             let title_label = clean_title.as_deref().unwrap_or("protected item");
             // Both full addresses fit within Wallet's 160-byte UTF-8 reason limit (128 bytes).
-            let reason = format!(
-                "Revoke {gateway} transfer permission on {operative}. Gas applies"
-            );
+            let reason =
+                format!("Revoke {gateway} transfer permission on {operative}. Gas applies");
             let attempt_id = random_attempt_id();
             let meta = json!({
                 "product_operation": PRODUCT_OP_RESALE_REVOKE,

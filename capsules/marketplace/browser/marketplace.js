@@ -172,7 +172,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     earningsStatusError: false,
   };
   const resaleTermsByKey = new Map();
-  const resaleLoadingKeys = new Set();
+  const resaleReads = new Map();
   const resaleUiByKey = new Map();
 
   // The title, cover and public preview belong to the immutable metadata
@@ -478,7 +478,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         shellVisible
         && !document.hidden
         && currentOfferListing
-        && (currentOfferListing.accessState === "purchased" || currentOfferListing.accessState === "creator")
+        && (currentOfferListing.manageResale || offerSheetOwnershipCopy(currentOfferListing.accessState))
       ) {
         void loadResaleTerms(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, currentOfferListing.asset?.title || "", { force: true });
       }
@@ -2343,9 +2343,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   async function loadResaleTerms(ledger, tokenId, title, { force = false } = {}) {
     const key = resaleKey(ledger, tokenId);
-    if (!ledger || !tokenId || resaleLoadingKeys.has(key)) return;
-    if (!force && resaleTermsByKey.has(key)) return;
-    resaleLoadingKeys.add(key);
+    if (!ledger || !tokenId) return;
+    if (!force && (resaleReads.has(key) || resaleTermsByKey.has(key))) return;
+    // A read started before a submission cannot replace its recovery result.
+    const read = Symbol();
+    resaleReads.set(key, read);
     try {
       const response = await fetchWithTimeout("/api/apps/marketplace/resale/terms", {
         method: "POST",
@@ -2356,6 +2358,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         body: JSON.stringify({ ledger, token_id: tokenId, title: title || "" }),
       });
       const payload = await response.json().catch(() => ({}));
+      if (resaleReads.get(key) !== read) return;
       if (response.ok) {
         resaleTermsByKey.set(key, payload);
         const ui = resaleUiState(key);
@@ -2372,11 +2375,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         resaleTermsByKey.set(key, { status: "error", message: payload.message || "Resale options could not be loaded." });
       }
     } catch {
+      if (resaleReads.get(key) !== read) return;
       resaleTermsByKey.set(key, { status: "error", message: "Resale options could not be reached." });
     } finally {
-      resaleLoadingKeys.delete(key);
-      if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
-        renderOfferSheetContent(currentOfferListing);
+      if (resaleReads.get(key) === read) {
+        resaleReads.delete(key);
+        if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+          renderOfferSheetContent(currentOfferListing);
+        }
       }
     }
   }
@@ -2430,7 +2436,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? `<p class="resale-pending-note" role="status">${escapeHtml(ui.note)}</p>`
       : "";
     const errorMarkup = ui.error
-      ? `<p class="resale-error-note" role="alert">${escapeHtml(ui.error)}</p>`
+      ? `<p class="resale-error-note" role="alert">${escapeHtml(ui.error)}</p>
+         ${pending ? "" : '<button type="button" class="btn btn-sm" data-action="check-resale-status">Check status</button>'}`
       : "";
 
     if (pending) {
@@ -2559,7 +2566,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.editing = false;
         ui.note = payload.updating_existing ? "Resale listing updated." : "Listed for resale.";
         showToast(ui.note);
-        await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
         await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
       } else if (payload.status === "awaiting_approval") {
         ui.note = payload.stage === "operator_approval"
@@ -2574,10 +2580,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else {
         ui.error = payload.message || "Could not submit resale listing.";
       }
-      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
     } catch {
-      ui.error = "Response was interrupted. Check status before trying again.";
+      ui.error = "Response interrupted. Check the current status before trying again.";
     } finally {
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
       if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
         renderOfferSheetContent(currentOfferListing);
@@ -2611,7 +2617,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.editing = false;
         ui.note = "Resale listing cancelled.";
         showToast(ui.note);
-        await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
         await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId);
       } else if (payload.status === "awaiting_approval") {
         ui.note = "Approve \"Cancel resale listing\" in Wallet or Inbox.";
@@ -2624,10 +2629,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else {
         ui.error = payload.message || "Could not cancel listing.";
       }
-      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
     } catch {
-      ui.error = "Response was interrupted. Check status before trying again.";
+      ui.error = "Response interrupted. Check the current status before trying again.";
     } finally {
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
       if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
         renderOfferSheetContent(currentOfferListing);
@@ -2672,10 +2677,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else {
         ui.error = payload.message || "Could not revoke transfer permission.";
       }
-      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
     } catch {
-      ui.error = "Response was interrupted. Check status before trying again.";
+      ui.error = "Response interrupted. Check the current status before trying again.";
     } finally {
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
       ui.busy = false;
       if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
         renderOfferSheetContent(currentOfferListing);
@@ -4767,7 +4772,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       mintId: listing.mintId || "",
     });
     currentOfferListing = listing;
-    renderOfferSheetContent(listing, {});
+    renderOfferSheetContent(listing, { opening: true });
     els.detailModal.classList.add("active");
     // The sheet opens on its own Close, never on a Buy: the first key a
     // person presses must not be the one that spends money.
@@ -4854,6 +4859,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const compatibility = listing.playbackCompatibility || catalogRow?.playbackCompatibility || "unknown";
     const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability, compatibility);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
+    if (options.opening) {
+      // Read fresh balance and permission when reopening the item.
+      const termsKey = resaleKey(listing.item.ledger, listing.item.tokenId);
+      if (resaleTermsByKey.has(termsKey)) listing.manageResale = true;
+      resaleReads.delete(termsKey);
+      resaleTermsByKey.delete(termsKey);
+      if (!resaleUiByKey.get(termsKey)?.busy) resaleUiByKey.delete(termsKey);
+    }
+    // Transfer permission survives a sale. Keep its controls independent
+    // from ownership without querying resale terms on ordinary Buy clicks.
+    const manageResale = ownership || listing.manageResale;
     const inProgress = ownership ? null : offerItemPurchaseInProgress(listing);
     // A purchase Runtime recorded keeps its row even when its seller no
     // longer lists the item (R44): Continue on its recorded terms is the
@@ -4962,7 +4978,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<p class="store-inline-note offer-truncated-note">Showing the first ${MAX_MARKET_OFFERS} sellers.</p>`
             : ""}
         </section>`}
-        ${ownership ? renderResalePanelMarkup(listing) : ""}
+        ${manageResale ? renderResalePanelMarkup(listing) : ""}
       </div>
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
@@ -4987,7 +5003,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       </footer>
     `;
     bindAppActions(els.detailContent);
-    if (ownership) {
+    if (manageResale) {
       bindResaleForm(els.detailContent, listing);
       void loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "");
     }
@@ -5535,7 +5551,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // listing read only when the row names no offer, asset or claim. Confirm
   // then asks Runtime, which checks item, ownership, price and funds on
   // chain (`buyOffer`). The chain's own key, never an account (D14).
-  async function buyCatalogItem(ledger, tokenId, { forceLive = false } = {}) {
+  async function buyCatalogItem(ledger, tokenId, { forceLive = false, manageResale = false } = {}) {
     const key = catalogLedgerKey({ ledger, tokenId });
     if (catalogListingLoading.has(key)) {
       return;
@@ -5549,11 +5565,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       const override = cardOverrides.get(row);
-      if (override !== "no_access" && (localCopyFor(row) || override === "already_owned")) {
+      // A local copy can outlive its last sale. Resolve a conflicting Buy
+      // with Runtime before either opening the copy or offering a purchase.
+      const copy = localCopyFor(row);
+      if (override === "already_owned" || (override !== "no_access" && row.cardAction === "open" && copy)) {
         await openCatalogItem(ledger, tokenId);
         return;
       }
-      if (!catalogQuoteInvalidated.has(key)) {
+      manageResale = Boolean(copy);
+      if (!copy && !catalogQuoteInvalidated.has(key)) {
         const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
         if (fromCatalog) {
           openOfferSheet(fromCatalog);
@@ -5580,6 +5600,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ? result.listing.offers.map((entry) => ({ ...entry }))
           : [];
       }
+      if (manageResale) result.listing.manageResale = true;
       noteListingOnCard(result.listing);
       // The person moved on while the listing was read -- another sheet or
       // detail is open now. This late answer must not replace it.
@@ -5795,6 +5816,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         result.listing.checkAvailability = true;
         showToast("No copies are currently listed.", false);
       }
+      if (currentOfferListing?.manageResale) result.listing.manageResale = true;
       renderOfferSheetContent(result.listing, {});
       if (!els.detailContent.contains(document.activeElement)) {
         restoreOfferSheetFocus(savedFocusMark || { action: "close-detail", seller: "" });
@@ -6739,7 +6761,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "buy-listing" || action === "view-offers" || action === "list-catalog-item") {
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
-          buyCatalogItem(target.dataset.ledger, target.dataset.token, action === "list-catalog-item" ? { forceLive: true } : undefined);
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, action === "list-catalog-item" ? { forceLive: true, manageResale: true } : undefined);
         }
         if (action === "check-access" || action === "refresh-availability") {
           leaveCardMenu(target);

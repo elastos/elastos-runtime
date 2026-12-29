@@ -271,18 +271,20 @@ pub(super) fn resale_error_response(status: StatusCode, code: &str, message: &st
         .into_response()
 }
 
-pub(in crate::api::gateway) fn resale_stage_error_response(fallback_code: &str, err: anyhow::Error) -> Response {
+pub(in crate::api::gateway) fn resale_stage_error_response(
+    fallback_code: &str,
+    err: anyhow::Error,
+) -> Response {
     let msg = err.to_string();
     if msg == super::super::super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE {
         return resale_error_response(StatusCode::CONFLICT, "approval_not_visible", &msg);
     }
-    let public_msg = if msg
-        == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
-    {
-        "Could not complete resale action right now."
-    } else {
-        msg.as_str()
-    };
+    let public_msg =
+        if msg == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE {
+            "Could not complete resale action right now."
+        } else {
+            msg.as_str()
+        };
     resale_error_response(StatusCode::BAD_REQUEST, fallback_code, public_msg)
 }
 

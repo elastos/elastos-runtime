@@ -625,13 +625,23 @@ async function run(engine) {
       assert(receiveCheck.copyLabel.startsWith('Copy address ')&&receiveCheck.copyTitle==='Copy address',`Receive copy button must expose descriptive aria-label and title at ${receiveWidth}px`,receiveCheck);
       assert(receiveCheck.copyW>=44&&receiveCheck.copyH>=44,`Receive Copy touch target must be >=44px at ${receiveWidth}px`,receiveCheck);
     }
+    await frame.getByRole('button',{name:'Done',exact:true}).click();
+    await frame.locator('.wallet-qr').waitFor({ state: 'hidden' });
+    // Keep a transaction notice visible during resize, independent of its dismissal timer.
+    const status = frame.locator('#wallet-status');
+    await status.evaluate(node => {
+      node.textContent = 'Transaction submitted. Check Activity for network confirmation.';
+      node.hidden = false;
+    });
     for(const targetVp of [{width:1280,height:900},{width:390,height:844},{width:360,height:780}]){
       await page.setViewportSize(targetVp);
-      await frame.getByRole('button',{name:'Done',exact:true}).click().catch(()=>{});
       const sizes=await frame.evaluate(()=>['#wallet-activity-open','#wallet-settings-open','#wallet-privacy','#wallet-account-card-copy .wallet-copy-icon'].map((sel)=>{const el=document.querySelector(sel);const r=el?.getBoundingClientRect();return {sel,w:r?.width||0,h:r?.height||0};}));
       for(const item of sizes){assert(item.w>=44&&item.h>=44,`${item.sel} touch target must be >=44px at ${targetVp.width}x${targetVp.height}`,item);}
       await assertNoHorizontalOverflow(frame,`wallet touch targets ${targetVp.width}x${targetVp.height}`);
+      assert(await status.evaluate(node => !node.hidden && node.clientWidth > 0 && node.scrollWidth <= node.clientWidth),
+        `Wallet status must remain readable at ${targetVp.width}px`);
     }
+    await status.evaluate(node => { node.textContent = ''; node.hidden = true; });
     await page.setViewportSize({width:1280,height:900});
     await frame.locator('#wallet-receive').click();
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
