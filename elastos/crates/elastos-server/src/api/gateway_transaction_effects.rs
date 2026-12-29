@@ -1281,6 +1281,14 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
             None => {
                 let effect = &mut store.effects[effect_index];
                 if effect.approval_snapshot.is_some() {
+                    if effect.produced_nothing()
+                        && effect.authority.session_id != authority.verified_context().session_id()
+                    {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            TRANSACTION_APPROVAL_EXPIRED.to_string(),
+                        ));
+                    }
                     return Err((
                         StatusCode::SERVICE_UNAVAILABLE,
                         "exact Runtime transaction approval is missing from the Wallet approval store"

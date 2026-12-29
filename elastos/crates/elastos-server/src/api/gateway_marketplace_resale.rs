@@ -714,10 +714,24 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                     let _ = save_resale_attempt(&state.data_dir, &record);
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        ledger = %record.ledger,
+                        token_id = %record.token_id,
+                        error = %format!("{err:#}"),
+                        "marketplace resale approval stage failed"
+                    );
+                    let msg = err.to_string();
+                    let public_msg = if msg
+                        == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+                    {
+                        "Could not complete resale action right now."
+                    } else {
+                        msg.as_str()
+                    };
                     return resale_error_response(
                         StatusCode::BAD_REQUEST,
                         "resale_approval_failed",
-                        &err.to_string(),
+                        public_msg,
                     );
                 }
             }
@@ -872,11 +886,23 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
             }))
             .into_response()
         }
-        Err(err) => resale_error_response(
-            StatusCode::BAD_REQUEST,
-            "resale_list_failed",
-            &err.to_string(),
-        ),
+        Err(err) => {
+            tracing::warn!(
+                ledger = %record.ledger,
+                token_id = %record.token_id,
+                error = %format!("{err:#}"),
+                "marketplace resale list stage failed"
+            );
+            let msg = err.to_string();
+            let public_msg = if msg
+                == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+            {
+                "Could not complete resale action right now."
+            } else {
+                msg.as_str()
+            };
+            resale_error_response(StatusCode::BAD_REQUEST, "resale_list_failed", public_msg)
+        }
     }
 }
 
@@ -1266,10 +1292,22 @@ pub(in crate::api::gateway) async fn marketplace_resale_cancel(
             }))
             .into_response()
         }
-        Err(err) => resale_error_response(
-            StatusCode::BAD_REQUEST,
-            "resale_cancel_failed",
-            &err.to_string(),
-        ),
+        Err(err) => {
+            tracing::warn!(
+                ledger = %record.ledger,
+                token_id = %record.token_id,
+                error = %format!("{err:#}"),
+                "marketplace resale cancel stage failed"
+            );
+            let msg = err.to_string();
+            let public_msg = if msg
+                == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+            {
+                "Could not complete resale action right now."
+            } else {
+                msg.as_str()
+            };
+            resale_error_response(StatusCode::BAD_REQUEST, "resale_cancel_failed", public_msg)
+        }
     }
 }

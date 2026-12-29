@@ -799,13 +799,26 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             .into_response()
         }
         Err(err) => {
+            tracing::warn!(
+                operative = %attempt.operative,
+                pay_token = %attempt.pay_token,
+                error = %format!("{err:#}"),
+                "marketplace earnings withdrawal stage failed"
+            );
             let msg = err.to_string();
             let code = if msg.to_ascii_lowercase().contains("insufficient") {
                 "insufficient_funds"
             } else {
                 "withdraw_failed"
             };
-            earnings_error_response(StatusCode::BAD_REQUEST, code, &msg)
+            let public_msg = if msg
+                == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+            {
+                "Could not complete earnings withdrawal right now."
+            } else {
+                msg.as_str()
+            };
+            earnings_error_response(StatusCode::BAD_REQUEST, code, public_msg)
         }
     }
 }

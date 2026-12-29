@@ -3773,4 +3773,114 @@ mod approved_request_resume_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn cross_session_missing_unsigned_approval_expires_while_same_session_and_approved_preserve_invariants(
+    ) {
+        let session_1 = test_authority("principal:test", "session:one", "library", "launch:one");
+        let session_2 = test_authority("principal:test", "session:two", "library", "launch:two");
+        let (request, mut effect, mut approval, _hash) = exact_resume_fixture(&session_1);
+        effect.state = TransactionEffectState::ApprovalPending;
+        effect.requested_audit_completed = true;
+        approval["status"] = json!("pending");
+        approval.as_object_mut().unwrap().remove("signed_result");
+        effect.approval_snapshot = Some(approval.clone());
+
+        // 1. Cross-session unseen unsigned approval (N4 session filter after restart)
+        // expires cleanly so the caller can retire and raise a fresh approval.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+            let chain = Arc::new(MockPrepareChainProvider::new(
+                request.clone(),
+                effect.intent.clone(),
+            ));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            registry
+                .register_sub_provider("chain", chain)
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            store.effects.push(effect.clone());
+            save_transaction_effect_store(&state, &store).unwrap();
+
+            let err =
+                ensure_exact_runtime_transaction_approval(&state, &session_2, request.clone())
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1, TRANSACTION_APPROVAL_EXPIRED);
+            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Same-session missing approval still fails closed with 503.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+            let chain = Arc::new(MockPrepareChainProvider::new(
+                request.clone(),
+                effect.intent.clone(),
+            ));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            registry
+                .register_sub_provider("chain", chain)
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            store.effects.push(effect.clone());
+            save_transaction_effect_store(&state, &store).unwrap();
+
+            let err =
+                ensure_exact_runtime_transaction_approval(&state, &session_1, request.clone())
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(err.1.contains("missing from the Wallet approval store"));
+            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Cross-session resolved/approved approval returned by ListApprovals
+        // resumes the exact effect_id with zero duplicate approval requests.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (_, _, completed_approval, _hash) = exact_resume_fixture(&session_1);
+            let mut resolved_effect = effect.clone();
+            resolved_effect.approval_snapshot = Some(completed_approval.clone());
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![completed_approval]));
+            let chain = Arc::new(MockPrepareChainProvider::new(
+                request.clone(),
+                resolved_effect.intent.clone(),
+            ));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            registry
+                .register_sub_provider("chain", chain)
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            store.effects.push(resolved_effect);
+            save_transaction_effect_store(&state, &store).unwrap();
+
+            let resumed =
+                ensure_exact_runtime_transaction_approval(&state, &session_2, request.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(resumed.effect_id, request.effect_id);
+            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
+        }
+    }
 }
