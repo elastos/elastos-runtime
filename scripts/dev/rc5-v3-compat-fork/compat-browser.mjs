@@ -665,6 +665,7 @@ async function buyListing(s, a) {
 }
 
 async function verifyPlayback(s, a) {
+  assert.match(a.mint, /^[0-9a-f]{64}$/, 'Expected a valid purchase mint for playback');
   const existingWin = s.gui.locator('.window[data-target="elacity-player"]').last();
   if (await existingWin.isVisible().catch(() => false)) {
     const closeBtn = existingWin.locator('.window-control-close, [aria-label*="Close" i]').first();
@@ -720,32 +721,40 @@ async function verifyPlayback(s, a) {
   await player.locator('video').waitFor({ state: 'attached', timeout: 20000 });
 
   const end = Date.now() + 90000;
-  let metrics = null;
+  let previous = null;
   while (Date.now() < end) {
-    const m = await player.locator('video').first().evaluate((v) => {
+    const m = await player.locator('video').first().evaluate((v, expectedMint) => {
       const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
       return {
+        mint_matches: new URLSearchParams(location.search).get('mint_id') === expectedMint,
+        playing: !v.paused && !v.ended,
         decoded_frames: Math.max(0, Number(q.totalVideoFrames || 0) - Number(q.droppedVideoFrames || 0)),
         current_time: Number(v.currentTime || 0),
         audio_decoded_bytes: Number(v.webkitAudioDecodedByteCount || 0),
         ready_state: Number(v.readyState || 0),
-        paused: Boolean(v.paused),
       };
-    }).catch(() => null);
-    if (m && m.decoded_frames > 0 && m.current_time > 0.3) {
-      metrics = {
-        decoded_frames: m.decoded_frames,
-        current_time: m.current_time,
-        audio_decoded_bytes: m.audio_decoded_bytes,
-        ready_state: m.ready_state,
-      };
-      break;
+    }, a.mint);
+    // A Library title can match another purchase. Check the launch identity
+    // before handling any approval and again on each playback sample.
+    assert(m.mint_matches, 'Player opened a different mint than the requested purchase');
+    if (m.decoded_frames > 0) {
+      if (
+        previous?.playing &&
+        m.playing &&
+        m.current_time > 0.3 &&
+        m.current_time > previous.current_time &&
+        m.decoded_frames > previous.decoded_frames
+      ) {
+        return m;
+      }
+      previous = m;
+      await pause(150);
+      continue;
     }
+    previous = null;
     const statusText = await player.locator('#player-status').innerText().catch(() => '');
     if (/tap play to start/i.test(statusText)) {
       await player.locator('#player-video[controls]').click().catch(() => {});
-    } else if (m && m.ready_state >= 2 && m.paused) {
-      await player.locator('video').first().evaluate((v) => v.play().catch(() => {})).catch(() => {});
     }
     const w = await approveWalletOnce(s, 2000);
     if (!w.approved) {
@@ -753,8 +762,7 @@ async function verifyPlayback(s, a) {
     }
     await pause(500);
   }
-  assert(metrics, `Playback did not render frames for ${a.title}`);
-  return metrics;
+  assert.fail(`Playback frames and time did not advance for ${a.title}`);
 }
 
 const handlers = {
