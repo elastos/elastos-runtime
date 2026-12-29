@@ -657,6 +657,17 @@ impl ChainProvider {
                 &token_id,
                 quantity.as_deref(),
             ),
+            Request::ResolveProtectedContentResaleRevoke {
+                network,
+                account,
+                ledger,
+                token_id,
+            } => self.resolve_protected_content_resale_revoke(
+                &network,
+                &account,
+                &ledger,
+                &token_id,
+            ),
             Request::Proof {
                 network,
                 proof_kind,

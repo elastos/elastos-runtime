@@ -64,7 +64,7 @@ function makeCatalogItems() {
 }
 
 async function startFixtureServer() {
-  const calls = { earningsGet: 0, withdrawPost: 0, termsPost: 0, listPost: 0, cancelPost: 0, lastListBody: null };
+  const calls = { earningsGet: 0, withdrawPost: 0, termsPost: 0, listPost: 0, cancelPost: 0, revokePost: 0, lastListBody: null };
   let withdrawState = "ready"; // ready | pending | done
   let approvedForAll = false;
   let activeListing = null;
@@ -272,6 +272,15 @@ async function startFixtureServer() {
       activeListing = null;
       resalePending = null;
       return json(200, { status: "confirmed", active_listing: null });
+    }
+    if (url.pathname === "/api/apps/marketplace/resale/revoke" && req.method === "POST") {
+      calls.revokePost += 1;
+      if (activeListing !== null) {
+        return json(409, { status: "error", code: "active_listing_exists", message: "Cancel your active resale listing before revoking transfer permission." });
+      }
+      approvedForAll = false;
+      resalePending = null;
+      return json(200, { status: "confirmed", approved_for_all: false });
     }
     if (url.pathname === "/api/provider/object/list_runtime_custody") {
       return json(200, {
@@ -558,16 +567,25 @@ for (const engineName of ["chromium", "webkit"]) {
       assert.equal(fixture.calls.listPost, 3);
       assert.equal(fixture.calls.lastListBody.price, "0x7a1200");
 
-      // Cancel the updated offer and list the same copy again.
+      // Cancel the updated offer: permission stays active, revoke button is offered.
       await page.click('[data-action="cancel-resale-listing"]');
       await page.waitForSelector("#detail-modal #resale-price-input");
       assert.equal(fixture.calls.cancelPost, 1);
       assert.match(await permission.innerText(), /already|still/i);
       assert.match(await permission.innerText(), /until you revoke/i);
+
+      // Revoke transfer permission -> clears approval and returns to 2-approval state.
+      await page.click('[data-action="revoke-resale-permission"]');
+      await page.waitForSelector('.resale-panel:has-text("Requires 2 separate Wallet approvals")');
+      assert.equal(fixture.calls.revokePost, 1);
+
+      // Re-list the same copy again (2 steps again after revoke).
       await page.fill("#resale-price-input", "7");
       await page.click('#detail-modal button[type="submit"]');
+      await page.waitForSelector('[data-action="check-resale-status"]');
+      await page.click('[data-action="resume-resale-list"]');
       await page.waitForSelector('.resale-active-summary:has-text("7 USDC")');
-      assert.equal(fixture.calls.listPost, 4);
+      assert.equal(fixture.calls.listPost, 5);
       assert.equal(fixture.calls.lastListBody.price, "0x6acfc0");
       assert.equal(fixture.calls.lastListBody.ledger, LEDGER);
       assert.equal(fixture.calls.lastListBody.token_id, "0x1");

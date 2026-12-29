@@ -25,6 +25,8 @@ use super::*;
 
 #[path = "gateway_marketplace_resale.rs"]
 mod gateway_marketplace_resale;
+#[cfg(test)]
+pub(in crate::api::gateway) use gateway_marketplace_resale::resale_stage_error_response;
 #[path = "gateway_marketplace_earnings/store.rs"]
 mod store;
 #[cfg(test)]
@@ -71,6 +73,10 @@ pub(in crate::api::gateway) fn routes() -> Router<GatewayState> {
         .route(
             "/api/apps/marketplace/resale/cancel",
             post(gateway_marketplace_resale::marketplace_resale_cancel),
+        )
+        .route(
+            "/api/apps/marketplace/resale/revoke",
+            post(gateway_marketplace_resale::marketplace_resale_revoke),
         )
 }
 
@@ -843,6 +849,13 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                 "marketplace earnings withdrawal stage failed"
             );
             let msg = err.to_string();
+            if msg == super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE {
+                return earnings_error_response(
+                    StatusCode::CONFLICT,
+                    "approval_not_visible",
+                    &msg,
+                );
+            }
             let code = if msg.to_ascii_lowercase().contains("insufficient") {
                 "insufficient_funds"
             } else {

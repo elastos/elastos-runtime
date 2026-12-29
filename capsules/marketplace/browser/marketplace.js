@@ -68,7 +68,7 @@ import {
   shortContractAddress,
   validateResaleForm,
   withdrawAttemptStatusCopy,
-} from "./src/earnings-resale.js?v=marketplace-20261228c";
+} from "./src/earnings-resale.js?v=marketplace-20261229b";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -2413,12 +2413,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ? `Marketplace${gateway} can still transfer all your tokens on this contract until you revoke permission. Cancelling a listing keeps this permission.`
       : `The first approval lets Marketplace${gateway} transfer all your tokens on this contract until you revoke permission. Cancelling a listing keeps this permission.`;
     const permissionMarkup = `<p class="resale-terms-hint" data-resale-permission>${escapeHtml(permissionText)}</p>`;
+    const resumeAction = pending?.kind === "revoke"
+      ? "resume-resale-revoke"
+      : pending?.kind === "cancel"
+      ? "resume-resale-cancel"
+      : "resume-resale-list";
     const pendingMarkup = pending
       ? `<p class="resale-pending-note" role="status">${escapeHtml(resaleAttemptStatusCopy(pending))}</p>
          <div class="resale-actions">
            <button type="button" class="btn btn-sm" data-action="check-resale-status">Check status</button>
            <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>
-           <button type="button" class="btn btn-sm btn-primary" data-action="${pending.kind === "cancel" ? "resume-resale-cancel" : "resume-resale-list"}"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Resume"}</button>
+           <button type="button" class="btn btn-sm btn-primary" data-action="${resumeAction}"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Resume"}</button>
          </div>`
       : "";
     const noteMarkup = ui.note
@@ -2432,10 +2437,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${permissionMarkup}${pendingMarkup}${noteMarkup}${errorMarkup}</section>`;
     }
     if (balance <= 0n && !activeListing) {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p></section>`;
+      const revokeMarkup = terms.approved_for_all
+        ? `${permissionMarkup}<div class="resale-actions"><button type="button" class="btn btn-sm" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Revoke transfer permission"}</button></div>`
+        : "";
+      return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p>${revokeMarkup}${noteMarkup}${errorMarkup}</section>`;
     }
     if (activeListing && !ui.editing) {
       const qtyText = formatTokenDecimal(activeListing.quantity, 0) || "1";
+      const revokeHint = terms.approved_for_all
+        ? `<p class="resale-terms-hint" data-resale-revoke-hint>Cancel your active listing first to revoke transfer permission.</p>`
+        : "";
       return `
         <section class="resale-panel">
           <div class="modal-section-title">Resale listing</div>
@@ -2443,6 +2454,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <p class="resale-terms-hint">When sold, ${escapeHtml(terms.reseller_percent_display || "90%")} goes to your Earnings to withdraw and ${escapeHtml(terms.royalty_percent_display || "10%")} goes to royalties. You keep access until someone buys it.</p>
           ${noteMarkup}${errorMarkup}
           ${permissionMarkup}
+          ${revokeHint}
           <div class="resale-actions">
             <button type="button" class="btn btn-sm" data-action="edit-resale-listing"${ui.busy ? " disabled" : ""}>Update price</button>
             <button type="button" class="btn btn-sm" data-action="cancel-resale-listing"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Cancel listing"}</button>
@@ -2480,6 +2492,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ${noteMarkup}${errorMarkup}
           <div class="resale-actions">
             <button type="submit" class="btn btn-sm btn-primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
+            ${terms.approved_for_all && !activeListing ? `<button type="button" class="btn btn-sm" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>Revoke transfer permission</button>` : ""}
             ${activeListing ? `<button type="button" class="btn btn-sm" data-action="cancel-resale-edit"${ui.busy ? " disabled" : ""}>Cancel</button>` : ""}
           </div>
         </form>
@@ -2610,6 +2623,54 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ui.note = "Cancellation approval expired before signing.";
       } else {
         ui.error = payload.message || "Could not cancel listing.";
+      }
+      await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
+    } catch {
+      ui.error = "Response was interrupted. Check status before trying again.";
+    } finally {
+      ui.busy = false;
+      if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+        renderOfferSheetContent(currentOfferListing);
+      }
+    }
+  }
+
+  async function submitResaleRevoke(listing) {
+    const key = resaleKey(listing.item.ledger, listing.item.tokenId);
+    const ui = resaleUiState(key);
+    if (ui.busy) return;
+    ui.busy = true;
+    ui.error = "";
+    ui.note = "";
+    renderOfferSheetContent(listing);
+    try {
+      const response = await fetchWithTimeout("/api/apps/marketplace/resale/revoke", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({
+          ledger: listing.item.ledger,
+          token_id: listing.item.tokenId,
+          title: listing.asset?.title || "",
+        }),
+      }, 30_000);
+      const payload = await response.json().catch(() => ({}));
+      if (payload.status === "confirmed") {
+        ui.editing = false;
+        ui.note = "Transfer permission revoked.";
+        showToast(ui.note);
+      } else if (payload.status === "awaiting_approval") {
+        ui.note = "Approve \"Revoke resale approval\" in Wallet or Inbox.";
+      } else if (payload.status === "awaiting_chain_settlement") {
+        ui.note = "Revocation submitted — waiting for network confirmation.";
+      } else if (payload.status === "declined") {
+        ui.note = "Permission revocation declined.";
+      } else if (payload.status === "expired") {
+        ui.note = "Permission revocation expired before signing.";
+      } else {
+        ui.error = payload.message || "Could not revoke transfer permission.";
       }
       await loadResaleTerms(listing.item.ledger, listing.item.tokenId, listing.asset?.title || "", { force: true });
     } catch {
@@ -6629,6 +6690,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "cancel-resale-listing" || action === "resume-resale-cancel") {
           if (currentOfferListing) {
             void submitResaleCancel(currentOfferListing);
+          }
+        }
+        if (action === "revoke-resale-permission" || action === "resume-resale-revoke") {
+          if (currentOfferListing) {
+            void submitResaleRevoke(currentOfferListing);
           }
         }
         if (action === "connect-default-pool") {

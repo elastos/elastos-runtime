@@ -623,6 +623,12 @@ pub(super) enum Request {
         #[serde(default)]
         quantity: Option<String>,
     },
+    ResolveProtectedContentResaleRevoke {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+    },
     Proof {
         network: String,
         proof_kind: ChainProofKind,

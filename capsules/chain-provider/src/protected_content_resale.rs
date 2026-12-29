@@ -19,6 +19,8 @@ pub(super) const PROTECTED_CONTENT_RESALE_LIST_SCHEMA: &str =
     "elastos.chain.protected-content-resale-list/v1";
 pub(super) const PROTECTED_CONTENT_RESALE_CANCEL_SCHEMA: &str =
     "elastos.chain.protected-content-resale-cancel/v1";
+pub(super) const PROTECTED_CONTENT_RESALE_REVOKE_SCHEMA: &str =
+    "elastos.chain.protected-content-resale-revoke/v1";
 
 pub(super) fn encode_operative_is_approved_for_all_call(
     account: &str,
@@ -552,6 +554,85 @@ impl ChainProvider {
             },
         }))
     }
+
+    pub(super) fn resolve_protected_content_resale_revoke(
+        &self,
+        network_id: &str,
+        account: &str,
+        ledger: &str,
+        token_id: &str,
+    ) -> Response {
+        let network = match self.evm_network(network_id) {
+            Ok(network) => network,
+            Err(response) => return response,
+        };
+        let Some(chain_id) = network.chain_id else {
+            return Response::error(
+                "protected_content_market_not_configured",
+                "configured protected-content network is missing chain id",
+            );
+        };
+        let market = match self.configured_protected_content_market_source(network_id) {
+            Ok(market) => market,
+            Err(response) => return response,
+        };
+        for (addr, label) in [(account, "account"), (ledger, "ledger")] {
+            if let Err(err) = validate_evm_address(addr) {
+                return Response::error(
+                    "invalid_protected_content_resale_request",
+                    &format!("{label}: {err}"),
+                );
+            }
+        }
+        let token_id_norm = match normalize_hex_quantity(token_id, "token_id") {
+            Ok(val) => val,
+            Err(err) => return Response::error("invalid_protected_content_resale_request", &err),
+        };
+        let account_norm = normalize_evm_address(account);
+        let ledger_norm = normalize_evm_address(ledger);
+        let obs = match self.observe_resale_terms(
+            network,
+            market,
+            &account_norm,
+            &ledger_norm,
+            &token_id_norm,
+        ) {
+            Ok(obs) => obs,
+            Err(response) => return response,
+        };
+        if !obs.approved_for_all {
+            return Response::error(
+                "not_approved",
+                "Marketplace does not currently have transfer permission on this contract.",
+            );
+        }
+        if obs.active_listing.is_some() {
+            return Response::error(
+                "active_listing_exists",
+                "Cancel your active resale listing before revoking transfer permission.",
+            );
+        }
+        let data = match encode_operative_set_approval_for_all_call(&obs.gateway, false) {
+            Ok(data) => data,
+            Err(err) => return Response::error("invalid_protected_content_resale_request", &err),
+        };
+        Response::ok(json!({
+            "schema": PROTECTED_CONTENT_RESALE_REVOKE_SCHEMA,
+            "network": network.id,
+            "chain_namespace": format!("eip155:{chain_id}"),
+            "chain_id": chain_id,
+            "account": account_norm,
+            "ledger": ledger_norm,
+            "token_id": token_id_norm,
+            "operative": obs.operative,
+            "authority_gateway": obs.gateway,
+            "tx": {
+                "to": obs.operative,
+                "value": "0x0",
+                "data": data,
+            },
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1063,6 +1144,74 @@ mod tests {
                 quantity: Some("0x2".into()),
             }),
             Response::Error { code, .. } if code == "invalid_protected_content_resale_request"
+        ));
+    }
+
+    #[test]
+    fn resolve_resale_revoke_builds_false_approval_and_enforces_guards() {
+        let url_ok = spawn_rpc_sequence_asserting_server(terms_rpcs(
+            OP,
+            2,
+            OWNER,
+            Some(900),
+            1,
+            true,
+            (0, 0, EVM_ZERO_ADDRESS),
+        ));
+        let Response::Ok { data: Some(ok) } =
+            market_provider(url_ok).handle(Request::ResolveProtectedContentResaleRevoke {
+                network: "base-local".into(),
+                account: BUYER.into(),
+                ledger: LEDGER.into(),
+                token_id: TOKEN_ID.into(),
+            })
+        else {
+            panic!("expected revoke ok");
+        };
+        assert_eq!(ok["schema"], PROTECTED_CONTENT_RESALE_REVOKE_SCHEMA);
+        assert_eq!(ok["tx"]["to"], OP);
+        assert_eq!(ok["tx"]["value"], "0x0");
+        assert_eq!(
+            ok["tx"]["data"],
+            encode_operative_set_approval_for_all_call(GW, false).unwrap()
+        );
+
+        let url_not_approved = spawn_rpc_sequence_asserting_server(terms_rpcs(
+            OP,
+            2,
+            OWNER,
+            Some(900),
+            1,
+            false,
+            (0, 0, EVM_ZERO_ADDRESS),
+        ));
+        assert!(matches!(
+            market_provider(url_not_approved).handle(Request::ResolveProtectedContentResaleRevoke {
+                network: "base-local".into(),
+                account: BUYER.into(),
+                ledger: LEDGER.into(),
+                token_id: TOKEN_ID.into(),
+            }),
+            Response::Error { code, .. } if code == "not_approved"
+        ));
+
+        let url_active = spawn_rpc_sequence_asserting_server(terms_rpcs(
+            OP,
+            2,
+            OWNER,
+            Some(900),
+            1,
+            true,
+            (1, 5_000_000, USDC),
+        ));
+        assert!(matches!(
+            market_provider(url_active).handle(Request::ResolveProtectedContentResaleRevoke {
+                network: "base-local".into(),
+                account: BUYER.into(),
+                ledger: LEDGER.into(),
+                token_id: TOKEN_ID.into(),
+            }),
+            Response::Error { code, .. } if code == "active_listing_exists"
         ));
     }
 }

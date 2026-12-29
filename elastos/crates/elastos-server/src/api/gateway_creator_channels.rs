@@ -360,6 +360,30 @@ pub(in crate::api::gateway) struct PreparedCreatorChannelCreate {
     pub(in crate::api::gateway) approval_summary: String,
 }
 
+fn format_channel_create_approval_summary(
+    trimmed_name: &str,
+    network_label: &str,
+    fee_display: &str,
+) -> Option<String> {
+    let prefix = "Create private channel '";
+    let terms_suffix = format!(" on {network_label} · Channel fee: {fee_display} (plus network gas)");
+    let suffix = format!("'{terms_suffix}");
+    let full_summary = format!("{prefix}{trimmed_name}{suffix}");
+    if full_summary.len() <= 160 {
+        return Some(full_summary);
+    }
+    let ellipsis = "…";
+    if let Some(budget) = 160usize.checked_sub(prefix.len() + suffix.len()) {
+        if budget > ellipsis.len() {
+            let end = trimmed_name.floor_char_boundary(budget - ellipsis.len());
+            let shortened = trimmed_name[..end].trim_end();
+            return Some(format!("{prefix}{shortened}{ellipsis}{suffix}"));
+        }
+    }
+    let minimal = format!("Create private channel{terms_suffix}");
+    (minimal.len() <= 160).then_some(minimal)
+}
+
 fn channel_create_fee_display_parts(
     chain_namespace: &str,
     value_hex: &str,
@@ -442,9 +466,15 @@ pub(in crate::api::gateway) fn prepare_creator_channel_create_tx(
     };
     // Authoritative display terms are derived from the verified signed value
     // and chain namespace rather than trusting a free-form provider summary.
-    let approval_summary = format!(
-        "Create private channel '{trimmed_name}' on {network_label} · Channel fee: {fee_display} (plus network gas)"
-    );
+    let Some(approval_summary) =
+        format_channel_create_approval_summary(&trimmed_name, &network_label, &fee_display)
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "channel_create_summary_too_long",
+            "Channel creation approval terms exceed the Wallet display limit.".to_string(),
+        ));
+    };
     let stable_request = serde_json::json!({
         "domain": "elastos.protected-content.creator-channel-create/v1",
         "effect_id": "",
@@ -1172,4 +1202,25 @@ fn is_evm_address_lowercase(value: &str) -> bool {
         && value[2..]
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(test)]
+mod approval_summary_tests {
+    use super::format_channel_create_approval_summary;
+
+    #[test]
+    fn channel_create_summary_shrinks_unicode_name_and_keeps_fee_terms_within_160_bytes() {
+        let long_name = "チャンネル🎬".repeat(25);
+        let summary = format_channel_create_approval_summary(&long_name, "Base", "0.001 ETH")
+            .expect("summary should fit");
+        assert!(summary.len() <= 160, "summary exceeded 160 bytes: {summary}");
+        assert!(
+            summary.contains("on Base · Channel fee: 0.001 ETH (plus network gas)"),
+            "{summary}"
+        );
+        assert!(summary.contains('…'), "{summary}");
+
+        // Overlong terms themselves must fail closed.
+        assert!(format_channel_create_approval_summary("x", "Base", &"9".repeat(140)).is_none());
+    }
 }

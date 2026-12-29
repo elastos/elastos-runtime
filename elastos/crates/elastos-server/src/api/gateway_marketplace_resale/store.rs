@@ -34,6 +34,7 @@ const MARKET_RESALES_ROOT: &str = "protected-content/market-resales";
 pub(super) const PRODUCT_OP_RESALE_APPROVAL: &str = "protected_content_resale_approval";
 pub(super) const PRODUCT_OP_RESALE_LIST: &str = "protected_content_resale_list";
 pub(super) const PRODUCT_OP_RESALE_CANCEL: &str = "protected_content_resale_cancel";
+pub(super) const PRODUCT_OP_RESALE_REVOKE: &str = "protected_content_resale_revoke";
 
 type ResaleLockKey = (PathBuf, String, String, String);
 type ResaleLockMap = HashMap<ResaleLockKey, Weak<Mutex<()>>>;
@@ -268,6 +269,21 @@ pub(super) fn resale_error_response(status: StatusCode, code: &str, message: &st
         })),
     )
         .into_response()
+}
+
+pub(in crate::api::gateway) fn resale_stage_error_response(fallback_code: &str, err: anyhow::Error) -> Response {
+    let msg = err.to_string();
+    if msg == super::super::super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE {
+        return resale_error_response(StatusCode::CONFLICT, "approval_not_visible", &msg);
+    }
+    let public_msg = if msg
+        == crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE
+    {
+        "Could not complete resale action right now."
+    } else {
+        msg.as_str()
+    };
+    resale_error_response(StatusCode::BAD_REQUEST, fallback_code, public_msg)
 }
 
 pub(super) fn stage_to_tx_request(
@@ -619,7 +635,9 @@ pub(super) fn map_chain_resale_failure(err: WalletChainProviderFailure) -> Respo
         WalletChainProviderFailure::Admission { code, message } => {
             let status = match code.as_str() {
                 "resale_not_allowed" => StatusCode::FORBIDDEN,
-                "no_active_listing" => StatusCode::CONFLICT,
+                "no_active_listing" | "not_approved" | "active_listing_exists" => {
+                    StatusCode::CONFLICT
+                }
                 "protected_content_item_unbound" => StatusCode::NOT_FOUND,
                 _ => StatusCode::BAD_REQUEST,
             };

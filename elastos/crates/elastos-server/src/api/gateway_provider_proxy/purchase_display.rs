@@ -155,6 +155,32 @@ pub(in crate::api::gateway) fn extract_purchase_approval_reason_amount_label(
     None
 }
 
+fn fit_display_title_for_reason(
+    prefix: &str,
+    title: &str,
+    suffix: &str,
+    fallback: String,
+) -> String {
+    let full = format!("{prefix}{title}{suffix}");
+    if full.len() <= 160 {
+        return full;
+    }
+    let Some(budget) = 160usize.checked_sub(prefix.len() + suffix.len()) else {
+        return fallback;
+    };
+    let ellipsis = "…";
+    if budget <= ellipsis.len() {
+        return fallback;
+    }
+    let end = title.floor_char_boundary(budget - ellipsis.len());
+    let shortened = title[..end].trim_end();
+    if shortened.is_empty() {
+        fallback
+    } else {
+        format!("{prefix}{shortened}{ellipsis}{suffix}")
+    }
+}
+
 pub(super) fn purchase_approval_reason_with_amount_label(
     stage: &str,
     amount_label: Option<&str>,
@@ -175,12 +201,19 @@ pub(super) fn purchase_approval_reason_with_amount_label(
     let title = sanitize_purchase_display_title(item_title);
     if stage == "approval" {
         match (amount_label, title) {
-            (Some(label), Some(title)) => {
-                format!("Approve {label} spending allowance (step 1 of 2) to buy \"{title}\"")
-            }
-            (None, Some(title)) => {
-                format!("Approve token spending allowance (step 1 of 2) to buy \"{title}\"")
-            }
+            (Some(label), Some(title)) => fit_display_title_for_reason(
+                &format!("Approve {label} spending allowance (step 1 of 2) to buy \""),
+                &title,
+                "\"",
+                format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase"),
+            ),
+            (None, Some(title)) => fit_display_title_for_reason(
+                "Approve token spending allowance (step 1 of 2) to buy \"",
+                &title,
+                "\"",
+                "Approve token spending allowance (step 1 of 2) for protected content purchase"
+                    .to_string(),
+            ),
             (Some(label), None) => {
                 format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase")
             }
@@ -191,8 +224,18 @@ pub(super) fn purchase_approval_reason_with_amount_label(
         }
     } else {
         match (amount_label, title) {
-            (Some(label), Some(title)) => format!("Buy \"{title}\" for {label}"),
-            (None, Some(title)) => format!("Buy \"{title}\""),
+            (Some(label), Some(title)) => fit_display_title_for_reason(
+                "Buy \"",
+                &title,
+                &format!("\" for {label}"),
+                format!("Buy protected content access for {label}"),
+            ),
+            (None, Some(title)) => fit_display_title_for_reason(
+                "Buy \"",
+                &title,
+                "\"",
+                "Buy protected content access".to_string(),
+            ),
             (Some(label), None) => format!("Buy protected content access for {label}"),
             (None, None) => "Buy protected content access".to_string(),
         }
@@ -837,5 +880,33 @@ mod tests {
             .unwrap();
             assert_eq!(validated.effect_id, req.effect_id);
         }
+    }
+
+    #[test]
+    fn purchase_approval_reason_keeps_financial_terms_within_160_utf8_bytes_for_long_unicode_titles()
+    {
+        let binding = RuntimePurchaseBinding::Market {
+            asset_uri: "elastos://bafybeibpcitd7onjczhqgn7rk7xogfhx7vkqsc5zigk6aqdcafp5ybeafe",
+            attempt_id: "00112233445566778899aabbccddeeff",
+        };
+        let long_unicode = "映画🎬".repeat(40);
+        let approval = purchase_approval_reason_with_amount_label(
+            "approval",
+            Some("12.5 USDC"),
+            Some(&long_unicode),
+            &binding,
+        );
+        assert!(approval.len() <= 160, "approval exceeded 160 bytes: {approval}");
+        assert!(approval.contains("12.5 USDC"), "{approval}");
+        assert!(approval.contains("step 1 of 2"), "{approval}");
+
+        let buy = purchase_approval_reason_with_amount_label(
+            "buy",
+            Some("12.5 USDC"),
+            Some(&long_unicode),
+            &binding,
+        );
+        assert!(buy.len() <= 160, "buy exceeded 160 bytes: {buy}");
+        assert!(buy.contains("for 12.5 USDC"), "{buy}");
     }
 }

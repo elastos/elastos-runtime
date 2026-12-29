@@ -553,6 +553,7 @@ fn wallet_approval_display_title(
             Some("protected_content_resale_approval") => "Resale approval".to_string(),
             Some("protected_content_resale_list") => "List for resale".to_string(),
             Some("protected_content_resale_cancel") => "Cancel resale listing".to_string(),
+            Some("protected_content_resale_revoke") => "Revoke resale approval".to_string(),
             _ => wallet_approval_title(intent),
         };
     }

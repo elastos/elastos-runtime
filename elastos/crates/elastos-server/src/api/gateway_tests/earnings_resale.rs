@@ -273,6 +273,39 @@ impl Provider for EarningsResaleChainStub {
                     }
                 })
             }
+            "resolve_protected_content_resale_revoke" => {
+                if !st.approved_for_all {
+                    return Ok(json!({
+                        "status": "error",
+                        "code": "not_approved",
+                        "message": "Marketplace does not currently have transfer permission on this contract."
+                    }));
+                }
+                if st.active_listing.is_some() {
+                    return Ok(json!({
+                        "status": "error",
+                        "code": "active_listing_exists",
+                        "message": "Cancel your active resale listing before revoking transfer permission."
+                    }));
+                }
+                let gw_word = format!("{:0>64}", GW.trim_start_matches("0x"));
+                json!({
+                    "schema": "elastos.chain.protected-content-resale-revoke/v1",
+                    "network": "base-mainnet",
+                    "chain_namespace": "eip155:8453",
+                    "chain_id": 8453,
+                    "account": request["account"],
+                    "ledger": request["ledger"],
+                    "token_id": request["token_id"],
+                    "operative": OP_A,
+                    "authority_gateway": GW,
+                    "tx": {
+                        "to": OP_A,
+                        "value": "0x0",
+                        "data": format!("0xa22cb465{gw_word}{:064x}", 0),
+                    }
+                })
+            }
             "prepare_transaction" => json!({
                 "schema": "elastos.chain.unsigned_transaction_intent/v1",
                 "transaction_type": "eip155_legacy",
@@ -1058,4 +1091,150 @@ async fn resale_terms_guards_and_two_step_list_update_cancel() {
     assert_eq!(status, StatusCode::CONFLICT, "{no_list}");
     assert_eq!(no_list["code"], "no_active_listing");
     assert_eq!(env.wallet_tx_count().await, tx_before);
+}
+
+#[tokio::test]
+async fn resale_revoke_guards_and_long_unicode_reasons() {
+    // 1) Revoke refused when not approved (409 not_approved, 0 Wallet tx requests).
+    let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
+    let (status, not_approved) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Resellable Film" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{not_approved}");
+    assert_eq!(not_approved["code"], "not_approved");
+    assert_eq!(env.wallet_tx_count().await, 0);
+
+    // 2) Revoke refused when an active listing exists (409 active_listing_exists).
+    {
+        let mut st = env.chain.lock().unwrap();
+        st.approved_for_all = true;
+        st.active_listing = Some(json!({
+            "quantity": "0x1",
+            "price": "0x4c4b40",
+            "pay_token": USDC
+        }));
+    }
+    let (status, active_err) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Resellable Film" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{active_err}");
+    assert_eq!(active_err["code"], "active_listing_exists");
+    assert_eq!(env.wallet_tx_count().await, 0);
+
+    // 3) After cancelling listing, revoke raises approval with both full untruncated addresses (<= 160 bytes).
+    env.chain.lock().unwrap().active_listing = None;
+    let (status, revoke_ask) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Resellable Film" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoke_ask}");
+    assert_eq!(revoke_ask["status"], "awaiting_approval");
+    assert_eq!(revoke_ask["stage"], "revoke_approval");
+    let summary = revoke_ask["approval_summary"].as_str().unwrap();
+    assert!(summary.len() <= 160, "summary exceeded 160 bytes: {summary}");
+    assert!(summary.contains(GW) && summary.contains(OP_A), "{summary}");
+    let ops = approval_product_operations(&env.state_for_check(), &env.authority.principal_id);
+    assert_eq!(
+        ops.get(revoke_ask["approval_request_id"].as_str().unwrap())
+            .map(String::as_str),
+        Some("protected_content_resale_revoke")
+    );
+
+    // 4) Observational terms read exposes kind == "revoke" without creating another Wallet request.
+    let (_, terms_pending) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert_eq!(terms_pending["pending_attempt"]["kind"], "revoke");
+    assert_eq!(env.wallet_tx_count().await, 1);
+
+    // 5) Complete revoke -> confirms and clears approved_for_all on chain.
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().approved_for_all = false;
+    let (status, revoke_done) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Resellable Film" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoke_done}");
+    assert_eq!(revoke_done["status"], "confirmed");
+    assert_eq!(revoke_done["approved_for_all"], false);
+
+    // 6) Long multi-byte Unicode titles in Earnings withdraw and Resale list stay <= 160 bytes
+    // and preserve every financial term.
+    let long_unicode = "映画🎬".repeat(40);
+    {
+        let mut st = env.chain.lock().unwrap();
+        st.usdc_rewards = "0x4c4b40".to_string(); // 5 USDC
+        st.approved_for_all = true;
+    }
+    let (status, w_ask) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/earnings/withdraw",
+            Some(json!({
+                "operative": OP_A,
+                "pay_token": USDC,
+                "title": long_unicode
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{w_ask}");
+    let w_summary = w_ask["approval_summary"].as_str().unwrap();
+    assert!(w_summary.len() <= 160, "withdraw summary exceeded 160 bytes: {w_summary}");
+    assert!(w_summary.contains("5 USDC") && w_summary.contains("Gas applies"), "{w_summary}");
+
+    let (status, l_ask) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x4c4b40",
+                "pay_token": USDC,
+                "title": long_unicode
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{l_ask}");
+    let l_summary = l_ask["approval_summary"].as_str().unwrap();
+    assert!(l_summary.len() <= 160, "list summary exceeded 160 bytes: {l_summary}");
+    assert!(l_summary.contains("5 USDC") && l_summary.contains("90%") && l_summary.contains("10%"), "{l_summary}");
+
+    // 7) Cross-session TRANSACTION_APPROVAL_NOT_VISIBLE maps to 409 approval_not_visible.
+    let not_vis_res = super::super::gateway_marketplace_earnings::resale_stage_error_response(
+        "resale_list_failed",
+        anyhow::anyhow!(super::super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE),
+    );
+    assert_eq!(not_vis_res.status(), StatusCode::CONFLICT);
+    let not_vis_bytes = axum::body::to_bytes(not_vis_res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let not_vis_json: Value = serde_json::from_slice(&not_vis_bytes).unwrap();
+    assert_eq!(not_vis_json["code"], "approval_not_visible");
 }

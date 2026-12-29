@@ -171,10 +171,13 @@ export function withdrawAttemptStatusCopy(attempt) {
 export function resaleAttemptStatusCopy(attempt) {
   if (!attempt || typeof attempt !== "object") return "";
   const isCancel = attempt.kind === "cancel";
+  const isRevoke = attempt.kind === "revoke";
   const stepPrefix = attempt.total_steps === 2
     ? `Step ${attempt.step} of 2: `
     : "";
-  const actionName = isCancel
+  const actionName = isRevoke
+    ? "Revoke resale approval"
+    : isCancel
     ? "Cancel resale listing"
     : attempt.stage === "operator_approval"
     ? "Resale approval"

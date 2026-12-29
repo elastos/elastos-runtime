@@ -340,6 +340,7 @@ const TRANSACTION_OPERATION_TITLES = {
   protected_content_resale_approval: "Resale approval",
   protected_content_resale_list: "List for resale",
   protected_content_resale_cancel: "Cancel resale listing",
+  protected_content_resale_revoke: "Revoke resale approval",
 };
 
 export function requestTitle(request) {
