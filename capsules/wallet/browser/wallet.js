@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261228e";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261229a";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261228e";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261228e";
+} from "./wallet-api.js?v=wallet-20261229a";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261229a";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261228e";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261228e";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261228e";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261228e";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261228e";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261228e";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261228e";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261228e";
+} from "./wallet-format.js?v=wallet-20261229a";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261229a";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261229a";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261229a";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261229a";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261229a";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261229a";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261229a";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261228e";
+} from "./wallet-render.js?v=wallet-20261229a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -899,12 +899,19 @@ function formatPerSymbolTotals(fundedAssets) {
 function renderHero(accounts) {
   const totalUsd = accounts.reduce((sum, account) => sum + account.usd, 0);
   const allFunded = fundedAssetsForTotal(accounts);
-  const unavailableSymbols = [...new Set(
-    accounts
-      .flatMap((account) => Array.isArray(account.unavailableAssets) ? account.unavailableAssets : [])
-      .map((asset) => readText(asset.symbol))
-      .filter(Boolean),
-  )];
+  const unavailableBySymbol = new Map();
+  for (const account of accounts) {
+    for (const asset of Array.isArray(account.unavailableAssets) ? account.unavailableAssets : []) {
+      const symbol = readText(asset?.symbol);
+      if (!symbol || unavailableBySymbol.has(symbol)) continue;
+      unavailableBySymbol.set(symbol, {
+        symbol,
+        network: readText(asset?.network) || chainLabel(asset?.chain_namespace),
+      });
+    }
+  }
+  const unavailableEntries = [...unavailableBySymbol.values()];
+  const unavailableSymbols = unavailableEntries.map((entry) => entry.symbol);
   const unpricedAssets = allFunded.filter((asset) => !asset.priceAvailable && !currentPrices[asset.symbol]);
   const missingPrices = unpricedAssets.length;
   const pricedAssets = allFunded.filter((asset) => asset.priceAvailable || Boolean(currentPrices[asset.symbol]));
@@ -959,7 +966,15 @@ function renderHero(accounts) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
   if (unavailableSymbols.length > 0 && currentBalanceRows.length > 0) {
-    balanceStateNode.textContent = "Total unavailable until all balances load.";
+    if (unavailableEntries.length === 1) {
+      const { symbol, network } = unavailableEntries[0];
+      const where = network ? `${symbol} (${network})` : symbol;
+      balanceStateNode.textContent = allFunded.length > 0
+        ? `${where} could not load — total excludes ${symbol}. Loaded balances appear below.`
+        : `${where} could not load. Check your network connection or try refreshing.`;
+    } else {
+      balanceStateNode.textContent = "Some network balances could not load — total is hidden until all balances load.";
+    }
   } else if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
   } else if (missingQuoteSymbol) {

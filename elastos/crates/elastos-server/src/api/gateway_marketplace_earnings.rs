@@ -338,7 +338,11 @@ pub(in crate::api::gateway) async fn marketplace_earnings(
                     "operative": operative,
                     "ledger": meta.and_then(|m| m.ledger.clone()),
                     "token_id": meta.and_then(|m| m.token_id.clone()),
-                    "title": meta.and_then(|m| m.title.clone()).unwrap_or_else(|| format!("Asset {}", short_hex_address(&operative))),
+                    "title": meta
+                        .and_then(|m| m.title.as_deref())
+                        .map(strip_raw_filename_extension)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Asset {}", short_hex_address(&operative))),
                     "role": role,
                     "royalty_units": royalty_units,
                     "royalty_percent_display": royalty_percent_display,

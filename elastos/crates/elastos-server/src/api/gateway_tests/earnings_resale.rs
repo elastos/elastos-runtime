@@ -1238,3 +1238,53 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
     let not_vis_json: Value = serde_json::from_slice(&not_vis_bytes).unwrap();
     assert_eq!(not_vis_json["code"], "approval_not_visible");
 }
+
+#[tokio::test]
+async fn earnings_prefers_clean_display_title_over_raw_filename() {
+    let mut chain = EarningsResaleChainState::default();
+    chain.eth_rewards = "0xde0b6b3a7640000".to_string(); // 1 ETH
+    let env = EarningsResaleEnv::new(true, chain).await;
+
+    // Seed an earnings index entry with a raw filename first, then a listing with a clean title.
+    super::super::gateway_marketplace_earnings::record_principal_earnings_operative(
+        &env.data_dir,
+        &env.authority.principal_id,
+        OP_A,
+        Some(LEDGER),
+        Some(TOKEN_ID),
+        Some("valley-atlas-final.mp4"),
+        "creator",
+    )
+    .unwrap();
+    let (status, list_raw) = env
+        .call(&env.market_token, "GET", "/api/apps/marketplace/earnings", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_raw}");
+    assert_eq!(list_raw["positions"][0]["title"], "valley-atlas-final");
+
+    // Write a local creator runtime-listing carrying a cleaner display title.
+    let listings_dir = env.data_dir.join("protected-content/runtime-listings");
+    std::fs::create_dir_all(&listings_dir).unwrap();
+    std::fs::write(
+        listings_dir.join("sample.json"),
+        json!({
+            "origin": {
+                "kind": "local_creator",
+                "principal_id": env.authority.principal_id,
+            },
+            "package": {
+                "operative": OP_A,
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "display_name": "Valley Atlas",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, list_clean) = env
+        .call(&env.market_token, "GET", "/api/apps/marketplace/earnings", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_clean}");
+    assert_eq!(list_clean["positions"][0]["title"], "Valley Atlas");
+}

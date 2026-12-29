@@ -511,6 +511,36 @@ pub(in crate::api::gateway) async fn withdraw_lock(
     lock
 }
 
+const RAW_FILENAME_EXTENSIONS: &[&str] = &[
+    ".mp4", ".mov", ".webm", ".mkv", ".m4a", ".mp3", ".wav", ".flac", ".pdf", ".epub", ".png",
+    ".jpg", ".jpeg",
+];
+
+pub(super) fn looks_like_raw_filename(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    RAW_FILENAME_EXTENSIONS
+        .iter()
+        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+pub(super) fn strip_raw_filename_extension(value: &str) -> String {
+    let trimmed = value.trim();
+    if !looks_like_raw_filename(trimmed) {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in RAW_FILENAME_EXTENSIONS {
+        if lower.len() > ext.len() && lower.ends_with(ext) {
+            return trimmed[..trimmed.len() - ext.len()].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn merge_candidate(
     map: &mut BTreeMap<String, OperativeCandidateMeta>,
     operative: &str,
@@ -537,8 +567,16 @@ fn merge_candidate(
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| v.starts_with("0x"));
     }
-    if entry.title.is_none() {
-        entry.title = sanitize_purchase_display_title(title);
+    if let Some(candidate_title) = sanitize_purchase_display_title(title) {
+        let should_replace = match entry.title.as_deref() {
+            None => true,
+            Some(existing) => {
+                looks_like_raw_filename(existing) && !looks_like_raw_filename(&candidate_title)
+            }
+        };
+        if should_replace {
+            entry.title = Some(candidate_title);
+        }
     }
     if let Some(hint) = role_hint.filter(|h| !h.is_empty()) {
         entry.role_hints.insert(hint.to_string());

@@ -202,6 +202,96 @@ test("accountDisplayBalance never shows partial USD or mixes symbols across EVM 
     ],
   };
   assert.equal(accountDisplayBalance(allPriced, { ELA: { usd: 2 }, ETH: { usd: 3000 } }, "usd"), "$1,503");
+
+  const escUnavailable = {
+    balanceAvailable: true,
+    priceAvailable: true,
+    hasUnavailableAssets: true,
+    usd: 1525,
+    symbol: "",
+    amount: 0,
+    unavailableAssets: [{ symbol: "ELA", network: "Elastos Smart Chain", available: false, unavailable: true }],
+    assets: [
+      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
+      { symbol: "USDC", amount: 25, rawValue: 25n * 10n ** 6n, available: true, priceAvailable: true, usd: 25 },
+      { symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true, network: "Elastos Smart Chain" },
+    ],
+  };
+  assert.equal(
+    accountDisplayBalance(escUnavailable, { ETH: { usd: 3000 }, USDC: { usd: 1 } }, "usd"),
+    "0.5 ETH · 25 USDC · ELA unavailable",
+  );
+
+  const usdcUnavailable = {
+    balanceAvailable: true,
+    priceAvailable: true,
+    hasUnavailableAssets: true,
+    usd: 1500,
+    symbol: "",
+    amount: 0,
+    unavailableAssets: [{ symbol: "USDC", network: "Base", available: false, unavailable: true }],
+    assets: [
+      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
+      { symbol: "USDC", amount: 0, rawValue: 0n, available: false, unavailable: true, network: "Base" },
+    ],
+  };
+  assert.equal(
+    accountDisplayBalance(usdcUnavailable, { ETH: { usd: 3000 } }, "usd"),
+    "0.5 ETH · USDC unavailable",
+  );
+
+  const noneLoaded = {
+    balanceAvailable: false,
+    priceAvailable: false,
+    hasUnavailableAssets: true,
+    usd: 0,
+    symbol: "ELA",
+    amount: 0,
+    unavailableAssets: [{ symbol: "ELA", network: "Elastos Smart Chain", available: false, unavailable: true }],
+    assets: [{ symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true }],
+  };
+  assert.equal(accountDisplayBalance(noneLoaded, {}, "usd"), "ELA unavailable");
+
+  const multiNoneLoaded = {
+    ...noneLoaded,
+    unavailableAssets: [
+      { symbol: "ELA", available: false, unavailable: true },
+      { symbol: "USDC", available: false, unavailable: true },
+    ],
+    assets: [
+      { symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true },
+      { symbol: "USDC", amount: 0, rawValue: 0n, available: false, unavailable: true },
+    ],
+  };
+  assert.equal(accountDisplayBalance(multiNoneLoaded, {}, "usd"), "Unavailable");
+});
+
+test("activityTitle names confirmed product operations while preserving generic send label", () => {
+  const base = {
+    request_id: "req-op-1",
+    capsule_id: "marketplace",
+    requesting_app_name: "Marketplace",
+    intent: "transaction_intent",
+    status: "completed",
+    effect_outcome: "confirmed",
+    transaction_hash: "0x" + "12".repeat(32),
+  };
+  assert.equal(
+    activityTitle({ ...base, product_operation: "protected_content_earnings_withdraw" }),
+    "Marketplace · Withdraw earnings confirmed",
+  );
+  assert.equal(
+    activityTitle({ ...base, product_operation: "protected_content_resale_revoke" }),
+    "Marketplace · Revoke resale approval confirmed",
+  );
+  assert.equal(
+    activityTitle({ ...base, product_operation: "protected_content_purchase_buy" }),
+    "Marketplace · Purchase payment confirmed",
+  );
+  assert.equal(
+    activityTitle({ ...base, capsule_id: "wallet", requesting_app_name: "Wallet" }),
+    "Wallet · Confirmed transaction",
+  );
 });
 
 test("requestTitle reuses Inbox operation labels for protected-content requests", async () => {

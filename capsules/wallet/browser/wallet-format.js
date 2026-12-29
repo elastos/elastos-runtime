@@ -153,9 +153,19 @@ export function accountDisplayBalance(account, prices, displayCurrency) {
     ? account.unavailableAssets.filter((asset) => asset && asset.symbol)
     : [];
   if (unavailable.length > 0) {
-    return unavailable.length === 1
+    const unavailableLabel = unavailable.length === 1
       ? `${unavailable[0].symbol} unavailable`
       : "Unavailable";
+    if (funded.length === 0) {
+      return unavailableLabel;
+    }
+    const fundedSummary = funded
+      .map((asset) => (asset.symbol ? `${formatAmount(asset.amount)} ${asset.symbol}` : formatAmount(asset.amount)))
+      .join(" · ");
+    const unavailSuffix = unavailable.length === 1
+      ? `${unavailable[0].symbol} unavailable`
+      : "some balances unavailable";
+    return `${fundedSummary} · ${unavailSuffix}`;
   }
   if (funded.length > 0) {
     const anyUnpriced = funded.some((asset) => !asset.priceAvailable && !prices?.[asset.symbol]);
@@ -342,6 +352,21 @@ const TRANSACTION_OPERATION_TITLES = {
   protected_content_resale_cancel: "Cancel resale listing",
   protected_content_resale_revoke: "Revoke resale approval",
 };
+
+export function hasKnownOperationTitle(request) {
+  const intent = request?.intent;
+  if (
+    intent === "protected_content_rights_signature"
+    || request?.resource === "elastos://protected-content/rights-signature"
+  ) {
+    return true;
+  }
+  return (
+    intent === "transaction_intent"
+    && typeof request?.product_operation === "string"
+    && Object.hasOwn(TRANSACTION_OPERATION_TITLES, request.product_operation)
+  );
+}
 
 export function requestTitle(request) {
   const intent = request?.intent;

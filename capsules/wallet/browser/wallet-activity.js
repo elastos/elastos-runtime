@@ -1,4 +1,4 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261228e";
+import { hasKnownOperationTitle, readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261229a";
 
 export function isReconcilableNativeSend(request) {
   if (readText(request?.capsule_id) !== "wallet") return false;
@@ -130,6 +130,7 @@ export function activityTitle(request) {
   if (outcome === "confirmed") {
     if (dismissed) return `${capsule} · Transaction confirmed (request was dismissed)`;
     if (expiredAfterHandoff) return `${capsule} · Transaction confirmed (request expired after handoff)`;
+    if (hasKnownOperationTitle(request)) return `${capsule} · ${requestTitle(request)} confirmed`;
     return `${capsule} · Confirmed transaction`;
   }
   if (dismissed) {

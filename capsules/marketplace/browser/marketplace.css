@@ -4601,9 +4601,16 @@ button {
 }
 
 .earnings-header-actions .earnings-subtitle {
+  flex: 1 1 200px;
+  min-width: 0;
   margin: 0;
   font-size: 13px;
   color: var(--muted);
+}
+
+.earnings-header-actions .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .earnings-list {
@@ -4713,6 +4720,7 @@ button {
   color: var(--text);
   font-size: 12.5px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 :root[data-el-theme="light"] .earnings-pending-note,
@@ -4780,6 +4788,7 @@ button {
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .resale-active-summary {
@@ -4787,12 +4796,14 @@ button {
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .resale-error-note {
   margin: 0;
   font-size: 12.5px;
   color: var(--danger, #c62828);
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 720px) {
