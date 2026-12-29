@@ -16170,6 +16170,172 @@ async fn adoption_binds_to_a_listing_already_held_on_the_same_terms() {
     assert_eq!(closed["status"], "ok", "{closed}");
 }
 
+/// Secondary resale purchases of the exact same immutable asset bind to an
+/// already-held imported listing (e.g. from Open link at the creator's price)
+/// without overwriting it, record the actual reseller terms, report
+/// `access_state: "purchased"`, and open cleanly. A held listing with a
+/// mismatched key commitment is still refused.
+#[tokio::test]
+async fn adoption_binds_market_resale_purchase_to_held_listing_from_another_seller() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+
+    let asset = publish_two_runtime_market_asset().await;
+    let package = asset.package.clone();
+    let mint_id = elastos_protected_content_contracts::Digest32::new(
+        hex::decode(&package.mint_id).unwrap().try_into().unwrap(),
+    );
+    let creator_record = crate::protected_content_runtime::load_runtime_custody_listing(
+        asset._runtime_a.path(),
+        mint_id,
+    )
+    .unwrap()
+    .unwrap();
+    let crate::protected_content_runtime::RuntimeCustodyListingOrigin::LocalCreator {
+        listing_uri,
+        ..
+    } = creator_record.origin.clone()
+    else {
+        panic!("the creator's own listing is LocalCreator");
+    };
+    let reseller = "0x15794141774e5beba267c096a759fc22be0a8840";
+    let creator_price = "0x989680";
+    let mut held_pkg = creator_record.package.clone();
+    assert!(!held_pkg.seller_address.eq_ignore_ascii_case(reseller));
+    assert_ne!(held_pkg.price, creator_price);
+    held_pkg.price = creator_price.to_string();
+    let held_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        serde_json::to_vec(&held_pkg).unwrap(),
+    ));
+    let imported = crate::protected_content_runtime::RuntimeCustodyListingRecord {
+        origin: crate::protected_content_runtime::RuntimeCustodyListingOrigin::Imported {
+            listing_uri: listing_uri.clone(),
+            package_sha256: held_digest,
+        },
+        package: held_pkg,
+        ..creator_record.clone()
+    };
+    imported.validate().unwrap();
+
+    let buyer = adoption_buyer(&asset).await;
+    crate::protected_content_runtime::persist_runtime_custody_listing(
+        buyer.runtime.path(),
+        &imported,
+    )
+    .unwrap();
+
+    let mut resale_package = package.clone();
+    resale_package.seller_address = reseller.to_string();
+    let resale_price = resale_package.price.clone();
+
+    let complete = complete_adoption_market_purchase(&buyer, &resale_package).await;
+    assert_eq!(complete["adoption"], "adopted", "{complete}");
+
+    let held = crate::protected_content_runtime::load_runtime_custody_listing(
+        buyer.runtime.path(),
+        mint_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(held.origin, imported.origin, "the held listing is kept");
+    assert_eq!(held.package, imported.package, "creator terms stay intact");
+
+    let purchase = crate::protected_content_runtime::load_runtime_custody_purchase(
+        buyer.runtime.path(),
+        &buyer.buyer.principal_id,
+        mint_id,
+    )
+    .unwrap()
+    .expect("the resale purchase is recorded");
+    assert_eq!(
+        purchase.acquisition,
+        crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Market
+    );
+    assert_eq!(purchase.listing_sha256, imported.portable_package_digest());
+    assert_eq!(purchase.seller_address, reseller);
+    assert_eq!(purchase.price, resale_price);
+
+    let (_, listed) = post_library(
+        buyer.app.clone(),
+        &buyer.market_token,
+        "list_runtime_custody",
+        json!({}),
+    )
+    .await;
+    assert_eq!(listed["status"], "ok", "{listed}");
+    let row = listed["data"]["listings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mint_id"] == package.mint_id)
+        .expect("resale purchase appears on buyer shelf");
+    assert_eq!(row["access_state"], "purchased", "{row}");
+
+    let player_token = projection_launch_token_for_authority_context(
+        buyer.runtime.path(),
+        ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
+        &buyer.buyer,
+    );
+    let (_, opened) = post_library(
+        buyer.app.clone(),
+        &player_token,
+        "open_viewer",
+        json!({"mint_id": package.mint_id}),
+    )
+    .await;
+    assert_eq!(opened["status"], "ok", "{opened}");
+    let viewer_handle = opened["data"]["viewer_session_handle"].clone();
+    let (_, closed) = post_library(
+        buyer.app.clone(),
+        &player_token,
+        "close_viewer",
+        json!({"mint_id": package.mint_id, "viewer_session_handle": viewer_handle}),
+    )
+    .await;
+    assert_eq!(closed["status"], "ok", "{closed}");
+
+    // Mismatched content key commitment on the held listing must still refuse adoption.
+    let bad_buyer = adoption_buyer(&asset).await;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let mut bad_commitment = base64
+        .decode(&creator_record.package.content_key_commitment_base64)
+        .unwrap();
+    bad_commitment[0] ^= 0x01;
+    let mut bad_pkg = creator_record.package.clone();
+    bad_pkg.content_key_commitment_base64 = base64.encode(bad_commitment);
+    let bad_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        serde_json::to_vec(&bad_pkg).unwrap(),
+    ));
+    let bad_listing = crate::protected_content_runtime::RuntimeCustodyListingRecord {
+        origin: crate::protected_content_runtime::RuntimeCustodyListingOrigin::Imported {
+            listing_uri,
+            package_sha256: bad_digest,
+        },
+        package: bad_pkg,
+        ..creator_record
+    };
+    crate::protected_content_runtime::persist_runtime_custody_listing(
+        bad_buyer.runtime.path(),
+        &bad_listing,
+    )
+    .unwrap();
+    let refused = complete_adoption_market_purchase(&bad_buyer, &resale_package).await;
+    assert_eq!(refused["adoption"], "pending", "{refused}");
+    assert!(
+        crate::protected_content_runtime::load_runtime_custody_purchase(
+            bad_buyer.runtime.path(),
+            &bad_buyer.buyer.principal_id,
+            mint_id,
+        )
+        .unwrap()
+        .is_none(),
+        "mismatched key commitment must not produce a purchase record"
+    );
+}
+
 /// A buyer Home holding an imported copy of the creator's listing, so the
 /// Library `buy` (the listing-package path) can buy the same item that
 /// Marketplace `buy_offer` names.

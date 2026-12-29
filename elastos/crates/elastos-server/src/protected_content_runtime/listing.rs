@@ -2494,10 +2494,17 @@ pub(crate) async fn adopt_runtime_market_listing(
             persist_runtime_custody_listing(data_dir, &expected)?;
             expected
         }
-        // One listing per mint on a Home. A listing this Home already holds
-        // on other terms -- another seller or price -- is never overwritten by
-        // a purchase that does not match it (per-purchase terms on the open
-        // path are a recorded follow-up).
+        // Same immutable asset held from another seller/price (e.g. a resale):
+        // keep the held listing intact and bind the market purchase to it.
+        Some(existing)
+            if unlisted::runtime_listing_matches_market_asset(
+                &existing.package,
+                &expected.package,
+            ) =>
+        {
+            existing.validate()?;
+            existing
+        }
         Some(_) => anyhow::bail!(RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE),
         None => {
             persist_runtime_custody_listing(data_dir, &expected)?;
@@ -2515,15 +2522,19 @@ pub(crate) async fn adopt_runtime_market_listing(
             content_id: expected.package.content_id.clone(),
             cid: expected.package.content_cid.clone(),
             listing_sha256: expected.portable_package_digest(),
-            seller_address: expected.package.seller_address.clone(),
+            seller_address: purchase.offer.seller.to_ascii_lowercase(),
             chain_namespace: expected.package.chain_namespace.clone(),
             network: expected.package.network.clone(),
             ledger: expected.package.ledger.clone(),
             token_id: expected.package.token_id.clone(),
             operative: expected.package.operative.clone(),
-            price: expected.package.price.clone(),
-            pay_token: expected.package.pay_token.clone(),
-            payment_processor: expected.package.payment_processor.clone(),
+            price: purchase.offer.price.clone(),
+            pay_token: purchase.offer.pay_token.to_ascii_lowercase(),
+            payment_processor: purchase
+                .offer
+                .payment_processor
+                .as_deref()
+                .map(str::to_ascii_lowercase),
             availability_receipt_digest: expected.availability.purchase_digest(),
             account_id: purchase.account_id.clone(),
             address: purchase.address.clone(),

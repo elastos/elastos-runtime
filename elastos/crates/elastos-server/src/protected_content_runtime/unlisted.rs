@@ -140,3 +140,38 @@ pub(crate) fn granted_viewer_listing(
     }
     Ok(found)
 }
+
+/// Whether two listing packages name the exact same immutable protected asset,
+/// custody policy, key commitment, and on-chain token (differing only in offer
+/// terms such as seller, price, pay token, processor, or mint metadata).
+pub(super) fn runtime_listing_matches_market_asset(
+    existing: &RuntimePortableListingPackage,
+    expected: &RuntimePortableListingPackage,
+) -> bool {
+    let same_kid =
+        crate::protected_content_market::normalize_runtime_market_kid(&existing.content_access_id)
+            .zip(
+                crate::protected_content_market::normalize_runtime_market_kid(
+                    &expected.content_access_id,
+                ),
+            )
+            .is_some_and(|(left, right)| left == right);
+    existing.mint_id == expected.mint_id
+        && existing.content_id == expected.content_id
+        && existing.content_cid == expected.content_cid
+        && existing.metadata_cid == expected.metadata_cid
+        && existing.chain_namespace == expected.chain_namespace
+        && existing.network == expected.network
+        && existing.ledger.eq_ignore_ascii_case(&expected.ledger)
+        && existing.token_id.eq_ignore_ascii_case(&expected.token_id)
+        && existing.operative.eq_ignore_ascii_case(&expected.operative)
+        && same_kid
+        && existing.media_identity_base64 == expected.media_identity_base64
+        && existing.content_identity_base64 == expected.content_identity_base64
+        && existing.key_envelope_identity_base64 == expected.key_envelope_identity_base64
+        && existing.rights_policy_identity_base64 == expected.rights_policy_identity_base64
+        && existing.content_key_commitment_base64 == expected.content_key_commitment_base64
+        && existing.sealed_rights_policy_base64 == expected.sealed_rights_policy_base64
+        && existing.pool_mint_share_b64 == expected.pool_mint_share_b64
+        && existing.remote_seal == expected.remote_seal
+}

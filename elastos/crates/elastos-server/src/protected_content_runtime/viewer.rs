@@ -3804,12 +3804,15 @@ pub(super) fn validate_runtime_custody_viewer_asset(
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| anyhow::anyhow!(RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE))?;
     let granted = purchase.acquisition == RuntimeCustodyAcquisitionV1::Granted;
-    // A purchase is bound to the exact package it paid on. A granted copy
-    // paid nothing and was offered on no terms, so it is bound to the item
-    // and its content alone: a real listing that later replaces the granted
-    // one (another person's purchase, or the creator's package) leaves it
-    // opening. The KID is bound below, by the grant's own evidence.
+    let market_bound = purchase.acquisition == RuntimeCustodyAcquisitionV1::Market
+        && purchase.listing_sha256 == listing.portable_package_digest();
+    // A legacy listing-package purchase is bound to the exact offer terms in
+    // `listing.package`. A market purchase (including secondary resale) records
+    // the settled offer it paid while binding to the held listing digest of the
+    // same immutable asset. A granted copy paid nothing and binds to the item
+    // and its content alone.
     let terms_match = granted
+        || market_bound
         || (purchase.listing_sha256 == listing.portable_package_digest()
             && purchase
                 .seller_address
