@@ -2091,7 +2091,10 @@ pub(super) fn reconcile_imported_runtime_listing_record(
             if existing.package.display_name == source_name {
                 expected.package.display_name = source_name.to_string();
             }
+            // The marketplace comparison permits different offer terms and
+            // ignores titles. Import accepts only the two verified names above.
             let matches_held_asset = existing.package != expected.package
+                && existing.package.display_name == expected.package.display_name
                 && unlisted::runtime_listing_matches_market_asset(
                     &existing.package,
                     &expected.package,

@@ -1122,6 +1122,39 @@ fn import_reconciles_multi_copy_source_onto_adopted_listing_and_rejects_conflict
         Some(source.listing_uri.as_str())
     );
 
+    // The quantity may differ, but the held title still needs to be the
+    // public title or the original source filename, even after a partial write.
+    for held in [&adopted, &merged] {
+        let mut retry = held.clone();
+        retry.package.display_name = "Unrelated title".to_string();
+        assert!(super::super::reconcile_imported_runtime_listing_record(
+            retry.clone(),
+            incoming.clone(),
+            "Creator Source Filename.mp4",
+        )
+        .is_err());
+        retry.package.display_name = "Creator Source Filename.mp4".to_string();
+        let saved = super::super::reconcile_imported_runtime_listing_record(
+            retry.clone(),
+            incoming.clone(),
+            "Creator Source Filename.mp4",
+        )
+        .expect("the verified source filename is a valid earlier title");
+        if held.origin.listing_uri().is_none() {
+            let saved = saved.expect("repair the missing source");
+            assert_eq!(
+                saved.origin.listing_uri(),
+                Some(source.listing_uri.as_str())
+            );
+            assert_eq!(
+                saved.portable_package_digest(),
+                retry.portable_package_digest()
+            );
+        } else {
+            assert!(saved.is_none(), "a verified retry needs no write");
+        }
+    }
+
     // 2) Re-importing the exact same source stays idempotent (and keeps digest if newer).
     assert!(super::super::reconcile_imported_runtime_listing_record(
         merged.clone(),
