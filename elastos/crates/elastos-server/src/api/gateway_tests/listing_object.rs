@@ -2599,6 +2599,136 @@ async fn guard_listing_keeps_a_holder_failing_in_transit_retryable() {
     assert_eq!(answer, json!({ "code": "unavailable" }));
 }
 
+/// This Home's public IPFS store, holding `files` (path -> bytes) for any
+/// folder. It records the path of each `runtime_public_cat` it is asked.
+struct PublicCatStub(Arc<std::sync::Mutex<(HashMap<String, Vec<u8>>, Vec<String>)>>);
+
+#[async_trait::async_trait]
+impl Provider for PublicCatStub {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw requests only".into()))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["public-ipfs"]
+    }
+
+    fn name(&self) -> &'static str {
+        "public-cat-stub"
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let mut store = self.0.lock().unwrap();
+        assert_eq!(request["op"], "runtime_public_cat", "{request}");
+        let path = request["path"].as_str().unwrap_or_default().to_string();
+        store.1.push(path.clone());
+        Ok(match store.0.get(&path) {
+            Some(bytes) => json!({
+                "status": "ok",
+                "data": { "data": base64::engine::general_purpose::STANDARD.encode(bytes) }
+            }),
+            None => listing_stub_error("not_found"),
+        })
+    }
+}
+
+/// Register a public IPFS store holding `files`; returns what it was asked.
+async fn with_public_store(
+    env: &ListingEnv,
+    files: &[(&str, Vec<u8>)],
+) -> Arc<std::sync::Mutex<(HashMap<String, Vec<u8>>, Vec<String>)>> {
+    let store = Arc::new(std::sync::Mutex::new((
+        files
+            .iter()
+            .map(|(path, bytes)| (path.to_string(), bytes.clone()))
+            .collect(),
+        Vec::new(),
+    )));
+    env.state
+        .provider_registry
+        .as_ref()
+        .unwrap()
+        .register_runtime_provider_target(
+            crate::public_ipfs_store::PUBLIC_IPFS_TARGET,
+            Arc::new(PublicCatStub(store.clone())),
+        )
+        .await
+        .unwrap();
+    store
+}
+
+/// Holders that failed on the way are no answer, so the folder is read from
+/// this Home's public IPFS store within the same deadline, as after
+/// `no_holder` or a private-read timeout.
+#[tokio::test]
+async fn listing_reads_the_document_from_public_ipfs_when_holders_fail_in_transit() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        document_held_by_no_one(crate::carrier::CARRIER_FETCH_IN_TRANSIT_CODE),
+    )
+    .await;
+    let public = with_public_store(
+        &env,
+        &[(
+            "metadata.json",
+            serde_json::to_vec(&elastos_v1_metadata(LISTING_KID)).unwrap(),
+        )],
+    )
+    .await;
+    let (status, object) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["item"]["kid"], LISTING_KID, "{object}");
+    assert_eq!(public.lock().unwrap().1, vec!["metadata.json".to_string()]);
+}
+
+/// The public store has nothing either: the answer is today's, the
+/// retryable `unavailable` for a link, and unknown readability for an item.
+#[tokio::test]
+async fn listing_keeps_in_transit_retryable_when_public_ipfs_has_nothing() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        document_held_by_no_one(crate::carrier::CARRIER_FETCH_IN_TRANSIT_CODE),
+    )
+    .await;
+    let public = with_public_store(&env, &[]).await;
+    let (status, object) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["asset"]["readability"], "unknown", "{object}");
+    let (status, answer) = env
+        .post(token_uri_start(&format!("elastos://{LISTING_FOLDER}")))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer, json!({ "code": "unavailable" }));
+    assert!(
+        !public.lock().unwrap().1.is_empty(),
+        "the public store was asked"
+    );
+}
+
+/// A folder that lacks the file is a definite answer: no public read.
+#[tokio::test]
+async fn listing_asks_public_ipfs_nothing_for_a_file_the_folder_lacks() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "other.json", &json!({})),
+    )
+    .await;
+    let public = with_public_store(
+        &env,
+        &[(
+            "metadata.json",
+            serde_json::to_vec(&elastos_v1_metadata(LISTING_KID)).unwrap(),
+        )],
+    )
+    .await;
+    let _ = env.post(item_start()).await;
+    assert!(
+        public.lock().unwrap().1.is_empty(),
+        "public store asked: {:?}",
+        public.lock().unwrap().1
+    );
+}
+
 /// C: once the chain has located the item, its document is read beside the
 /// offers rather than before them, so offers the chain cannot state answer
 /// `unavailable` without waiting for a document that does not come.
