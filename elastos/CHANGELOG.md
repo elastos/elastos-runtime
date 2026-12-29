@@ -20,9 +20,9 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - New Homes create a default wallet during setup so it is included in your first Recovery Kit.
 - The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
 - In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
-- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- From Library you can send a file to Creator, follow the four steps to protect and list it, and back up a Recovery Kit before your first sale.
 - In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
-- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home. In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
 - Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
 - In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
 - When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
@@ -63,7 +63,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Added
 
-- Creator follows a four-step publishing studio (Choose, Describe, Review, Done) with inline channel creation, private drafts, cover resizing, duration-limited previews, and live net payout estimates.
+- Creator guides you through four steps (Choose, Describe, Publish, Done). You can create a channel, save a private draft, resize a cover, set the preview length and check your estimated proceeds.
+- In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
 - Creator and Elacity Reader support EPUB books alongside PDF documents, and Marketplace organizes document releases under the Documents filter including Adult Content filtering.
 - Library supports chunked media uploads up to 200 MiB and displays the upload size limit before transfer.
 - Inbox groups requests and records into Pending, Permissions, and History with direct navigation to the matching item and consistent pending counts across Home.
@@ -94,7 +95,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Protected playback still requires explicit Wallet approval per bounded viewing session (up to 30 minutes) and verifies ownership before releasing decryption keys; local decryption cannot prevent a modified client from retaining data it already decrypted.
 - The public web viewer for wallet-only playback remains supported, and Home keeps local encrypted content delivery separate from key authorization.
 - An underlying elliptic-curve cryptographic library vulnerability is fixed in this release.
-- Known issue: creator earnings withdrawal (#787), owner-initiated resale controls (#788), and replacement pool member catch-up (#647) are not yet available in this release. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+- A replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647). Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
 ## [2.1.0-rc.4] - 2026-12-17
 

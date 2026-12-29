@@ -1268,8 +1268,10 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
 
 #[tokio::test]
 async fn earnings_prefers_clean_display_title_over_raw_filename() {
-    let mut chain = EarningsResaleChainState::default();
-    chain.eth_rewards = "0xde0b6b3a7640000".to_string(); // 1 ETH
+    let chain = EarningsResaleChainState {
+        eth_rewards: "0xde0b6b3a7640000".to_string(), // 1 ETH
+        ..Default::default()
+    };
     let env = EarningsResaleEnv::new(true, chain).await;
 
     // Seed an earnings index entry with a raw filename first, then a listing with a clean title.

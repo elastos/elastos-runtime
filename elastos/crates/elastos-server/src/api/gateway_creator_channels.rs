@@ -494,7 +494,7 @@ pub(in crate::api::gateway) fn prepare_creator_channel_create_tx(
     // Authoritative display terms are derived from the verified signed value
     // and chain namespace rather than trusting a free-form provider summary.
     let Some(approval_summary) =
-        format_channel_create_approval_summary(&trimmed_name, &network_label, &fee_display)
+        format_channel_create_approval_summary(trimmed_name, &network_label, &fee_display)
     else {
         return Err((
             StatusCode::BAD_REQUEST,

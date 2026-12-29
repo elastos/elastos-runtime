@@ -1293,7 +1293,12 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
 
         source = (WORKFLOW.parent / "release-package.yml").read_text()
-        mac_steps = steps("mac", jobs(source))
+        release = jobs(source)
+        environment = field(release["mac"], "environment")
+        self.assertEqual(evaluate(environment, {"inputs.build_only": True}), "macos-build-only")
+        self.assertEqual(evaluate(environment, {"inputs.build_only": False}), "macos-signing")
+        self.assertEqual(source.count("macos-signing"), 1)
+        mac_steps = steps("mac", release)
         configure, = [s for s in mac_steps if s.startswith("name: configure macOS Developer ID signing\n")]
         build_idx = next(i for i, s in enumerate(mac_steps)
                          if s.startswith("name: build N, then N+1 with N's support, each in fresh Cargo directories\n"))
@@ -1303,8 +1308,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLess(mac_steps.index(configure), build_idx)
         self.assertGreater(mac_steps.index(cleanup), parity_idx)
         self.assertEqual(field(cleanup, "if"), "always() && env.ELASTOS_MACOS_SIGN_KEYCHAIN != ''")
-        self.assertIn("APPLE_DEVELOPER_ID_P12_BASE64", configure)
-        self.assertIn("APPLE_DEVELOPER_ID_IDENTITY", configure)
+        self.assertEqual(field(configure, "if"), "${{ !inputs.build_only }}")
+        for suffix in ("P12_BASE64", "P12_PASSWORD", "IDENTITY"):
+            ref = "secrets.APPLE_DEVELOPER_ID_" + suffix
+            self.assertIn(ref, configure)
+            self.assertEqual(source.count(ref), 1, ref)
         self.assertIn("ELASTOS_MACOS_SIGN_REQUIRED=1", configure)
         self.assertIn("/usr/bin/codesign --verify --strict --verbose=2", mac_steps[parity_idx])
 

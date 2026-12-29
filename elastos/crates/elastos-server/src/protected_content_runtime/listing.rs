@@ -2043,12 +2043,10 @@ pub(crate) async fn import_runtime_custody_listing(
     let mint_id = expected.package.mint_id.clone();
     if let Some(existing) = existing {
         if let Some(merged) =
-            reconcile_imported_runtime_listing_record(existing, expected, &source_name).map_err(
-                |err| {
+            reconcile_imported_runtime_listing_record(existing, expected, &source_name)
+                .inspect_err(|_| {
                     stage.finish("conflict");
-                    err
-                },
-            )?
+                })?
         {
             stage.checked(persist_runtime_custody_listing(data_dir, &merged))?;
         }
