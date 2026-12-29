@@ -3315,7 +3315,7 @@ async function run() {
         && ownedState.stock === ""
         && !/available/.test(ownedState.text)
         && !/Purchased/.test(ownedState.text)
-        && ownedState.actions.join("|") === "card-menu|download-copy|open-media",
+        && ownedState.actions.join("|") === "card-menu|download-copy|list-catalog-item|open-media",
       "A copy this Home holds says it is in the Library instead of naming a price or a stock again",
       ownedState,
     );

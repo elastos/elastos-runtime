@@ -285,7 +285,45 @@ async function startFixtureServer() {
       return json(200, { status: "confirmed", active_listing: null });
     }
     if (url.pathname === "/api/provider/object/list_runtime_custody") {
-      return json(200, { status: "ok", data: { schema: "elastos.library.runtime-custody-listings/v1", truncated: false, listings: [] } });
+      return json(200, {
+        status: "ok",
+        data: {
+          schema: "elastos.library.runtime-custody-listings/v1",
+          truncated: false,
+          listings: [
+            {
+              schema: "elastos.library.runtime-custody-listing/v1",
+              mint_id: "1".repeat(64),
+              display_name: "Resellable Feature",
+              listing_uri: `elastos://${ASSET_CID}`,
+              metadata_cid: ASSET_CID,
+              content_kind: "media",
+              mime_type: "video/mp4",
+              codecs: "avc1.640028",
+              quantity: "0x1",
+              price: "0x1e8480",
+              pay_token: USDC,
+              seller_address: `0x${"22".repeat(20)}`,
+              chain_namespace: "eip155:8453",
+              ledger: LEDGER,
+              token_id: "0x1",
+              published_at: 1_760_000_000,
+              purchase_in_flight: false,
+              access_state: "purchased",
+              availability: {
+                schema: "elastos.library.runtime-custody-availability-summary/v1",
+                status: "last_verified_fetch",
+                checked_at: 1_760_000_000,
+                required_replicas: 1,
+                observed_replicas: 1,
+                receipt_digest: "",
+                recheck_before_buy: true,
+                recheck_before_open: true,
+              },
+            },
+          ],
+        },
+      });
     }
     if (url.pathname === "/api/protected-content/default-pool/status") {
       return json(200, { configured: true, state: "ready", can_connect_default: false, startup_in_progress: false });

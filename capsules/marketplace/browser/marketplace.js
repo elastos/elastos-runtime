@@ -3703,16 +3703,24 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const mint = escapeAttr(listing.mintId);
     const downloading = pendingDownloads.has(listing.mintId);
     const share = state === "mine";
+    const canList = state === "owned" && Boolean(listing.ledger && listing.tokenId);
+    const listAttrs = canList
+      ? `data-ledger="${escapeAttr(listing.ledger)}" data-token="${escapeAttr(listing.tokenId)}"`
+      : "";
+    const buying = canList && catalogListingLoading.has(catalogLedgerKey(listing));
     if (!overflow) {
       return `${share
         ? `<button class="btn btn-icon ${size}" type="button" data-action="share-listing" data-mint="${mint}" aria-label="Share listing">${spriteIcon("i-share", "", "width:17px;height:17px")}</button>`
         : ""}
-        <button class="btn btn-icon ${size}" type="button" data-action="download-copy" data-mint="${mint}" aria-label="Download"${downloading ? " disabled aria-busy=\"true\"" : ""}>${spriteIcon("i-download", "", "width:17px;height:17px")}</button>`;
+        <button class="btn btn-icon ${size}" type="button" data-action="download-copy" data-mint="${mint}" aria-label="Download"${downloading ? " disabled aria-busy=\"true\"" : ""}>${spriteIcon("i-download", "", "width:17px;height:17px")}</button>${canList
+        ? `<button class="btn btn-icon ${size}" type="button" data-action="list-catalog-item" ${listAttrs} aria-label="List for resale"${buying ? " disabled aria-busy=\"true\"" : ""}>${spriteIcon("i-plus", "", "width:17px;height:17px")}</button>`
+        : ""}`;
     }
     const target = `data-mint="${mint}"`;
     return cardMenuMarkup([
       ...(share ? [{ action: "share-listing", label: "Share", icon: "i-share", attrs: target }] : []),
       { action: "download-copy", label: "Download", icon: "i-download", attrs: target, busy: downloading },
+      ...(canList ? [{ action: "list-catalog-item", label: "List", icon: "i-plus", attrs: listAttrs, busy: buying }] : []),
     ], { trigger: target, size });
   }
 
@@ -5934,7 +5942,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           || (!beforeMints.has(item.mintId) && item.accessState === "available")
           || item.listingUri === normalizedUri,
         );
-        if (imported && imported.accessState === "available" && imported.ledger && imported.tokenId
+        if (imported && (imported.accessState === "available" || imported.accessState === "purchased")
+            && imported.ledger && imported.tokenId
             && typeof readMarketListing === "function" && typeof openOfferSheet === "function") {
           try {
             const followUp = await readMarketListing(
