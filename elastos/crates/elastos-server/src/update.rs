@@ -551,6 +551,8 @@ pub fn install_release(
     runtime_location::install_release_at(data_dir, binary, None, candidate, check)
 }
 
+pub(crate) use runtime_location::install_release_at_same_publisher;
+
 /// Variant that also migrates a pre-0.8 Runtime at `link` into `binary`
 /// inside `<data_dir>/bin`.
 pub fn install_release_at(

@@ -627,7 +627,7 @@ pub fn install_with_data_dir(
             fs::DirBuilder::new().mode(0o700).create(&bin_dir)?;
         }
     }
-    crate::update::install_release_at(
+    crate::update::install_release_at_same_publisher(
         data_dir,
         &runtime_bin,
         Some(&command_link),

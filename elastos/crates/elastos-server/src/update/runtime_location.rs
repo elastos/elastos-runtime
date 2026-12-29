@@ -65,14 +65,18 @@ fn check_or_rescue_pending_restart(
     binary: &Path,
     runtime_directory: Option<(u64, u64)>,
     source: &crate::sources::TrustedSource,
+    require_matching_publisher: bool,
 ) -> anyhow::Result<InstallTransaction> {
     let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
     bound_runtime_directory(&transaction, runtime_directory)?;
     if transaction.restart_record_if_any()?.is_some() {
         let rescued = match transaction.pre_activation_restart_request_id()? {
-            Some(id) => {
-                super::rescue::rescue_abandoned_pre_activation_restart(&transaction, source, &id)?
-            }
+            Some(id) => super::rescue::rescue_abandoned_pre_activation_restart(
+                &transaction,
+                source,
+                &id,
+                require_matching_publisher,
+            )?,
             None => false,
         };
         if !rescued {
@@ -91,9 +95,16 @@ pub(super) fn recover_legacy_location(
     data_dir: &Path,
     legacy: &Path,
     source: &crate::sources::TrustedSource,
+    require_matching_publisher: bool,
 ) -> anyhow::Result<crate::install_transaction::InstallationGuard> {
     if InstallTransaction::has_pending_recovery(legacy) {
-        let transaction = check_or_rescue_pending_restart(data_dir, legacy, None, source)?;
+        let transaction = check_or_rescue_pending_restart(
+            data_dir,
+            legacy,
+            None,
+            source,
+            require_matching_publisher,
+        )?;
         if InstallTransaction::has_pending_recovery(legacy) {
             let _offline = crate::host_lock::acquire_host_process_lock(
                 transaction.data_dir(),
@@ -153,17 +164,20 @@ pub(super) fn verify_install_target(
     binary: &Path,
     link: Option<&Path>,
     source: &crate::sources::TrustedSource,
+    require_matching_publisher: bool,
 ) -> anyhow::Result<()> {
     if let Some(current) = installed_source(data_dir) {
         recorded_location(&current, binary, link)?;
-        anyhow::ensure!(
-            current.publisher_dids.is_empty()
-                || current
-                    .publisher_dids
-                    .iter()
-                    .any(|did| source.publisher_dids.contains(did)),
-            "This Home trusts a different publisher; this installation was not changed."
-        );
+        if require_matching_publisher {
+            anyhow::ensure!(
+                current.publisher_dids.is_empty()
+                    || current
+                        .publisher_dids
+                        .iter()
+                        .any(|did| source.publisher_dids.contains(did)),
+                "This Home trusts a different publisher; this installation was not changed."
+            );
+        }
         anyhow::ensure!(
             super::compare_release_versions(&current.installed_version, &source.installed_version)?
                 != Ordering::Less,
@@ -195,6 +209,29 @@ pub(super) fn install_release_at(
     candidate: [&Path; 4],
     check: bool,
 ) -> anyhow::Result<()> {
+    install_release_at_inner(data_dir, binary, link, candidate, check, false)
+}
+
+/// Folder-installer variant that refuses to switch an existing Home to a
+/// different publisher DID, including after pending transaction recovery.
+pub(crate) fn install_release_at_same_publisher(
+    data_dir: &Path,
+    binary: &Path,
+    link: Option<&Path>,
+    candidate: [&Path; 4],
+    check: bool,
+) -> anyhow::Result<()> {
+    install_release_at_inner(data_dir, binary, link, candidate, check, true)
+}
+
+fn install_release_at_inner(
+    data_dir: &Path,
+    binary: &Path,
+    link: Option<&Path>,
+    candidate: [&Path; 4],
+    check: bool,
+    require_matching_publisher: bool,
+) -> anyhow::Result<()> {
     let [executable, sources, head, release] = candidate.map(std::fs::read);
     let (executable, sources, head, release) = (executable?, sources?, head?, release?);
     let config: crate::sources::TrustedSourcesConfig = serde_json::from_slice(&sources)?;
@@ -219,10 +256,15 @@ pub(super) fn install_release_at(
     };
     let mut legacy_writer = legacy
         .as_deref()
-        .map(|legacy| recover_legacy_location(data_dir, legacy, source))
+        .map(|legacy| recover_legacy_location(data_dir, legacy, source, require_matching_publisher))
         .transpose()?;
-    let mut transaction =
-        check_or_rescue_pending_restart(data_dir, binary, runtime_directory, source)?;
+    let mut transaction = check_or_rescue_pending_restart(
+        data_dir,
+        binary,
+        runtime_directory,
+        source,
+        require_matching_publisher,
+    )?;
     if InstallTransaction::has_pending_recovery(transaction.binary_path()) {
         let offline = crate::host_lock::acquire_host_process_lock(
             transaction.data_dir(),
@@ -244,7 +286,9 @@ pub(super) fn install_release_at(
         legacy = recovered_legacy;
         legacy_writer = legacy
             .as_deref()
-            .map(|legacy_path| recover_legacy_location(data_dir, legacy_path, source))
+            .map(|legacy_path| {
+                recover_legacy_location(data_dir, legacy_path, source, require_matching_publisher)
+            })
             .transpose()?;
         transaction = InstallTransaction::acquire(data_dir, binary)?;
         bound_runtime_directory(&transaction, runtime_directory)?;
@@ -254,6 +298,7 @@ pub(super) fn install_release_at(
         transaction.binary_path(),
         link,
         source,
+        require_matching_publisher,
     )?;
     let controller_receipt = match legacy.as_deref() {
         Some(legacy_path) => crate::update_controller::prepare_legacy_receipt_migration(
