@@ -2601,7 +2601,10 @@ async fn guard_listing_keeps_a_holder_failing_in_transit_retryable() {
 
 /// This Home's public IPFS store, holding `files` (path -> bytes) for any
 /// folder. It records the path of each `runtime_public_cat` it is asked.
-struct PublicCatStub(Arc<std::sync::Mutex<(HashMap<String, Vec<u8>>, Vec<String>)>>);
+/// The store's files (path -> bytes) and the paths it was asked, in order.
+type PublicCatStore = Arc<std::sync::Mutex<(HashMap<String, Vec<u8>>, Vec<String>)>>;
+
+struct PublicCatStub(PublicCatStore);
 
 #[async_trait::async_trait]
 impl Provider for PublicCatStub {
@@ -2633,10 +2636,7 @@ impl Provider for PublicCatStub {
 }
 
 /// Register a public IPFS store holding `files`; returns what it was asked.
-async fn with_public_store(
-    env: &ListingEnv,
-    files: &[(&str, Vec<u8>)],
-) -> Arc<std::sync::Mutex<(HashMap<String, Vec<u8>>, Vec<String>)>> {
+async fn with_public_store(env: &ListingEnv, files: &[(&str, Vec<u8>)]) -> PublicCatStore {
     let store = Arc::new(std::sync::Mutex::new((
         files
             .iter()
