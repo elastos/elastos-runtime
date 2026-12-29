@@ -149,11 +149,11 @@ def ensure_sample_video(path: Path | None, work_dir: Path) -> Path:
             "-f",
             "lavfi",
             "-i",
-            "testsrc=duration=6:size=640x360:rate=30",
+            "testsrc=duration=12:size=640x360:rate=30",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=6",
+            "sine=frequency=440:duration=12",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -252,14 +252,31 @@ def patch_multi_pay_tokens(data_path: Path) -> None:
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
+def _pick_reusable_port(cfg_path: Path, key: str) -> int:
+    if cfg_path.is_file():
+        m = re.search(rf'^{re.escape(key)}\s*=\s*"?{re.escape(HOST)}:(\d+)"?\s*$', cfg_path.read_text(), re.MULTILINE)
+        if m:
+            port = int(m.group(1))
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tcp:
+                    s_tcp.bind((HOST, port))
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s_udp:
+                    s_udp.bind((HOST, port))
+                return port
+            except OSError:
+                pass
+    return free_port()
+
+
 def write_role_config(d: Path, relay_peer: str, *, isolated: bool) -> None:
     for stale in ("gateway-runtime-coords.json", "host-process.lock", "ipfs-coords.json", "ipfs-startup.lock"):
         (d / stale).unlink(missing_ok=True)
     if isolated:
         (d / "collaboration-isolated-v1").write_text("isolated\n")
+    carrier_port = free_port() if isolated else _pick_reusable_port(d / "config.toml", "carrier_bind_addr")
     (d / "config.toml").write_text(
         f"protected_content = true\n"
-        f'carrier_bind_addr = "{HOST}:{free_port()}"\n'
+        f'carrier_bind_addr = "{HOST}:{carrier_port}"\n'
         f"public_ipfs_bootstrap = []\n"
         f'public_ipfs_peers = ["{relay_peer}"]\n'
         f"public_ipfs_swarm_port = {free_port()}\n"
@@ -547,7 +564,7 @@ def measure_playback_with_telemetry(
     rc5_play = browser.call("verifyPlayback", role="buyer", mint=rc5_mint, title=rc5_title)
     post_rc5 = {r: telemetry(work_dir, r) for r in CUSTODY_ROLES}
     rc5_media_bytes = sum(post_rc5[r]["custody_media_bytes_served"] - pre_rc5[r]["custody_media_bytes_served"] for r in CUSTODY_ROLES)
-    rc5_releases = sum(post_rc5[r]["custody_pool_releases"] - pre_rc5[r]["custody_pool_releases"] for r in CUSTODY_ROLES)
+    rc5_releases = sum(post_rc5[r]["custody_pool_releases_served"] - pre_rc5[r]["custody_pool_releases_served"] for r in CUSTODY_ROLES)
     assert rc5_media_bytes == 0, f"Expected 0 custody media bytes for RC5 video, got {rc5_media_bytes}"
     assert rc5_releases >= 2, f"Expected >=2 custody key releases for RC5 video, got {rc5_releases}"
 
@@ -634,6 +651,24 @@ def reopen_buyer_main(args: argparse.Namespace) -> None:
                     procs[role], tickets[role] = fut.result()
 
             peer_roles(work_dir, reopen_roles, meta["dids"], tickets)
+
+            # Restart all four reopen gateways after updating peer tickets so Carrier
+            # initializes fresh direct routes before unlocking and replaying.
+            for role in list(procs):
+                stop_group(procs.pop(role))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = {
+                    role: ex.submit(
+                        start_gateway,
+                        work_dir,
+                        role,
+                        ports[role],
+                        {"ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS": meta["pool_address"]} if role == "buyer" else None,
+                    )
+                    for role in reopen_roles
+                }
+                for role, fut in futs.items():
+                    procs[role], tickets[role] = fut.result()
 
             browser = BrowserClient(headed=args.headed)
             browser.call(

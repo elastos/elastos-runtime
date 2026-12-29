@@ -722,47 +722,80 @@ async function verifyPlayback(s, a) {
 
   const end = Date.now() + 90000;
   let previous = null;
+  let lastSample = null;
+  let lastStatus = '';
   while (Date.now() < end) {
     const m = await player.locator('video').first().evaluate((v, expectedMint) => {
       const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
       return {
         mint_matches: new URLSearchParams(location.search).get('mint_id') === expectedMint,
         playing: !v.paused && !v.ended,
+        paused: Boolean(v.paused),
+        ended: Boolean(v.ended),
         decoded_frames: Math.max(0, Number(q.totalVideoFrames || 0) - Number(q.droppedVideoFrames || 0)),
         current_time: Number(v.currentTime || 0),
         audio_decoded_bytes: Number(v.webkitAudioDecodedByteCount || 0),
         ready_state: Number(v.readyState || 0),
       };
     }, a.mint);
+    lastSample = m;
     // A Library title can match another purchase. Check the launch identity
     // before handling any approval and again on each playback sample.
     assert(m.mint_matches, 'Player opened a different mint than the requested purchase');
-    if (m.decoded_frames > 0) {
+    if (m.decoded_frames > 0 && m.playing) {
       if (
         previous?.playing &&
-        m.playing &&
         m.current_time > 0.3 &&
         m.current_time > previous.current_time &&
         m.decoded_frames > previous.decoded_frames
       ) {
-        return m;
+        return {
+          mint_matches: m.mint_matches,
+          playing: m.playing,
+          decoded_frames: m.decoded_frames,
+          current_time: m.current_time,
+          audio_decoded_bytes: m.audio_decoded_bytes,
+          ready_state: m.ready_state,
+        };
       }
       previous = m;
       await pause(150);
       continue;
     }
     previous = null;
-    const statusText = await player.locator('#player-status').innerText().catch(() => '');
-    if (/tap play to start/i.test(statusText)) {
+    lastStatus = await player.locator('#player-status').innerText().catch(() => '');
+    const lastOverlay = await player.locator('#player-overlay-text').innerText().catch(() => '');
+    if (/tap play to start/i.test(lastStatus) || (m.decoded_frames > 0 && m.paused && !m.ended)) {
       await player.locator('#player-video[controls]').click().catch(() => {});
+      await pause(200);
+      continue;
     }
-    const w = await approveWalletOnce(s, 2000);
-    if (!w.approved) {
-      await approveInbox(s, /open|play|key release|protected/i, 'Approve', 2000).catch(() => false);
+    if (m.ended) {
+      await playerWin.dispatchEvent('pointerdown').catch(() => {});
+      const replayBtn = player.locator('button.player-action').filter({ hasText: /replay/i }).first();
+      if (await replayBtn.isVisible().catch(() => false)) {
+        await replayBtn.click().catch(() => {});
+        await pause(200);
+        continue;
+      }
     }
-    await pause(500);
+    if (m.ready_state === 0 && /approve|wallet|inbox/i.test(`${lastStatus} ${lastOverlay}`)) {
+      const w = await approveWalletOnce(s, 1500);
+      if (w.approved) {
+        await pause(150);
+        continue;
+      }
+      await approveInbox(s, /open|play|key release|protected/i, 'Approve', 1500).catch(() => false);
+      await playerWin.dispatchEvent('pointerdown').catch(() => {});
+      await pause(200);
+      continue;
+    }
+    await pause(150);
   }
-  assert.fail(`Playback frames and time did not advance for ${a.title}`);
+  const overlayText = await player.locator('#player-overlay-text').innerText().catch(() => '');
+  assert.fail(
+    `Playback frames and time did not advance for ${a.title}: sample=${JSON.stringify(lastSample)} status=${JSON.stringify(lastStatus)} overlay=${JSON.stringify(overlayText)}`,
+  );
 }
 
 const handlers = {
