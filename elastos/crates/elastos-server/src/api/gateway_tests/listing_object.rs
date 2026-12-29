@@ -2721,7 +2721,45 @@ async fn listing_asks_public_ipfs_nothing_for_a_file_the_folder_lacks() {
         )],
     )
     .await;
-    let _ = env.post(item_start()).await;
+    let (status, object) = env.post(item_start()).await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["asset"]["readability"], "unknown", "{object}");
+    // `listing.json` is asked for only after `metadata.json` is not found.
+    assert_eq!(
+        env.content_paths(),
+        vec!["metadata.json".to_string(), "listing.json".to_string()]
+    );
+    assert!(
+        public.lock().unwrap().1.is_empty(),
+        "public store asked: {:?}",
+        public.lock().unwrap().1
+    );
+}
+
+/// A read that failed for another reason than holders failing on the way
+/// stays today's retryable answer, and asks the public store nothing.
+#[tokio::test]
+async fn listing_asks_public_ipfs_nothing_for_an_unreadable_document() {
+    let mut content = content_with(
+        LISTING_FOLDER,
+        "metadata.json",
+        &elastos_v1_metadata(LISTING_KID),
+    );
+    content.unreadable_paths.push("metadata.json".to_string());
+    let env = ListingEnv::new(chain_with_item(LISTING_FOLDER, LISTING_KID), content).await;
+    let public = with_public_store(
+        &env,
+        &[(
+            "metadata.json",
+            serde_json::to_vec(&elastos_v1_metadata(LISTING_KID)).unwrap(),
+        )],
+    )
+    .await;
+    let (status, answer) = env
+        .post(token_uri_start(&format!("elastos://{LISTING_FOLDER}")))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer, json!({ "code": "unavailable" }));
     assert!(
         public.lock().unwrap().1.is_empty(),
         "public store asked: {:?}",
