@@ -793,9 +793,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             });
     let public_viewer_backend: Arc<dyn gateway_public_web_viewer::PublicWebViewerBackend> =
         Arc::new(
-            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::new(
-                state.data_dir.clone(),
-                state.provider_registry.clone(),
+            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::for_gateway(
+                &state,
+                std::env::var("ELASTOS_RESOLVE_UNLISTED_ITEMS")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on")),
             ),
         );
     let public_viewer =

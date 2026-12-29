@@ -29,6 +29,7 @@ fn private_storage_operation(op: &str) -> bool {
             | "runtime_public_import_car"
             | "runtime_public_pin"
             | "runtime_public_provide"
+            | "runtime_public_cat"
             | "runtime_public_peers"
     )
 }
@@ -48,9 +49,22 @@ pub enum PublicIpfsOp {
     Init(serde_json::Value),
     EnsureStarted,
     Status,
-    ImportCar { root: String, car_base64: String },
-    Pin { cid: String },
-    Provide { cid: String },
+    ImportCar {
+        root: String,
+        car_base64: String,
+    },
+    Pin {
+        cid: String,
+    },
+    Provide {
+        cid: String,
+    },
+    Cat {
+        cid: String,
+        path: String,
+        max_bytes: usize,
+        timeout_ms: u64,
+    },
     Peers,
 }
 
@@ -67,6 +81,15 @@ impl PublicIpfsOp {
             Self::Provide { cid } => serde_json::json!({
                 "op":"runtime_public_provide","cid":cid,
                 "timeout_secs":PUBLIC_IPFS_PROVIDE_TIMEOUT_SECS
+            }),
+            Self::Cat {
+                cid,
+                path,
+                max_bytes,
+                timeout_ms,
+            } => serde_json::json!({
+                "op":"runtime_public_cat","cid":cid,"path":path,
+                "max_bytes":max_bytes,"timeout_ms":timeout_ms
             }),
             Self::Peers => serde_json::json!({"op":"runtime_public_peers"}),
         }
@@ -5892,11 +5915,12 @@ mod tests {
 
     // ── Public IPFS store: trusted typed dispatch only ─────────────────
 
-    const PUBLIC_IPFS_OPS: [&str; 5] = [
+    const PUBLIC_IPFS_OPS: [&str; 6] = [
         "runtime_export_car",
         "runtime_public_import_car",
         "runtime_public_pin",
         "runtime_public_provide",
+        "runtime_public_cat",
         "runtime_public_peers",
     ];
 
@@ -5929,6 +5953,15 @@ mod tests {
                     cid: "bafkroot".into(),
                 },
                 serde_json::json!({"op":"runtime_public_provide","cid":"bafkroot","timeout_secs":120}),
+            ),
+            (
+                PublicIpfsOp::Cat {
+                    cid: "bafkroot".into(),
+                    path: "metadata.json".into(),
+                    max_bytes: 256,
+                    timeout_ms: 500,
+                },
+                serde_json::json!({"op":"runtime_public_cat","cid":"bafkroot","path":"metadata.json","max_bytes":256,"timeout_ms":500}),
             ),
             (
                 PublicIpfsOp::Peers,

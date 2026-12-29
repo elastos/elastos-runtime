@@ -73,6 +73,7 @@ fn effective_pending_prepare_expires_at(wallet_request_expires_at: u64, now: u64
 }
 
 pub(crate) struct GatewayPublicWebViewerBackend {
+    discovery: Option<super::GatewayState>,
     data_dir: PathBuf,
     registry: Option<Arc<ProviderRegistry>>,
     delivery_keys: PoolDeliveryKeys,
@@ -239,12 +240,19 @@ pub(crate) const RIGHTS_RECHECK_INTERVAL_SECS: u64 = 300;
 impl GatewayPublicWebViewerBackend {
     pub(crate) fn new(data_dir: PathBuf, registry: Option<Arc<ProviderRegistry>>) -> Self {
         Self {
+            discovery: None,
             data_dir,
             registry,
             delivery_keys: PoolDeliveryKeys::default(),
             pending: Mutex::new(PendingStore::default()),
             sessions: Mutex::new(SessionStore::default()),
         }
+    }
+
+    pub(super) fn for_gateway(state: &super::GatewayState, enabled: bool) -> Self {
+        let mut backend = Self::new(state.data_dir.clone(), state.provider_registry.clone());
+        backend.discovery = enabled.then(|| state.clone());
+        backend
     }
 
     fn registry(&self) -> Result<Arc<ProviderRegistry>, PublicWebViewerError> {
@@ -848,11 +856,27 @@ impl PublicWebViewerBackend for GatewayPublicWebViewerBackend {
 
     async fn resolve_custody_mint(
         &self,
+        scope: CustodySessionScope<'_>,
         asset: &ViewerChainAsset,
         expected_chain_id: u64,
         now: u64,
     ) -> Result<String, PublicWebViewerError> {
-        resolve_local_mint(&self.data_dir, expected_chain_id, asset, now)
+        let local = resolve_local_mint(&self.data_dir, expected_chain_id, asset, now);
+        let Some(state) = &self.discovery else {
+            return local;
+        };
+        if !matches!(local, Err(PublicWebViewerError::NotListedHere)) || scope.mint_id.is_some() {
+            return local;
+        }
+        super::gateway_provider_proxy::resolve_and_adopt_unlisted_item(
+            state,
+            scope.wallet,
+            asset,
+            expected_chain_id,
+            now,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     async fn prepare_custody_viewer(

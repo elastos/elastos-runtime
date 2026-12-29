@@ -6,8 +6,8 @@
 //! the files under the data dir hold the consent, the withdrawal and the
 //! owned Kubo's coord and repo lock. Every state change runs under the
 //! state lock (`public_metadata_consent`), and none of them has a Runtime
-//! timeout: each is awaited to the provider's own bounded answer. Only the
-//! read-only status has one, and a status that timed out reads `Unknown`,
+//! timeout: each is awaited to the provider's own bounded answer. Read-only
+//! requests have deadlines. A timed-out status reads `Unknown`,
 //! which never starts anything.
 //!
 //! Stop never waits behind publication work: it unregisters the target, so
@@ -675,6 +675,37 @@ impl PublicIpfsStore {
             slot.remember(status.clone());
         }
         status
+    }
+
+    /// Read from an already running public store. A miss or a stopped store
+    /// leaves the caller's private-plane result intact.
+    pub(crate) async fn cat(
+        registry: &ProviderRegistry,
+        cid: &str,
+        path: &str,
+        max_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+        let read = registry.send_public_ipfs(PublicIpfsOp::Cat {
+            cid: cid.into(),
+            path: path.into(),
+            max_bytes,
+            timeout_ms: remaining.as_millis().try_into().ok()?,
+        });
+        let answer = tokio::time::timeout_at(deadline, read).await.ok()?.ok()?;
+        if answer["status"] != "ok" {
+            return None;
+        }
+        let data = answer["data"]["data"].as_str()?;
+        if data.len() > base64::encoded_len(max_bytes, true)? {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()
+            .filter(|bytes| bytes.len() <= max_bytes)
     }
 
     /// Publication ops take no guard and no Runtime timeout: each is awaited

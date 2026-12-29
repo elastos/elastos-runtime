@@ -2089,3 +2089,75 @@ async fn declined_staged_rollover_is_immediately_superseded_by_new_proposal() {
         superseded.descriptor_base64
     );
 }
+
+async fn keep_known(dir: &Path, descriptor: &SignedPoolDescriptorV3, now: u64) {
+    crate::custody_pool_resolver::keep_known_pool_for_test(
+        &lock_custody_writes().await,
+        dir,
+        "test",
+        &any(descriptor),
+        now,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn describe_answers_for_a_known_pool() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    keep_known(&dir, &first, now).await;
+    assert_eq!(
+        describe(&dir, first.statement().pool(), now).unwrap(),
+        Some(any(&first))
+    );
+    assert!(describe(&dir, &another_pool(), now).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn describe_skips_an_expired_known_pool() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    keep_known(&dir, &first, now).await;
+    assert!(describe(
+        &dir,
+        first.statement().pool(),
+        first.statement().expires_at() + 1
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[tokio::test]
+async fn describe_prefers_served_over_known() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let (_home, dir) = member_dir();
+    store_served(
+        &dir,
+        &served_facts(first.statement().epochs(), 1),
+        &any(&first),
+        now,
+    )
+    .unwrap();
+    let second = set_owner_policies(
+        &lock_custody_writes().await,
+        &owner.data_dir,
+        ServePolicyV1 {
+            max_servers_per_session: 3,
+            ..ServePolicyV1::DEFAULT
+        },
+        first.statement().mint_policy().clone(),
+        now + 1,
+    )
+    .unwrap();
+    keep_known(&dir, &second, now + 1).await;
+    assert_eq!(
+        describe(&dir, first.statement().pool(), now + 1).unwrap(),
+        Some(any(&first))
+    );
+}

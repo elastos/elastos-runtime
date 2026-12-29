@@ -2542,3 +2542,112 @@ async fn background_sweep_periodically_cleans_expired_open_without_incoming_rpc(
     }
     sweep_handle.abort();
 }
+
+#[tokio::test]
+async fn pool_owner_prepares_for_remote_readers_only() {
+    use crate::custody_pool_setup::{self, CardInput};
+    let dir = safe_ancestor_tempdir();
+    let home = |name: &str| {
+        let data_dir = dir.path().join(name);
+        owner_only_dir(&data_dir);
+        crate::host_trust::seed_wci_host_for_test(&data_dir);
+        elastos_identity::load_or_create_did(&data_dir).unwrap();
+        custody_pool_setup::create_signing_key(&data_dir).unwrap();
+        custody_pool_setup::tests::write_included_node_seeded(
+            &data_dir,
+            SERVER_NODE,
+            "Home",
+            "Paris",
+        );
+        ServerPoolPolicy {
+            data_dir,
+            endpoint_did: OWN_ENDPOINT.into(),
+            runtime_issuer: runtime_issuer(OWN_ISSUER_SEED),
+            decrypt_ready: Arc::new(AtomicBool::new(true)),
+        }
+    };
+    let owner = home("owner");
+    let remote = |name, city| CardInput::Remote {
+        text: crate::custody_node_card::tests::labelled_card(
+            name,
+            city,
+            &["chain", "custody", "ipfs"],
+        ),
+    };
+    let cards = [
+        CardInput::ThisHome,
+        remote("Alice", "Lisbon"),
+        remote("Bob", "Oslo"),
+    ];
+    custody_pool_setup::install(&owner.data_dir, &cards, 365)
+        .await
+        .unwrap();
+    let now = crate::auth::now_ts();
+    let descriptor = crate::custody_pool_descriptor::owner_descriptor(&owner.data_dir, now)
+        .unwrap()
+        .unwrap();
+    let pool = descriptor.statement().pool();
+    assert!(!descriptor.statement().serve_policy().allow_self_serve);
+    let item = object_item(0x23);
+    let binding = item.binding();
+    let prepare = PoolSessionPrepareV1 {
+        pool: *pool,
+        binding: ProtectedContentBindingV1::new(
+            binding.encrypted_content().clone(),
+            key_envelope_for(
+                &descriptor.statement().epochs()[0],
+                binding.encrypted_content(),
+            ),
+            binding.rights_policy().clone(),
+            binding.profile(),
+            binding.wallet(),
+            binding.runtime_session_binding(),
+        )
+        .unwrap(),
+        action: RightsActionV1::View,
+        runtime_operation_issuer: runtime_issuer(BUYER_RUNTIME_SEED),
+        content: item.content_ref(),
+        expires_at: now + 250,
+    };
+    let server = |policy: ServerPoolPolicy| {
+        let content =
+            ContentPlanePoolContentPort::new(FakeSource::default(), policy.data_dir.clone());
+        PoolSessionServer::new(policy, FakeDecrypt::default(), content, FakeAttest)
+    };
+    let buyer = PoolSessionSource {
+        endpoint_did: elastos_identity::derive_did(&[BUYER_ENDPOINT_SEED; 32]).1,
+        local: false,
+    };
+    // Even the same node key and a known descriptor confer no membership in another pool.
+    let other = home("other");
+    crate::custody_pool_resolver::keep_known_pool_for_test(
+        &crate::custody_consent::lock_custody_writes().await,
+        &other.data_dir,
+        "test",
+        &descriptor.clone().into(),
+        now,
+    )
+    .unwrap();
+    assert!(other.descriptor(pool).is_some());
+    assert_eq!(
+        refused(
+            server(other)
+                .prepare_stateless(prepare.clone(), &buyer, now)
+                .await
+        ),
+        PoolSessionRefusal::NotEligible
+    );
+    let owner = server(owner);
+    owner
+        .prepare_stateless(prepare.clone(), &buyer, now)
+        .await
+        .unwrap();
+    let local = PoolSessionSource {
+        endpoint_did: OWN_ENDPOINT.into(),
+        local: true,
+    };
+    assert_eq!(
+        refused(owner.prepare_stateless(prepare, &local, now).await),
+        PoolSessionRefusal::SelfServe
+    );
+}

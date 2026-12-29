@@ -200,7 +200,9 @@ async fn market_purchase_adoption_state(
     registry: &Arc<ProviderRegistry>,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> &'static str {
-    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase).await {
+    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase, false)
+        .await
+    {
         Ok(outcome) => {
             if let crate::protected_content_market::AdoptionOutcome::NotYet(reason) = &outcome {
                 tracing::debug!(%reason, "market purchase complete; adoption is not possible yet");
@@ -243,6 +245,7 @@ pub(crate) async fn adopt_runtime_market_purchase(
     registry: &Arc<ProviderRegistry>,
     principal_id: &str,
     record: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+    discover: bool,
 ) -> anyhow::Result<crate::protected_content_market::AdoptionOutcome> {
     use crate::protected_content_market::AdoptionOutcome;
     if record.principal_id != principal_id {
@@ -352,6 +355,7 @@ pub(crate) async fn adopt_runtime_market_purchase(
         &profile_did,
         record,
         &dataset,
+        discover,
     )
     .await
     {
