@@ -1434,7 +1434,6 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         {
             if super::gateway_marketplace_buy_reconcile::listing_buy_market_record_blocks(
                 state,
-                authority,
                 &input.principal_id,
                 &item,
                 &market_purchase,

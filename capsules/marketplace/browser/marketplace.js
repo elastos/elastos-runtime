@@ -2664,8 +2664,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const payload = await response.json().catch(() => ({}));
       if (payload.status === "confirmed") {
         ui.editing = false;
-        ui.note = "Transfer permission revoked.";
-        showToast(ui.note);
+        if (payload.approved_for_all === false) {
+          ui.note = "Transfer permission revoked.";
+          showToast(ui.note);
+        } else if (payload.approved_for_all === true) {
+          ui.note = "Revocation confirmed, but transfer permission still appears active. Check status.";
+          showToast(ui.note, true);
+        } else {
+          ui.note = "Revocation confirmed — verifying updated permission.";
+          showToast(ui.note);
+        }
       } else if (payload.status === "awaiting_approval") {
         ui.note = "Approve \"Revoke resale approval\" in Wallet or Inbox.";
       } else if (payload.status === "awaiting_chain_settlement") {
@@ -5572,7 +5580,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         await openCatalogItem(ledger, tokenId);
         return;
       }
-      manageResale = Boolean(copy);
+      manageResale = manageResale || Boolean(copy);
       if (!copy && !catalogQuoteInvalidated.has(key)) {
         const fromCatalog = offerListingFromCatalogRow(row, listingMetadata.get(itemKey(row)) || {});
         if (fromCatalog) {

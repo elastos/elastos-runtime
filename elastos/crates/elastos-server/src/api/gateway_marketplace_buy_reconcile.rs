@@ -451,12 +451,14 @@ pub(super) async fn buyer_currently_has_chain_access(
     Ok(access.is_some())
 }
 
-/// Archives any completed/granted listing-package purchase for `item` when the
-/// caller has already proven `buyer_account` no longer holds on-chain access.
+/// Archives any completed/granted listing-package purchase for `item` owned by
+/// `owner` when the caller has already proven `owner` no longer holds on-chain
+/// access. Records belonging to a different wallet account are left intact.
 pub(super) fn archive_terminal_listing_purchase_for_item(
     data_dir: &std::path::Path,
     principal_id: &str,
     item: &crate::protected_content_market::RuntimeMarketItem,
+    owner: &RuntimeCustodyCreatorAccount,
 ) -> anyhow::Result<()> {
     if let Some(listing_purchase) =
         crate::protected_content_runtime::load_runtime_custody_purchase_for_chain_item(
@@ -467,11 +469,17 @@ pub(super) fn archive_terminal_listing_purchase_for_item(
             &item.token_id,
         )?
     {
-        if matches!(
-            listing_purchase.progress,
-            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-                | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
-        ) {
+        let same_owner = listing_purchase.account_id == owner.account_id
+            && listing_purchase
+                .address
+                .eq_ignore_ascii_case(&owner.address);
+        if same_owner
+            && matches!(
+                listing_purchase.progress,
+                crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+                    | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
+            )
+        {
             let _ = crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
                 data_dir,
                 &listing_purchase,
@@ -483,8 +491,9 @@ pub(super) fn archive_terminal_listing_purchase_for_item(
 
 /// Checks whether a terminal listing-package purchase still reflects live
 /// on-chain ownership. If not, archives both the listing record and any
-/// completed market record for the same chain item, returning `Ok(false)` so
-/// the caller can proceed with a fresh purchase and fresh explicit consent.
+/// completed market record for the same chain item and wallet owner, returning
+/// `Ok(false)` so the caller can proceed with a fresh purchase and fresh
+/// explicit consent.
 pub(super) async fn terminal_listing_purchase_still_owned(
     state: &GatewayState,
     principal_id: &str,
@@ -511,10 +520,16 @@ pub(super) async fn terminal_listing_purchase_still_owned(
         )
         .map_err(|_| runtime_market_buy_unavailable_for_reconcile(line!()))?
     {
-        if matches!(
-            market_purchase.progress,
-            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
-        ) {
+        let same_owner = market_purchase.account_id == buyer_account.account_id
+            && market_purchase
+                .address
+                .eq_ignore_ascii_case(&buyer_account.address);
+        if same_owner
+            && matches!(
+                market_purchase.progress,
+                crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+            )
+        {
             let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(
                 &state.data_dir,
                 principal_id,
@@ -529,10 +544,9 @@ pub(super) async fn terminal_listing_purchase_still_owned(
 
 /// Checks whether a cross-path market purchase record blocks a listing-package
 /// `buy`. Pending attempts always block; completed ones block only while the
-/// buyer still holds live on-chain access (otherwise archived for history).
+/// recorded owner still holds live on-chain access (otherwise archived for history).
 pub(super) async fn listing_buy_market_record_blocks(
     state: &GatewayState,
-    authority: &RuntimeWalletAuthority,
     principal_id: &str,
     item: &crate::protected_content_market::RuntimeMarketItem,
     market_purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
@@ -543,10 +557,14 @@ pub(super) async fn listing_buy_market_record_blocks(
     ) {
         return Ok(true);
     }
-    let buyer_account =
-        resolve_runtime_custody_buyer_account(state, authority, &item.chain_namespace).await?;
+    let recorded_buyer = RuntimeCustodyCreatorAccount {
+        account_id: market_purchase.account_id.clone(),
+        address: market_purchase.address.clone(),
+        external_signer: false,
+        connector_id: None,
+    };
     let check_id = format!("listing-market-recheck:{}", market_purchase.attempt_id);
-    if buyer_currently_has_chain_access(state, item, &buyer_account, &check_id).await? {
+    if buyer_currently_has_chain_access(state, item, &recorded_buyer, &check_id).await? {
         return Ok(true);
     }
     let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(

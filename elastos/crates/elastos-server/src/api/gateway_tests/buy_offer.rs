@@ -2668,3 +2668,131 @@ async fn buy_offer_distinguishes_former_owner_from_active_owner_and_preserves_hi
         .join("protected-content/purchases-history")
         .is_dir());
 }
+
+/// Switching the default Wallet account to B must never query B's balance to
+/// archive account A's active market or listing purchase records.
+#[tokio::test]
+async fn buy_offer_preserves_other_accounts_active_purchase_record() {
+    let env = buy_env().await;
+    let body = native_buy_body();
+
+    // 1) Account A buys and completes the market purchase.
+    let (_, ask1) = env.buy_offer(body.clone()).await;
+    assert_eq!(ask1["buy_progress"]["stage"], "purchase_approval", "{ask1}");
+    let first = env.market_purchase().expect("account A market purchase");
+    let account_a_addr = first.address.to_ascii_lowercase();
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().has_access = true;
+    let (_, done1) = env.buy_offer(body.clone()).await;
+    assert_eq!(done1["status"], "ok", "{done1}");
+
+    // 2) Switch default transaction wallet to account B.
+    let other_account = env
+        .wallet
+        .seed_managed_evm_account_for_principal_with_index(&env.authority.principal_id, 2)
+        .await;
+    env.wallet.defaults.lock().await.push(json!({
+        "schema": "elastos.wallet.default_account/v1",
+        "principal_id": env.authority.principal_id,
+        "chain_namespace": "eip155:8453",
+        "intent": "transaction_intent",
+        "account_id": other_account,
+        "set_at": 20,
+    }));
+    env.chain.lock().unwrap().requests.clear();
+
+    // Account A still holds live chain access: B gets already_owned, A's record stays intact.
+    let (_, refused) = env.buy_offer(body.clone()).await;
+    assert_refused(&refused, "already_owned");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    let kept = env
+        .market_purchase()
+        .expect("account A record must stay active");
+    assert_eq!(kept.attempt_id, first.attempt_id);
+    let queried_wallets: Vec<String> = env
+        .chain
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|req| {
+            matches!(
+                req["op"].as_str(),
+                Some(
+                    "resolve_protected_content_purchase_access"
+                        | "resolve_protected_content_item_access"
+                )
+            )
+        })
+        .filter_map(|req| req["wallet"].as_str().map(str::to_ascii_lowercase))
+        .collect();
+    assert!(
+        queried_wallets.contains(&account_a_addr),
+        "expected access check for account A ({account_a_addr}), got {queried_wallets:?}"
+    );
+    assert!(
+        queried_wallets.iter().all(|w| w == &account_a_addr),
+        "access check must target recorded owner A, got {queried_wallets:?}"
+    );
+
+    // 3) Same guarantee for a completed listing-package record owned by account A.
+    let env2 = buy_env().await;
+    let prior_listing =
+        completed_listing_purchase(&env2.authority.principal_id, &env2.buyer_address);
+    crate::protected_content_runtime::persist_runtime_custody_purchase(
+        env2._dir.path(),
+        &prior_listing,
+    )
+    .unwrap();
+    let other_account_2 = env2
+        .wallet
+        .seed_managed_evm_account_for_principal_with_index(&env2.authority.principal_id, 2)
+        .await;
+    env2.wallet.defaults.lock().await.push(json!({
+        "schema": "elastos.wallet.default_account/v1",
+        "principal_id": env2.authority.principal_id,
+        "chain_namespace": "eip155:8453",
+        "intent": "transaction_intent",
+        "account_id": other_account_2,
+        "set_at": 20,
+    }));
+    env2.chain.lock().unwrap().has_access = true;
+    env2.chain.lock().unwrap().requests.clear();
+
+    let (_, listing_refused) = env2.buy_offer(native_buy_body()).await;
+    assert_refused(&listing_refused, "already_owned");
+    assert_eq!(env2.wallet_transaction_requests().await, 0);
+    assert!(
+        crate::protected_content_runtime::load_runtime_custody_purchase_for_chain_item(
+            env2._dir.path(),
+            &env2.authority.principal_id,
+            "eip155:8453",
+            LISTING_LEDGER,
+            LISTING_TOKEN_ID,
+        )
+        .unwrap()
+        .is_some(),
+        "account A listing purchase must stay active"
+    );
+    let queried_listing_wallets: Vec<String> = env2
+        .chain
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|req| {
+            matches!(
+                req["op"].as_str(),
+                Some(
+                    "resolve_protected_content_purchase_access"
+                        | "resolve_protected_content_item_access"
+                )
+            )
+        })
+        .filter_map(|req| req["wallet"].as_str().map(str::to_ascii_lowercase))
+        .collect();
+    assert_eq!(
+        queried_listing_wallets,
+        vec![env2.buyer_address.to_ascii_lowercase()]
+    );
+}

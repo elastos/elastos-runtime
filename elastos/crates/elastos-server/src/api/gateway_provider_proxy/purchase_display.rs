@@ -200,44 +200,58 @@ pub(super) fn purchase_approval_reason_with_amount_label(
     let amount_label = amount_label.map(str::trim).filter(|s| !s.is_empty());
     let title = sanitize_purchase_display_title(item_title);
     if stage == "approval" {
+        let bare_fallback =
+            "Approve token spending allowance (step 1 of 2) for protected content purchase";
+        let fit_fallback = |candidate: String| {
+            if candidate.len() <= 160 {
+                candidate
+            } else {
+                bare_fallback.to_string()
+            }
+        };
         match (amount_label, title) {
             (Some(label), Some(title)) => fit_display_title_for_reason(
                 &format!("Approve {label} spending allowance (step 1 of 2) to buy \""),
                 &title,
                 "\"",
-                format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase"),
+                fit_fallback(format!(
+                    "Approve {label} spending allowance (step 1 of 2) for protected content purchase"
+                )),
             ),
             (None, Some(title)) => fit_display_title_for_reason(
                 "Approve token spending allowance (step 1 of 2) to buy \"",
                 &title,
                 "\"",
-                "Approve token spending allowance (step 1 of 2) for protected content purchase"
-                    .to_string(),
+                bare_fallback.to_string(),
             ),
-            (Some(label), None) => {
-                format!("Approve {label} spending allowance (step 1 of 2) for protected content purchase")
-            }
-            (None, None) => {
-                "Approve token spending allowance (step 1 of 2) for protected content purchase"
-                    .to_string()
-            }
+            (Some(label), None) => fit_fallback(format!(
+                "Approve {label} spending allowance (step 1 of 2) for protected content purchase"
+            )),
+            (None, None) => bare_fallback.to_string(),
         }
     } else {
+        let bare_fallback = "Buy protected content access";
+        let fit_fallback = |candidate: String| {
+            if candidate.len() <= 160 {
+                candidate
+            } else {
+                bare_fallback.to_string()
+            }
+        };
         match (amount_label, title) {
             (Some(label), Some(title)) => fit_display_title_for_reason(
                 "Buy \"",
                 &title,
                 &format!("\" for {label}"),
-                format!("Buy protected content access for {label}"),
+                fit_fallback(format!("Buy protected content access for {label}")),
             ),
-            (None, Some(title)) => fit_display_title_for_reason(
-                "Buy \"",
-                &title,
-                "\"",
-                "Buy protected content access".to_string(),
-            ),
-            (Some(label), None) => format!("Buy protected content access for {label}"),
-            (None, None) => "Buy protected content access".to_string(),
+            (None, Some(title)) => {
+                fit_display_title_for_reason("Buy \"", &title, "\"", bare_fallback.to_string())
+            }
+            (Some(label), None) => {
+                fit_fallback(format!("Buy protected content access for {label}"))
+            }
+            (None, None) => bare_fallback.to_string(),
         }
     }
 }
@@ -911,5 +925,33 @@ mod tests {
         );
         assert!(buy.len() <= 160, "buy exceeded 160 bytes: {buy}");
         assert!(buy.contains("for 12.5 USDC"), "{buy}");
+
+        // Oversized amount_label falls back cleanly to <= 160 UTF-8 bytes.
+        let huge_label = format!("{} USDC", "9".repeat(180));
+        for (stage, expected) in [
+            (
+                "approval",
+                "Approve token spending allowance (step 1 of 2) for protected content purchase",
+            ),
+            ("buy", "Buy protected content access"),
+        ] {
+            let with_title = purchase_approval_reason_with_amount_label(
+                stage,
+                Some(&huge_label),
+                Some("Film"),
+                &binding,
+            );
+            assert!(with_title.len() <= 160, "{with_title}");
+            assert_eq!(with_title, expected);
+
+            let without_title = purchase_approval_reason_with_amount_label(
+                stage,
+                Some(&huge_label),
+                None,
+                &binding,
+            );
+            assert!(without_title.len() <= 160, "{without_title}");
+            assert_eq!(without_title, expected);
+        }
     }
 }

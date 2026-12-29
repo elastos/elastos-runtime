@@ -13,7 +13,6 @@ use super::super::super::gateway_provider_proxy::{
 };
 use super::super::super::gateway_wallet_send::wallet_chain_provider_call;
 use super::super::super::*;
-use super::super::normalize_pay_token_infos;
 use super::store::*;
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +90,6 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
             );
         }
     };
-    let _pay_tokens = normalize_pay_token_infos(&source.chain_namespace, &source.pay_tokens);
     let account = match resolve_runtime_custody_wallet_default_account(
         &state,
         &authority,
@@ -133,7 +131,11 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
     if let Some(mut existing) = active.clone() {
         let same_revoke = existing.kind == "revoke"
             && existing.account_id == account.account_id
-            && existing.address.eq_ignore_ascii_case(&account.address);
+            && existing.address.eq_ignore_ascii_case(&account.address)
+            && existing.network == source.network
+            && existing.chain_namespace == source.chain_namespace
+            && existing.ledger.eq_ignore_ascii_case(&ledger)
+            && existing.token_id == token_id;
         if !same_revoke {
             match observe_resale_attempt(&state, &authority, &mut existing).await {
                 None => active = None,
@@ -382,7 +384,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
                 )
                     .into_response();
             }
-            let live_terms = read_terms_payload(
+            let approved_for_all: Option<bool> = match read_terms_payload(
                 &state,
                 &record.network,
                 &record.address,
@@ -390,12 +392,28 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
                 &record.token_id,
             )
             .await
-            .ok();
-            let approved_for_all = live_terms
-                .as_ref()
-                .and_then(|t| t.get("approved_for_all"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            {
+                Ok(live_terms) => live_terms.get("approved_for_all").and_then(Value::as_bool),
+                Err(err) => {
+                    let (reason, message) = match err {
+                        super::super::super::gateway_wallet_send::WalletChainProviderFailure::Unavailable(msg) => {
+                            ("unavailable".to_string(), msg)
+                        }
+                        super::super::super::gateway_wallet_send::WalletChainProviderFailure::Admission {
+                            code,
+                            message,
+                        } => (code, message),
+                    };
+                    tracing::warn!(
+                        ledger = %record.ledger,
+                        token_id = %record.token_id,
+                        reason = %reason,
+                        error = %message,
+                        "marketplace resale revoke: could not re-read live transfer permission after confirm"
+                    );
+                    None
+                }
+            };
             Json(json!({
                 "status": "confirmed",
                 "tx_hash": completion.transaction_hash,

@@ -2341,9 +2341,7 @@ pub(crate) fn archive_completed_runtime_custody_purchase(
     let mut file = open_owner_only_runtime_record_file(&path)?;
     let mut raw_bytes = Vec::new();
     file.read_to_end(&mut raw_bytes)?;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(record.principal_id.as_bytes());
-    let principal_hash = hex::encode(hasher.finalize());
+    let principal_hash = hex::encode(sha2::Sha256::digest(record.principal_id.as_bytes()));
     let history_dir = data_dir
         .join("protected-content/purchases-history")
         .join(principal_hash);
@@ -2354,7 +2352,11 @@ pub(crate) fn archive_completed_runtime_custody_purchase(
     let archive_name = if let Some(attempt_id) = current.attempt_id.as_deref() {
         format!("{}-{attempt_id}.json", current.mint_id)
     } else {
-        format!("{}-{}.json", current.mint_id, current.created_at)
+        let short_hash = &hex::encode(sha2::Sha256::digest(&raw_bytes))[..12];
+        format!(
+            "{}-{}-{short_hash}.json",
+            current.mint_id, current.created_at
+        )
     };
     let archive_path = history_dir.join(archive_name);
     if archive_path.parent() != Some(history_dir.as_path()) {

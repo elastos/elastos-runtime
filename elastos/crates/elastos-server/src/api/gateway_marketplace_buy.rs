@@ -892,17 +892,37 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             attempt.progress,
             crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
         ) {
+            let same_account = attempt.account_id == resolved_buyer.account_id
+                && attempt
+                    .address
+                    .eq_ignore_ascii_case(&resolved_buyer.address);
+            let recorded_buyer = if same_account {
+                resolved_buyer.clone()
+            } else {
+                RuntimeCustodyCreatorAccount {
+                    account_id: attempt.account_id.clone(),
+                    address: attempt.address.clone(),
+                    external_signer: false,
+                    connector_id: None,
+                }
+            };
             let check_id = format!("market-purchase-recheck:{}", attempt.attempt_id);
             let still_owned =
                 super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
                     state,
                     &attempt.item,
-                    &resolved_buyer,
+                    &recorded_buyer,
                     &check_id,
                 )
                 .await?;
             if still_owned {
-                return Ok(runtime_market_completed_answer(state, &registry, attempt).await);
+                if same_account {
+                    return Ok(runtime_market_completed_answer(state, &registry, attempt).await);
+                }
+                return Err(runtime_market_buy_refused(
+                    RuntimeMarketBuyRefusal::AlreadyOwned,
+                    line!(),
+                ));
             }
             let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(
                 &state.data_dir,
@@ -915,6 +935,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 &state.data_dir,
                 &input.principal_id,
                 &item,
+                &recorded_buyer,
             )
             .map_err(purchase_unavailable!())?;
             existing = None;
@@ -969,6 +990,12 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                         line!(),
                     ));
                 }
+                let listing_buyer = RuntimeCustodyCreatorAccount {
+                    account_id: listing_purchase.account_id.clone(),
+                    address: listing_purchase.address.clone(),
+                    external_signer: false,
+                    connector_id: None,
+                };
                 let check_id = format!(
                     "market-purchase-listing-recheck:{}:{}",
                     item.ledger, item.token_id
@@ -977,7 +1004,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
                         state,
                         &item,
-                        &buyer_account,
+                        &listing_buyer,
                         &check_id,
                     )
                     .await?;

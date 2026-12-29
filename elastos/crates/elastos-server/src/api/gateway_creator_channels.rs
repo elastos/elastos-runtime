@@ -339,12 +339,27 @@ pub(in crate::api::gateway) async fn creator_channels(
     }
 }
 
+fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn sanitize_channel_input(value: &str, max_chars: usize, label: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.chars().count() > max_chars {
         return Err(format!("{label} must be at most {max_chars} characters."));
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_or_format_char(ch))
+    {
         return Err(format!("{label} contains unsupported characters."));
     }
     Ok(trimmed.to_string())
@@ -365,23 +380,34 @@ fn format_channel_create_approval_summary(
     network_label: &str,
     fee_display: &str,
 ) -> Option<String> {
+    let clean_name: String = trimmed_name
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_bidi_or_format_char(*ch))
+        .map(|ch| if ch == '\'' { ' ' } else { ch })
+        .collect();
+    let clean_name = clean_name.trim();
     let prefix = "Create private channel '";
     let terms_suffix =
         format!(" on {network_label} · Channel fee: {fee_display} (plus network gas)");
     let suffix = format!("'{terms_suffix}");
-    let full_summary = format!("{prefix}{trimmed_name}{suffix}");
+    let minimal = format!("Create private channel{terms_suffix}");
+    if clean_name.is_empty() {
+        return (minimal.len() <= 160).then_some(minimal);
+    }
+    let full_summary = format!("{prefix}{clean_name}{suffix}");
     if full_summary.len() <= 160 {
         return Some(full_summary);
     }
     let ellipsis = "…";
     if let Some(budget) = 160usize.checked_sub(prefix.len() + suffix.len()) {
         if budget > ellipsis.len() {
-            let end = trimmed_name.floor_char_boundary(budget - ellipsis.len());
-            let shortened = trimmed_name[..end].trim_end();
-            return Some(format!("{prefix}{shortened}{ellipsis}{suffix}"));
+            let end = clean_name.floor_char_boundary(budget - ellipsis.len());
+            let shortened = clean_name[..end].trim_end();
+            if !shortened.is_empty() {
+                return Some(format!("{prefix}{shortened}{ellipsis}{suffix}"));
+            }
         }
     }
-    let minimal = format!("Create private channel{terms_suffix}");
     (minimal.len() <= 160).then_some(minimal)
 }
 
@@ -774,6 +800,13 @@ pub(in crate::api::gateway) async fn creator_channel_create(
         }
         Err(err) => {
             let msg = err.to_string();
+            if msg == super::gateway_transaction_effects::TRANSACTION_APPROVAL_NOT_VISIBLE {
+                return creator_channel_error_response(
+                    StatusCode::CONFLICT,
+                    "approval_not_visible",
+                    &msg,
+                );
+            }
             let code = if msg.contains("insufficient") {
                 "insufficient_funds"
             } else {
@@ -1224,7 +1257,38 @@ mod approval_summary_tests {
         );
         assert!(summary.contains('…'), "{summary}");
 
+        // Single quotes and bidi/control chars are neutralized without breaking terms.
+        let quoted =
+            format_channel_create_approval_summary("Alice's \u{202E}Studio", "Base", "0.001 ETH")
+                .expect("quoted summary should fit");
+        assert!(!quoted.contains('\u{202E}'), "{quoted}");
+        assert!(
+            quoted.contains("Create private channel 'Alice s Studio' on Base"),
+            "{quoted}"
+        );
+
         // Overlong terms themselves must fail closed.
         assert!(format_channel_create_approval_summary("x", "Base", &"9".repeat(140)).is_none());
+
+        // Channel input rejects bidi/format characters explicitly.
+        assert!(super::sanitize_channel_input("Bad\u{202E}Name", 64, "Channel name").is_err());
+        assert!(super::sanitize_channel_input("Bad\u{FEFF}Name", 64, "Channel name").is_err());
+        assert!(super::sanitize_channel_input("Good Studio", 64, "Channel name").is_ok());
+
+        // When only 1-3 bytes remain before the ellipsis budget, fall back cleanly to minimal.
+        let prefix_len = "Create private channel '".len();
+        let terms = format!(
+            " on Base · Channel fee: {} (plus network gas)",
+            "9".repeat(87)
+        );
+        let suffix_len = format!("'{terms}").len();
+        assert_eq!(160 - (prefix_len + suffix_len), 4);
+        let tight = format_channel_create_approval_summary("🎬🎬", "Base", &"9".repeat(87))
+            .expect("minimal summary should fit");
+        assert!(tight.len() <= 160, "{tight}");
+        assert!(
+            tight.starts_with("Create private channel on Base"),
+            "{tight}"
+        );
     }
 }

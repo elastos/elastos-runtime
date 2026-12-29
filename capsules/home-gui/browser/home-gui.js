@@ -500,15 +500,38 @@ function broadcastHomeGuiUiPreferences(preferences) {
 }
 
 export function broadcastHomeGuiRuntimeEvents(events) {
+  const projected = Array.isArray(events)
+    ? events
+        .filter((event) => event && typeof event === "object")
+        .map((event) => ({
+          kind: typeof event.kind === "string" ? event.kind : "",
+          scope: typeof event.scope === "string" ? event.scope : "",
+          at: event.at,
+        }))
+    : [];
   const message = {
     type: "elastos:runtime-events",
     schema: "elastos.home.runtime-events/v1",
-    events,
+    events: projected,
   };
+  let browserMessage = null;
   for (const entry of shellState.windows.values()) {
     const frame = entry?.node?.querySelector(".window-frame");
+    let outbound = message;
+    if (entry?.targetId === "browser") {
+      if (!browserMessage) {
+        const filtered = projected.filter(
+          (event) => !event.kind.startsWith("wallet."),
+        );
+        if (filtered.length === 0) {
+          continue;
+        }
+        browserMessage = { ...message, events: filtered };
+      }
+      outbound = browserMessage;
+    }
     try {
-      frame?.contentWindow?.postMessage(message, OPAQUE_FRAME_TARGET);
+      frame?.contentWindow?.postMessage(outbound, OPAQUE_FRAME_TARGET);
     } catch (error) {
       console.warn("could not deliver runtime event to app frame", error);
     }

@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261229b";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261229c";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261229b";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261229b";
+} from "./wallet-api.js?v=wallet-20261229c";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261229c";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261229b";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261229b";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261229b";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261229b";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261229b";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261229b";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261229b";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261229b";
+} from "./wallet-format.js?v=wallet-20261229c";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261229c";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261229c";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261229c";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261229c";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261229c";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261229c";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261229c";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261229b";
+} from "./wallet-render.js?v=wallet-20261229c";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -970,7 +970,7 @@ function renderHero(accounts) {
       const { symbol, network } = unavailableEntries[0];
       const where = network ? `${symbol} (${network})` : symbol;
       balanceStateNode.textContent = allFunded.length > 0
-        ? `${where} could not load — total excludes ${symbol}. Loaded balances appear below.`
+        ? `${where} could not load — total is hidden until all balances load. Loaded balances appear below.`
         : `${where} could not load. Check your network connection or try refreshing.`;
     } else {
       balanceStateNode.textContent = "Some network balances could not load — total is hidden until all balances load.";
