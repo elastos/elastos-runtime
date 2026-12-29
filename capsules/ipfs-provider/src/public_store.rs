@@ -1030,6 +1030,7 @@ impl IpfsProvider {
                     tracing::info!(
                         pid,
                         seconds = started.elapsed().as_secs_f64(),
+                        require_ipv6,
                         "public Kubo ready"
                     );
                     return Ok(());
