@@ -41,13 +41,21 @@ RC4_TITLE = "RC4 Compat PoolServedV2 Video"
 LEAK_SUBSTRINGS = (
     "127.0.0.1:",
     "localhost:",
+    "[::1]:",
+    "file://",
+    "Bearer ",
     "privateKey",
     "private_key",
+    "publicKey",
+    "signCount",
     "attach_secret",
     "connect_ticket",
     "credentialId",
+    "credential_id",
     "userHandle",
+    "user_handle",
     "anvil-state",
+    "authority.key",
 )
 LEAK_PATH_RE = re.compile(r"(/Users/|/home/|C:\\\\)")
 
@@ -244,8 +252,11 @@ def patch_multi_pay_tokens(data_path: Path) -> None:
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
-def write_role_config(d: Path, relay_peer: str) -> None:
-    (d / "collaboration-isolated-v1").write_text("isolated\n")
+def write_role_config(d: Path, relay_peer: str, *, isolated: bool) -> None:
+    for stale in ("gateway-runtime-coords.json", "host-process.lock", "ipfs-coords.json", "ipfs-startup.lock"):
+        (d / stale).unlink(missing_ok=True)
+    if isolated:
+        (d / "collaboration-isolated-v1").write_text("isolated\n")
     (d / "config.toml").write_text(
         f"protected_content = true\n"
         f'carrier_bind_addr = "{HOST}:{free_port()}"\n'
@@ -257,6 +268,7 @@ def write_role_config(d: Path, relay_peer: str) -> None:
 
 def configure_role_chain(work_dir: Path, role: str, tx_url: str, ev_urls: list[str], channel_addr: str) -> None:
     d = data_dir(work_dir, role)
+    (d / "protected-content/chain-provider.json").unlink(missing_ok=True)
     run_elastos(
         work_dir,
         role,
@@ -443,16 +455,16 @@ def start_gateway(work_dir: Path, role: str, port: int, extra_env: dict[str, str
     d = data_dir(work_dir, role)
     log_dir = work_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log_file = (log_dir / f"{role}.log").open("wb")
-    proc = subprocess.Popen(
-        [str(d / "bin/elastos"), "gateway", "--addr", f"{HOST}:{port}"],
-        env=role_env(work_dir, role, extra_env),
-        cwd=home_dir(work_dir, role),
-        stdin=subprocess.DEVNULL,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    with (log_dir / f"{role}.log").open("wb") as log_file:
+        proc = subprocess.Popen(
+            [str(d / "bin/elastos"), "gateway", "--addr", f"{HOST}:{port}"],
+            env=role_env(work_dir, role, extra_env),
+            cwd=home_dir(work_dir, role),
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     deadline = time.monotonic() + 75.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -604,7 +616,7 @@ def reopen_buyer_main(args: argparse.Namespace) -> None:
             relay_proc, relay_peer = start_kubo_relay(work_dir, kubo_src)
 
             for role in reopen_roles:
-                write_role_config(data_dir(work_dir, role), relay_peer)
+                write_role_config(data_dir(work_dir, role), relay_peer, isolated=False)
                 configure_role_chain(work_dir, role, tx_url, ev_urls, meta["channel"])
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
@@ -761,12 +773,68 @@ def fresh_main(args: argparse.Namespace) -> None:
                 src = rc4_tmpl if role == "rc4-creator" else rc5_tmpl
                 d = data_dir(work_dir, role)
                 copy_tree(src, d)
-                write_role_config(d, relay_peer)
+                write_role_config(d, relay_peer, isolated=True)
                 configure_role_chain(work_dir, role, tx_url, ev_urls, channel["channel"])
                 ident = run_elastos(work_dir, role, ["identity", "show"])
                 m = re.search(r"did:key:[A-Za-z0-9]+", ident)
                 assert m, f"DID missing for {role}"
                 dids[role] = m.group(0)
+
+            # Bootstrap a local disposable collaboration network so People discovery and
+            # signed custody messaging work cleanly across all six isolated Homes.
+            owner = "custody-a"
+            boot_proc, _ = start_gateway(work_dir, owner, ports[owner])
+            stop_group(boot_proc)
+            collab_dir = private_dir / "collaboration"
+            collab_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(collab_dir, 0o700)
+            auth_key = collab_dir / "authority.key"
+            collab_cfg = collab_dir / "config.json"
+            run_elastos(work_dir, owner, ["collaboration-config", "create-authority-key", "--key", str(auth_key)])
+            os.chmod(auth_key, 0o600)
+            run_elastos(
+                work_dir,
+                owner,
+                [
+                    "collaboration-config",
+                    "generate-initial",
+                    "--authority-key",
+                    str(auth_key),
+                    "--network-id",
+                    "rc5-v3-compat",
+                    "--conversation-id",
+                    "rc5-v3-compat",
+                    "--bootstrap-peer",
+                    str(home_dir(work_dir, owner) / "bootstrap.json"),
+                    "--output",
+                    str(collab_cfg),
+                ],
+            )
+            os.chmod(collab_cfg, 0o600)
+            for role in ALL_ROLES:
+                d = data_dir(work_dir, role)
+                marker = d / "collaboration-isolated-v1"
+                assert marker.read_bytes() == b"isolated\n", f"Missing isolated marker on {role}"
+                marker.unlink()
+                shutil.copyfile(collab_cfg, d / "collaboration-network-v1.json")
+
+            for role in CUSTODY_ROLES:
+                run_elastos(
+                    work_dir,
+                    role,
+                    ["custody", "host", "init", "--wci-operated", "--max-storage-bytes", "1073741824", "--json"],
+                )
+
+            for role in ("creator", "rc4-creator", "custody-a"):
+                media_root = data_dir(work_dir, role) / "tools/media-tools"
+                media_bin = media_root / "bin"
+                if media_bin.is_dir():
+                    subprocess.run(["chmod", "-R", "go-rwx", str(media_root)], check=False)
+                    run_elastos(
+                        work_dir,
+                        role,
+                        ["setup", "--with", "media-provider", "--prerequisites-only", "--media-tools-dir", str(media_bin)],
+                    )
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
                 futs = {role: ex.submit(start_gateway, work_dir, role, ports[role]) for role in ALL_ROLES}
@@ -774,6 +842,14 @@ def fresh_main(args: argparse.Namespace) -> None:
                     procs[role], tickets[role] = fut.result()
 
             peer_roles(work_dir, ALL_ROLES, dids, tickets)
+
+            # Restart all six Homes after peering so Carrier direct links and gossip start cleanly.
+            for role in list(procs):
+                stop_group(procs.pop(role))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = {role: ex.submit(start_gateway, work_dir, role, ports[role]) for role in ALL_ROLES}
+                for role, fut in futs.items():
+                    procs[role], tickets[role] = fut.result()
 
             browser = BrowserClient(headed=args.headed)
             for role in ALL_ROLES:

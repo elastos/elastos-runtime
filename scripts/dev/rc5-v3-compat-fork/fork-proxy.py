@@ -97,8 +97,8 @@ class _ReadOnlyProxyHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("invalid RPC request size")
             raw = json.loads(self.rfile.read(length))
             calls = raw if isinstance(raw, list) else [raw]
-            if not calls:
-                raise ValueError("empty RPC request")
+            if not calls or not all(isinstance(c, dict) for c in calls):
+                raise ValueError("empty or invalid RPC request")
             denied = [c.get("method") for c in calls if c.get("method") not in READ_ONLY_METHODS]
             if denied:
                 self.server.denied.update(denied)

@@ -195,7 +195,8 @@ elastos protected-content-config generate-chain-config \
 ```
 
 3. Set `protected_content_network.protected_content_creator_mint.pay_tokens` in `<home-data-dir>/protected-content/chain-provider.json` to both `USDC` (`0x833589fcd6edb6e08f4c7c32d4f71b54bda02913`, 6 decimals) and `ETH` (`0x0000000000000000000000000000000000000000`, 18 decimals).
-4. Start gateways with `ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS=<pool-address>` once formed, export each Home's local bootstrap receipt, peer all Homes via `elastos node peer add --did ... --ticket ... --provides ipfs`, and enroll `custody-a` (owner) + `custody-b` + `custody-c` into a 2-of-3 pool via the Custody app.
+4. Bootstrap a local disposable collaboration network using `custody-a`: export `custody-a`'s bootstrap receipt, create a local authority key under `<work-dir>/private/collaboration/authority.key` (`0o600`) via `elastos collaboration-config create-authority-key`, generate `config.json` via `elastos collaboration-config generate-initial`, remove `collaboration-isolated-v1` on all six Homes, and copy `config.json` to `collaboration-network-v1.json`.
+5. Initialize each custody node via `elastos custody host init --wci-operated --max-storage-bytes 1073741824 --json`, start all six gateways, peer all Homes via `elastos node peer add --did ... --ticket ... --provides ipfs`, restart so Carrier peering and gossip come up cleanly, enroll `custody-a` (owner) + `custody-b` + `custody-c` into a 2-of-3 pool via the Custody app, and then restart `creator`, `rc4-creator`, and `buyer` with `ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS=<pool-address>`.
 
 ### 4. Fund disposable wallets (ETH + Base USDC)
 

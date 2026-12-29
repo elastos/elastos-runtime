@@ -195,9 +195,13 @@ async function openApp(s, target) {
   if (!(await win.isVisible().catch(() => false))) {
     const existing = s.gui.locator(`.window[data-target="${target}"]`).last();
     if (await existing.count()) {
-      await existing.dispatchEvent('pointerdown').catch(() => {});
-      const dock = s.gui.locator(`#taskbar-targets [data-target="${target}"]`).first();
-      if (await dock.isVisible().catch(() => false)) await dock.click().catch(() => {});
+      const isHidden = await existing.evaluate((el) => el.classList.contains('hidden')).catch(() => false);
+      if (isHidden) {
+        const dock = s.gui.locator(`#taskbar-targets [data-target="${target}"]`).first();
+        if (await dock.isVisible().catch(() => false)) await dock.click();
+      } else {
+        await existing.dispatchEvent('pointerdown').catch(() => {});
+      }
     } else {
       const dock = s.gui.locator(`#taskbar-targets [data-target="${target}"]`).first();
       if (await dock.isVisible().catch(() => false)) {
@@ -239,28 +243,38 @@ async function approveInbox(s, pattern, button = 'Approve', ms = 15000) {
 async function approveWalletOnce(s, timeoutMs = 6000) {
   const w = await openApp(s, 'wallet');
   await pause(250);
-  const railApprovals = s.gui.locator('#wallet-rail-approvals:visible');
-  if (await railApprovals.isVisible().catch(() => false)) {
-    await railApprovals.click().catch(() => {});
-  } else {
-    const actBtn = w.locator('#wallet-activity-open:visible');
-    if (await actBtn.isVisible().catch(() => false)) await actBtn.click().catch(() => {});
+  const closeAct = w.locator('[data-wallet-close-activity], .wallet-activity-close').first();
+  if (await closeAct.isVisible().catch(() => false)) {
+    await closeAct.click().catch(() => {});
+    await pause(150);
   }
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
-    const btns = w.locator('[data-wallet-request-managed-approve]:visible');
-    const count = await btns.count().catch(() => 0);
+    const cards = w.locator('article[data-wallet-request-id]:visible');
+    const count = await cards.count().catch(() => 0);
     for (let i = 0; i < count; i++) {
-      const btn = btns.nth(i);
-      if (await btn.isDisabled().catch(() => false)) continue;
-      const card = btn.locator('xpath=ancestor::article[@data-wallet-request-id][1]');
+      const card = cards.nth(i);
       const reqId = await card.getAttribute('data-wallet-request-id').catch(() => null);
       if (!reqId || s.approvedIds.has(reqId)) continue;
-      await btn.click();
-      s.approvedIds.add(reqId);
-      await pause(600);
-      await closeWalletRail(s);
-      return { approved: true, request_id: reqId };
+      const btn = card.locator('[data-wallet-request-managed-approve]:visible').first();
+      if (!(await btn.isVisible().catch(() => false)) || (await btn.isDisabled().catch(() => false))) continue;
+      const waitRes = s.page
+        .waitForResponse(
+          (r) =>
+            decodeURIComponent(new URL(r.url()).pathname).includes(`/managed-approvals/${reqId}/approve`) &&
+            r.request().method() === 'POST',
+          { timeout: 60000 },
+        )
+        .catch(() => null);
+      const [res] = await Promise.all([waitRes, btn.click()]);
+      const ok = res && res.ok();
+      const body = ok ? await res.json().catch(() => ({})) : {};
+      if (ok && body.status !== 'error') {
+        s.approvedIds.add(reqId);
+        await pause(600);
+        await closeWalletRail(s);
+        return { approved: true, request_id: reqId };
+      }
     }
     await pause(300);
   }
@@ -566,19 +580,41 @@ async function creatorPublish(s, a) {
 
 async function buyListing(s, a) {
   const f = await openApp(s, 'marketplace');
-  await switchTo(f, '[data-media-tab="explore"]');
+  await f.locator('[data-destination="media"]').first().click({ timeout: 20000 });
+  await f.locator('[data-media-tab="explore"]').first().click({ timeout: 20000 });
   const input = f.locator('#import-listing-uri');
+  const toggle = f.locator('#import-listing-toggle');
+  await Promise.race([
+    input.waitFor({ state: 'visible', timeout: 15000 }),
+    toggle.waitFor({ state: 'visible', timeout: 15000 }),
+  ]);
   if (!(await input.isVisible().catch(() => false))) {
-    await f.locator('#import-listing-toggle').click();
-    await input.waitFor({ state: 'visible', timeout: 5000 });
+    await toggle.click();
+    await input.waitFor({ state: 'visible', timeout: 10000 });
   }
   await input.fill(a.link);
   await f.locator('#import-listing-submit').click();
-  await pause(800);
 
-  const card = f.locator(`article[data-mint="${a.mint}"], article`).filter({ hasText: a.title }).first();
-  await card.waitFor({ state: 'visible', timeout: 45000 });
   const modal = f.locator('#detail-modal.active');
+  const card = f.locator(`article[data-mint="${a.mint}"], article`).filter({ hasText: a.title }).first();
+  await Promise.race([
+    modal.waitFor({ state: 'visible', timeout: 45000 }),
+    card.waitFor({ state: 'visible', timeout: 45000 }),
+  ]);
+
+  const connectPoolBtn = modal.locator('[data-action="connect-default-pool"]:visible').first();
+  if (await connectPoolBtn.isVisible().catch(() => false)) {
+    const [poolRes] = await Promise.all([
+      s.page.waitForResponse((r) => new URL(r.url()).pathname === '/api/protected-content/default-pool/connect', { timeout: 30000 }),
+      connectPoolBtn.click(),
+    ]);
+    assert(poolRes.ok(), `Connect default hosting pool returned ${poolRes.status()}`);
+    await Promise.race([
+      modal.locator('button[data-action="buy-offer"]:visible, button[data-action="confirm-buy"]:visible').first().waitFor({ state: 'visible', timeout: 25000 }),
+      card.waitFor({ state: 'visible', timeout: 25000 }),
+    ]);
+  }
+
   let complete = null;
   const onRes = async (res) => {
     try {
@@ -594,24 +630,20 @@ async function buyListing(s, a) {
   };
   s.page.on('response', onRes);
   try {
-    const buyMedia = card.locator('button[data-action="buy-media"]:visible').first();
-    if (await buyMedia.isVisible().catch(() => false)) {
-      await buyMedia.click();
-      const confirm = modal.locator('button[data-action="confirm-buy"]:visible').first();
-      if (await confirm.waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false)) await confirm.click();
-    } else {
-      const trigger = card.locator('button[data-action="buy-listing"]:visible, button[data-action="view-offers"]:visible, button[data-action="view-listing"]:visible').first();
+    if (!(await modal.isVisible().catch(() => false))) {
+      const trigger = card.locator('button[data-action="buy-listing"]:visible, button[data-action="view-offers"]:visible, button[data-action="buy-media"]:visible, button[data-action="view-listing"]:visible').first();
       await trigger.waitFor({ state: 'visible', timeout: 30000 });
       await trigger.click();
       await modal.waitFor({ state: 'visible', timeout: 45000 });
-      const buyOffer = modal.locator('button[data-action="buy-offer"]:visible').first();
-      await buyOffer.waitFor({ state: 'visible', timeout: 25000 });
-      await buyOffer.click();
     }
+    const buyBtn = modal.locator('button[data-action="buy-offer"]:visible, button[data-action="confirm-buy"]:visible').first();
+    await buyBtn.waitFor({ state: 'visible', timeout: 25000 });
+    await buyBtn.click();
+
     const deadline = Date.now() + 180000;
     const approvals = [];
     while (Date.now() < deadline && !complete) {
-      const openVisible = await f.locator(`article[data-mint="${a.mint}"] button[data-action="open-media"]:visible, #detail-modal.active button[data-action="open-media"]:visible`).first().isVisible().catch(() => false);
+      const openVisible = await f.locator(`article[data-mint="${a.mint}"] button[data-action="open-media"]:visible, article[data-mint="${a.mint}"] button[data-action="open-market-item"]:visible, #detail-modal.active button[data-action="open-media"]:visible, #detail-modal.active button[data-action="open-market-item"]:visible`).first().isVisible().catch(() => false);
       if (openVisible) {
         complete = { adoption: 'adopted', ui_open_visible: true };
         break;
@@ -628,8 +660,7 @@ async function buyListing(s, a) {
   } finally {
     s.page.off('response', onRes);
     await closeWalletRail(s);
-    const closeBtn = f.locator('#detail-modal.active [data-action="close-detail"]:visible').first();
-    if (await closeBtn.isVisible().catch(() => false)) await closeBtn.click().catch(() => {});
+    await switchTo(f, '#detail-modal [data-action="close-detail"]');
   }
 }
 
@@ -641,7 +672,12 @@ async function verifyPlayback(s, a) {
     await pause(300);
   }
   const lib = await openApp(s, 'library');
-  const item = lib.locator(`.item[data-uri], [data-mint="${a.mint}"]`).filter({ hasText: a.title }).first();
+  await lib.locator('.place[data-root-id="videos"]').click({ timeout: 20000 });
+  const titlePattern = new RegExp(
+    a.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '[\\s_-]+'),
+    'i',
+  );
+  const item = lib.locator(`.item, [data-mint="${a.mint}"]`).filter({ hasText: titlePattern }).first();
   let found = false;
   const searchEnd = Date.now() + 30000;
   while (Date.now() < searchEnd && !found) {
@@ -658,11 +694,29 @@ async function verifyPlayback(s, a) {
   assert(found, `Item "${a.title}" not found in buyer Library`);
   const openBtn = item.locator('[data-action="open"], button:has-text("Open")').first();
   if (await openBtn.isVisible().catch(() => false)) await openBtn.click();
-  else await item.dblclick();
+  else await item.dblclick({ timeout: 30000 });
 
   const playerWin = s.gui.locator('.window[data-target="elacity-player"]').last();
   await playerWin.waitFor({ state: 'visible', timeout: 35000 });
-  const player = playerWin.frameLocator('iframe');
+  let playerFrame = null;
+  const frameDeadline = Date.now() + 35000;
+  while (Date.now() < frameDeadline && !playerFrame) {
+    for (const fr of s.page.frames().slice().reverse()) {
+      try {
+        const u = new URL(fr.url());
+        if (
+          (u.origin === s.base || u.origin === s.base.replace('localhost', '127.0.0.1')) &&
+          u.pathname === '/apps/elacity-player/' &&
+          u.searchParams.get('mint_id') === a.mint
+        ) {
+          playerFrame = fr;
+          break;
+        }
+      } catch {}
+    }
+    if (!playerFrame) await pause(200);
+  }
+  const player = playerFrame || playerWin.frameLocator('iframe');
   await player.locator('video').waitFor({ state: 'attached', timeout: 20000 });
 
   const end = Date.now() + 90000;
@@ -675,11 +729,23 @@ async function verifyPlayback(s, a) {
         current_time: Number(v.currentTime || 0),
         audio_decoded_bytes: Number(v.webkitAudioDecodedByteCount || 0),
         ready_state: Number(v.readyState || 0),
+        paused: Boolean(v.paused),
       };
     }).catch(() => null);
     if (m && m.decoded_frames > 0 && m.current_time > 0.3) {
-      metrics = m;
+      metrics = {
+        decoded_frames: m.decoded_frames,
+        current_time: m.current_time,
+        audio_decoded_bytes: m.audio_decoded_bytes,
+        ready_state: m.ready_state,
+      };
       break;
+    }
+    const statusText = await player.locator('#player-status').innerText().catch(() => '');
+    if (/tap play to start/i.test(statusText)) {
+      await player.locator('#player-video[controls]').click().catch(() => {});
+    } else if (m && m.ready_state >= 2 && m.paused) {
+      await player.locator('video').first().evaluate((v) => v.play().catch(() => {})).catch(() => {});
     }
     const w = await approveWalletOnce(s, 2000);
     if (!w.approved) {
