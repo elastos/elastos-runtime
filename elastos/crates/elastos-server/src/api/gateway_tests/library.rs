@@ -16566,7 +16566,7 @@ async fn adoption_refuses_identities_that_do_not_verify() {
 
     // 1. The content identity, tampered by one bit. The identity is bound to
     // its own ciphertext digest, so it no longer decodes as one.
-    publish_tampered(&|document| {
+    let tamper_identity = |document: &mut Value| {
         let identity = document["asset"]["protections"][0]["content_identity_base64"]
             .as_str()
             .unwrap()
@@ -16578,9 +16578,57 @@ async fn adoption_refuses_identities_that_do_not_verify() {
         bytes[last] ^= 0x01;
         document["asset"]["protections"][0]["content_identity_base64"] =
             json!(base64::engine::general_purpose::STANDARD.encode(bytes));
-    });
+    };
     let buyer = adoption_buyer(&asset).await;
-    let complete = complete_adoption_market_purchase(&buyer, &package).await;
+    publish_tampered(&tamper_identity);
+    set_mock_protected_content_purchase_access_denied();
+    buyer.wallet.clear_requests().await;
+    let (_, refused) = post_library(
+        buyer.app.clone(),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&package),
+    )
+    .await;
+    assert_eq!(refused["code"], "compatibility_unverified", "{refused}");
+    let raised = buyer.wallet.recorded_v2_operation_kinds().await;
+    assert!(
+        !raised.contains(&WalletOperationKind::RequestApproval),
+        "tampered identity before buy must not raise a Wallet request: {raised:?}"
+    );
+
+    // Start the purchase while the document is valid, then tamper the identity
+    // before completion/adoption runs so adoption refuses to list it.
+    publish_tampered(&|_| {});
+    set_mock_protected_content_purchase_access_denied();
+    let (_, pending) = post_library(
+        buyer.app.clone(),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&package),
+    )
+    .await;
+    assert_eq!(
+        pending["buy_progress"]["stage"], "purchase_approval",
+        "{pending}"
+    );
+    let _ = buyer
+        .wallet
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    publish_tampered(&tamper_identity);
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+    let (_, complete_resp) = post_library(
+        buyer.app.clone(),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&package),
+    )
+    .await;
+    assert_eq!(complete_resp["status"], "ok", "{complete_resp}");
+    let complete = complete_resp["data"].clone();
     assert_eq!(complete["adoption"], "pending", "{complete}");
     let market = crate::protected_content_market::load_runtime_market_purchase_by_key(
         buyer.runtime.path(),
