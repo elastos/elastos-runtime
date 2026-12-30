@@ -828,6 +828,249 @@ mod tests {
         assert!(state.open_replays.is_empty());
     }
 
+    #[test]
+    fn local_pool_allows_more_than_sixty_four_consecutive_open_close_cycles() {
+        use crate::MAX_PREPARED_RECIPIENTS_V1;
+        let mut provider = configured_provider();
+        let dash_item = make_dash_item();
+        let dash = dash_item.dash.as_ref().unwrap();
+        let issuer = TerminalReceiptIssuerKey::new(
+            signing_key(TRUSTED_RUNTIME_SEED).verifying_key().to_bytes(),
+        )
+        .unwrap();
+
+        let mut first_prepare_req: Option<DecryptProviderRequestV1> = None;
+        let mut first_prepare_resp: Option<DecryptProviderResponseV1> = None;
+        let mut first_audit: Option<RuntimeReleaseAuditIdV1> = None;
+
+        for idx in 1u8..=70 {
+            let mut audit_bytes = [0x70u8; 32];
+            audit_bytes[0] = idx;
+            let audit = RuntimeReleaseAuditIdV1::new(Digest32::new(audit_bytes)).unwrap();
+            let prep_req = DecryptProviderRequestV1::new_prepare_recipient(
+                &dash_item.binding(),
+                audit,
+                RightsActionV1::View,
+                support::runtime_issuer(TRUSTED_RUNTIME_SEED),
+                NOW,
+                PREPARE_EXPIRES_AT,
+            )
+            .unwrap();
+            let prep_resp = typed(send(&mut provider, &prep_req, PREPARE_AT));
+            assert_eq!(
+                prep_resp.status(),
+                DecryptProviderResponseStatusV1::PreparedRecipient,
+                "cycle {idx} failed to prepare"
+            );
+            let handle = *prep_resp.prepared_recipient_handle().unwrap();
+            let pub_key = prep_resp.recipient_public_key().unwrap();
+            let id = prep_resp.recipient_identity().unwrap();
+            if idx == 1 {
+                first_prepare_req = Some(prep_req);
+                first_prepare_resp = Some(prep_resp);
+                first_audit = Some(audit);
+            }
+            let (signed_op, contributions, receipt) = build_direct_release(
+                &dash_item,
+                TRUSTED_RUNTIME_SEED,
+                pub_key,
+                id,
+                audit,
+                NOW + 60,
+            );
+            let open_req = DecryptProviderRequestV1::new_open_local_pool_viewer_session(
+                handle,
+                &signed_op,
+                issuer,
+                dash_item.envelope.manifest().content_key_commitment(),
+                DecryptViewerContentV1::DashV2 {
+                    identity: &dash.head,
+                    protected_init_segments: &dash.protected_inits,
+                },
+                &contributions,
+                &receipt,
+            )
+            .unwrap();
+            let opened = typed(send(&mut provider, &open_req, OPEN_AT));
+            assert_eq!(
+                opened.status(),
+                DecryptProviderResponseStatusV1::ViewerSessionOpened,
+                "cycle {idx} failed to open"
+            );
+            let sess = *opened.viewer_session_handle().unwrap();
+            let close_req =
+                DecryptProviderRequestV1::new_close_viewer_session(audit, sess).unwrap();
+            let closed = typed(send(&mut provider, &close_req, OPEN_AT));
+            assert_eq!(
+                closed.status(),
+                DecryptProviderResponseStatusV1::ClosedViewerSession,
+                "cycle {idx} failed to close"
+            );
+        }
+
+        {
+            let state = provider.state.as_ref().unwrap();
+            assert!(state.prepared_by_handle.is_empty());
+            assert!(state.viewer_by_handle.is_empty());
+            assert_eq!(state.prepared_replays.len(), 70);
+            assert_eq!(state.open_replays.len(), 70);
+            assert_eq!(state.closed_viewers.len(), 70);
+        }
+
+        // Identical retry of cycle 1 returns the exact cached prepare response
+        // without consuming a live pending slot.
+        let retry_resp = typed(send(
+            &mut provider,
+            first_prepare_req.as_ref().unwrap(),
+            PREPARE_AT,
+        ));
+        assert_eq!(
+            retry_resp.status(),
+            DecryptProviderResponseStatusV1::PreparedRecipient
+        );
+        assert_eq!(
+            retry_resp.prepared_recipient_handle().unwrap(),
+            first_prepare_resp
+                .as_ref()
+                .unwrap()
+                .prepared_recipient_handle()
+                .unwrap()
+        );
+        assert_eq!(
+            retry_resp.recipient_identity().unwrap(),
+            first_prepare_resp
+                .as_ref()
+                .unwrap()
+                .recipient_identity()
+                .unwrap()
+        );
+        assert!(provider
+            .state
+            .as_ref()
+            .unwrap()
+            .prepared_by_handle
+            .is_empty());
+
+        // Changed request reusing cycle 1's audit ID is rejected.
+        let changed_req = DecryptProviderRequestV1::new_prepare_recipient(
+            &dash_item.binding(),
+            first_audit.unwrap(),
+            RightsActionV1::View,
+            support::runtime_issuer(TRUSTED_RUNTIME_SEED),
+            NOW,
+            PREPARE_EXPIRES_AT + 1,
+        )
+        .unwrap();
+        let changed_resp = typed(send(&mut provider, &changed_req, PREPARE_AT));
+        assert_eq!(
+            changed_resp.failure_code().unwrap(),
+            ProviderFailureCodeV1::BindingMismatch
+        );
+
+        // Live pending-recipient capacity stays strictly capped at 64.
+        let mut live_provider = configured_provider();
+        let mut first_live = None;
+        for idx in 0..MAX_PREPARED_RECIPIENTS_V1 {
+            let mut audit_bytes = [0x80u8; 32];
+            audit_bytes[0] = (idx as u8) + 1;
+            let audit = RuntimeReleaseAuditIdV1::new(Digest32::new(audit_bytes)).unwrap();
+            let (handle, pub_key, id) =
+                prepare_local(&mut live_provider, &dash_item.binding(), audit);
+            if idx == 0 {
+                first_live = Some((audit, handle, pub_key, id));
+            }
+        }
+        assert_eq!(
+            live_provider
+                .state
+                .as_ref()
+                .unwrap()
+                .prepared_by_handle
+                .len(),
+            MAX_PREPARED_RECIPIENTS_V1
+        );
+        let overflow_req = DecryptProviderRequestV1::new_prepare_recipient(
+            &dash_item.binding(),
+            RuntimeReleaseAuditIdV1::new(Digest32::new([0xfe; 32])).unwrap(),
+            RightsActionV1::View,
+            support::runtime_issuer(TRUSTED_RUNTIME_SEED),
+            NOW,
+            PREPARE_EXPIRES_AT,
+        )
+        .unwrap();
+        let overflow_resp = typed(send(&mut live_provider, &overflow_req, PREPARE_AT));
+        assert_eq!(
+            overflow_resp.failure_code().unwrap(),
+            ProviderFailureCodeV1::BackendUnavailable
+        );
+        // Consuming one live pending recipient frees exactly one slot.
+        let (first_live_audit, first_live_handle, first_live_pk, first_live_id) =
+            first_live.unwrap();
+        let (signed_op, contributions, receipt) = build_direct_release(
+            &dash_item,
+            TRUSTED_RUNTIME_SEED,
+            first_live_pk,
+            first_live_id,
+            first_live_audit,
+            NOW + 60,
+        );
+        let open_live = DecryptProviderRequestV1::new_open_local_pool_viewer_session(
+            first_live_handle,
+            &signed_op,
+            issuer,
+            dash_item.envelope.manifest().content_key_commitment(),
+            DecryptViewerContentV1::DashV2 {
+                identity: &dash.head,
+                protected_init_segments: &dash.protected_inits,
+            },
+            &contributions,
+            &receipt,
+        )
+        .unwrap();
+        let opened_live = typed(send(&mut live_provider, &open_live, OPEN_AT));
+        assert_eq!(
+            opened_live.status(),
+            DecryptProviderResponseStatusV1::ViewerSessionOpened
+        );
+        let live_sess = *opened_live.viewer_session_handle().unwrap();
+        let close_live =
+            DecryptProviderRequestV1::new_close_viewer_session(first_live_audit, live_sess)
+                .unwrap();
+        assert_eq!(
+            typed(send(&mut live_provider, &close_live, OPEN_AT)).status(),
+            DecryptProviderResponseStatusV1::ClosedViewerSession
+        );
+        let refilled = typed(send(&mut live_provider, &overflow_req, PREPARE_AT));
+        assert_eq!(
+            refilled.status(),
+            DecryptProviderResponseStatusV1::PreparedRecipient
+        );
+
+        // Advancing past expiry purges replay history, closed tombstones, and handles.
+        let after_expiry = PREPARE_EXPIRES_AT.max(NOW + 60) + 1;
+        let expired_read = DecryptProviderRequestV1::new_read_viewer_media_part(
+            first_audit.unwrap(),
+            *first_prepare_resp
+                .as_ref()
+                .unwrap()
+                .prepared_recipient_handle()
+                .unwrap(),
+            ViewerMediaPartSelectorV1::init_v2(0).unwrap(),
+        )
+        .unwrap();
+        let expired = typed(send(&mut provider, &expired_read, after_expiry));
+        assert_eq!(
+            expired.failure_code().unwrap(),
+            ProviderFailureCodeV1::HandleAbsent
+        );
+        let state = provider.state.as_ref().unwrap();
+        assert!(state.prepared_by_handle.is_empty());
+        assert!(state.viewer_by_handle.is_empty());
+        assert!(state.prepared_replays.is_empty());
+        assert!(state.open_replays.is_empty());
+        assert!(state.closed_viewers.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn post_exec_hardening_blocks_all_fs_opens_and_keeps_local_pool_decrypt_working() {

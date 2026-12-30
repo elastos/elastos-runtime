@@ -867,6 +867,7 @@ impl ListingEnv {
 pub(super) struct ListingPoolFixture {
     pub(super) metadata: Value,
     pub(super) descriptor: elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    pub(super) content_identity_bytes: Vec<u8>,
 }
 
 pub(super) fn listing_pool_fixture(kid: &str) -> ListingPoolFixture {
@@ -902,7 +903,7 @@ pub(super) fn listing_pool_fixture(kid: &str) -> ListingPoolFixture {
         }
         other => other.canonical_bytes().unwrap(),
     };
-    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(content_id_bytes);
+    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(&content_id_bytes);
     let mut metadata = elastos_v1_metadata(kid);
     metadata["properties"]["chainId"] = json!(8453);
     metadata["asset"]["protections"][0]["key_envelope_identity_base64"] = json!(key_env_b64);
@@ -910,7 +911,21 @@ pub(super) fn listing_pool_fixture(kid: &str) -> ListingPoolFixture {
     ListingPoolFixture {
         metadata,
         descriptor,
+        content_identity_bytes: content_id_bytes,
     }
+}
+
+pub(super) fn content_with_pool(folder: &str, pool: &ListingPoolFixture) -> ListingContentFixture {
+    let mut content = content_with(folder, "metadata.json", &pool.metadata);
+    content
+        .folders
+        .entry(LISTING_COVER.to_string())
+        .or_default()
+        .insert(
+            crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH.to_string(),
+            pool.content_identity_bytes.clone(),
+        );
+    content
 }
 
 pub(super) fn chain_with_item(folder: &str, kid: &str) -> ListingChainFixture {

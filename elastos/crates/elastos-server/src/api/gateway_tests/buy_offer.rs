@@ -39,7 +39,7 @@ async fn buy_env() -> ListingEnv {
     let pool = listing_pool_fixture(LISTING_KID);
     let env = ListingEnv::new(
         chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+        content_with_pool(LISTING_FOLDER, &pool),
     )
     .await;
     env.install_known_pool(&pool.descriptor).await;
@@ -299,12 +299,20 @@ async fn buy_offer_completes_without_an_availability_receipt() {
     assert_eq!(again["data"], *complete);
     assert_eq!(env.wallet_transaction_requests().await, 1);
 
-    // Nothing but the shared document was ever read: no availability
-    // `ensure`, no `manifest.json`, no content.
+    // Only the shared document and the lightweight content identity probe were
+    // read: no availability `ensure`, no `manifest.json`, no media segments.
     let paths = env.content_paths();
+    let id_path = crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH;
     assert!(
-        paths.iter().all(|path| path == "metadata.json"),
-        "a buy reads only the shared document: {paths:?}"
+        paths
+            .iter()
+            .all(|path| path == "metadata.json" || path == id_path),
+        "a buy reads only metadata.json and the content identity probe: {paths:?}"
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.as_str() == id_path).count(),
+        1,
+        "content identity is probed once before payment: {paths:?}"
     );
     let bare = env
         .buyer_address
@@ -895,9 +903,17 @@ async fn foreign_purchase_completes_without_adoption() {
         "a foreign asset gets no listing record"
     );
     let paths = env.content_paths();
+    let id_path = crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH;
     assert!(
-        paths.iter().all(|path| path == "metadata.json"),
-        "only the shared document is read: {paths:?}"
+        paths
+            .iter()
+            .all(|path| path == "metadata.json" || path == id_path),
+        "only the shared document and the prepayment identity probe are read: {paths:?}"
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.as_str() == id_path).count(),
+        1,
+        "prepayment identity is probed once: {paths:?}"
     );
 }
 
@@ -1502,7 +1518,7 @@ async fn buy_offer_guards_usdc_post_allowance_custody_transition_and_resumes() {
     let pool = listing_pool_fixture(LISTING_KID);
     let env = ListingEnv::new(
         chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+        content_with_pool(LISTING_FOLDER, &pool),
     )
     .await;
     env.install_known_pool(&pool.descriptor).await;
@@ -1961,7 +1977,7 @@ async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     let pool = listing_pool_fixture(LISTING_KID);
     let env = ListingEnv::new(
         chain_with_item(LISTING_FOLDER, LISTING_KID),
-        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+        content_with_pool(LISTING_FOLDER, &pool),
     )
     .await;
     let (_, answer) = env.buy_offer(native_buy_body()).await;
@@ -1976,7 +1992,7 @@ async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     binding_unavailable.kid_binding_unavailable = true;
     let env = ListingEnv::new(
         binding_unavailable,
-        content_with(LISTING_FOLDER, "metadata.json", &pool.metadata),
+        content_with_pool(LISTING_FOLDER, &pool),
     )
     .await;
     env.install_known_pool(&pool.descriptor).await;
@@ -1991,7 +2007,8 @@ async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     assert_eq!(env.wallet_transaction_requests().await, 0);
     assert!(env.market_purchase().is_none());
 
-    // With known pool installed and readable KID binding -> reaches Wallet.
+    // With known pool installed, readable KID binding, and reachable encrypted
+    // content identity -> reaches Wallet.
     let env = buy_env().await;
     let (_, answer) = env.buy_offer(native_buy_body()).await;
     assert_eq!(
@@ -2000,13 +2017,20 @@ async fn buy_offer_reaches_the_wallet_while_the_item_document_cannot_be_read() {
     );
     assert_eq!(env.wallet_transaction_requests().await, 1);
     assert!(env.market_purchase().is_some());
-    assert_eq!(env.content_paths(), vec!["metadata.json"]);
+    assert_eq!(
+        env.content_paths(),
+        vec![
+            "metadata.json",
+            crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH
+        ]
+    );
 }
 
-/// Before payment a fresh buy reads only `metadata.json` once to verify
-/// protection compatibility and custody route -- never `manifest.json`. The
-/// KID binding check uses only the KID named by `metadata.json`, never a KID
-/// supplied by the page, and the purchase attempt still records no KID.
+/// Before payment a fresh buy reads `metadata.json` once plus a bounded
+/// encrypted-content probe (`identity.bin` / `_elastos_object.json`) -- never
+/// `manifest.json` or media segments. The KID binding check uses only the KID
+/// named by `metadata.json`, never a KID supplied by the page, and the
+/// purchase attempt still records no KID.
 #[tokio::test]
 async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
     let env = buy_env().await;
@@ -2029,8 +2053,11 @@ async fn buy_offer_reads_no_document_before_the_wallet_and_records_no_kid() {
     let paths = env.content_paths();
     assert_eq!(
         paths,
-        vec!["metadata.json"],
-        "a buy reads only metadata.json once: {paths:?}"
+        vec![
+            "metadata.json",
+            crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH
+        ],
+        "a buy reads only metadata.json and the lightweight content probe: {paths:?}"
     );
     assert_eq!(recorded_kid(&env), None, "the attempt records no KID");
 
@@ -2143,11 +2170,7 @@ async fn adoption_refuses_a_document_whose_kid_the_chain_binds_elsewhere() {
     );
     let fresh_env = ListingEnv::new(
         chain,
-        content_with(
-            LISTING_FOLDER,
-            "metadata.json",
-            &listing_pool_fixture(LISTING_KID).metadata,
-        ),
+        content_with_pool(LISTING_FOLDER, &listing_pool_fixture(LISTING_KID)),
     )
     .await;
     let (_, refused) = fresh_env.buy_offer(native_buy_body()).await;
@@ -2795,4 +2818,358 @@ async fn buy_offer_preserves_other_accounts_active_purchase_record() {
         queried_listing_wallets,
         vec![env2.buyer_address.to_ascii_lowercase()]
     );
+}
+
+fn pool_fixture_with_identity(
+    kid: &str,
+    identity_bytes: &[u8],
+    encrypted_content: &elastos_protected_content_contracts::EncryptedContentIdentityV1,
+) -> ListingPoolFixture {
+    use elastos_protected_content_contracts::test_fixtures::{pool_bundle, pool_descriptor};
+    use elastos_protected_content_contracts::{
+        CanonicalContract as _, RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1,
+        PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    };
+    use x_wing::Decapsulator as _;
+    use x_wing::KeyExport as _;
+
+    let now = crate::auth::now_ts();
+    let xwing = |seed: u8| -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+            .encapsulation_key()
+            .to_bytes()
+            .into()
+    };
+    let bundle = pool_bundle(xwing, now);
+    let signer_key = ed25519_dalek::SigningKey::from_bytes(&[0x43; 32]);
+    let issuer = RuntimeOperationIssuerKeyV1::new(signer_key.verifying_key().to_bytes()).unwrap();
+    let descriptor: SignedPoolDescriptorAnyV1 = pool_descriptor(&bundle, 3, issuer, now).into();
+    let key_envelope = elastos_protected_content_contracts::test_fixtures::key_envelope_for(
+        &bundle,
+        encrypted_content,
+    );
+    let key_env_b64 =
+        base64::engine::general_purpose::STANDARD.encode(key_envelope.canonical_bytes().unwrap());
+    let content_id_b64 = base64::engine::general_purpose::STANDARD.encode(identity_bytes);
+    let mut metadata = elastos_v1_metadata(kid);
+    metadata["properties"]["chainId"] = json!(8453);
+    metadata["asset"]["protections"][0]["key_envelope_identity_base64"] = json!(key_env_b64);
+    metadata["asset"]["protections"][0]["content_identity_base64"] = json!(content_id_b64);
+    ListingPoolFixture {
+        metadata,
+        descriptor,
+        content_identity_bytes: identity_bytes.to_vec(),
+    }
+}
+
+/// Irzhy Q1: when `metadata.json` is readable and the custody pool is online
+/// but no holder serves encrypted content (`content_cid`), a fresh buyer must
+/// be refused before any Wallet approval or purchase record is raised.
+#[tokio::test]
+async fn buy_offer_refuses_fresh_purchase_when_encrypted_content_has_no_holder() {
+    let pool = listing_pool_fixture(LISTING_KID);
+    let id_path = crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH;
+    for (case, holder_code) in [
+        ("absent_content", None),
+        (
+            "explicit_no_holder",
+            Some(crate::carrier::CARRIER_FETCH_NO_HOLDER_CODE),
+        ),
+    ] {
+        let mut content = content_with(LISTING_FOLDER, "metadata.json", &pool.metadata);
+        if let Some(code) = holder_code {
+            content.holder_answers.insert(id_path.to_string(), code);
+        }
+        let env = ListingEnv::new(chain_with_item(LISTING_FOLDER, LISTING_KID), content).await;
+        env.install_known_pool(&pool.descriptor).await;
+
+        let (status, answer) = env.buy_offer(native_buy_body()).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {answer}");
+        assert_eq!(answer["status"], "error", "{case}: {answer}");
+        assert_eq!(answer["code"], "library_error", "{case}: {answer}");
+        assert_eq!(
+            answer["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
+            "{case}: {answer}"
+        );
+        assert_eq!(env.wallet_transaction_requests().await, 0, "{case}");
+        assert!(env.market_purchase().is_none(), "{case}");
+        assert_eq!(
+            env.content_paths(),
+            vec!["metadata.json", id_path],
+            "{case}: must probe encrypted content once"
+        );
+        assert_eq!(
+            env.content.lock().unwrap().known_holders_only,
+            vec![true, false],
+            "{case}: metadata uses known_holders_only, content probe allows discovery"
+        );
+    }
+}
+
+/// Irzhy Q1: a reachable `content_cid` whose manifest or identity is corrupt
+/// or mismatched must fail closed before payment with `compatibility_unverified`.
+#[tokio::test]
+async fn buy_offer_refuses_fresh_purchase_when_encrypted_content_manifest_is_invalid() {
+    let pool = listing_pool_fixture(LISTING_KID);
+    let mut content = content_with(LISTING_FOLDER, "metadata.json", &pool.metadata);
+    content
+        .folders
+        .entry(LISTING_COVER.to_string())
+        .or_default()
+        .insert(
+            crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH.to_string(),
+            b"corrupt-identity-bytes".to_vec(),
+        );
+    let env = ListingEnv::new(chain_with_item(LISTING_FOLDER, LISTING_KID), content).await;
+    env.install_known_pool(&pool.descriptor).await;
+
+    let (_, answer) = env.buy_offer(native_buy_body()).await;
+    assert_refused(&answer, "compatibility_unverified");
+    assert_eq!(env.wallet_transaction_requests().await, 0);
+    assert!(env.market_purchase().is_none());
+}
+
+/// Irzhy Q1: both `MediaDash` and `Object` items verify `_elastos_object.json`
+/// without fetching DASH segments or `object.epc1`, and discover live holders
+/// (`known_holders_only = false`) for the content probe.
+#[tokio::test]
+async fn buy_offer_verifies_dash_and_object_encrypted_content_before_payment() {
+    use elastos_protected_content_contracts::{Digest32, EncryptedContentIdentityV1};
+    use elastos_protected_content_provider_contracts::{
+        CencDashRenditionKindV2, ChunkedPayloadObjectIdentityV1,
+    };
+    use elastos_protected_content_runtime::RuntimeContentIdentityV1;
+    use sha2::Digest as _;
+
+    // 1. MediaDash item: valid `_elastos_object.json` reaches Wallet without segment fetches.
+    let components = crate::protected_content_runtime::tests::media_dash_components(
+        &[CencDashRenditionKindV2::Video],
+        &[1],
+    );
+    let dash_files = crate::protected_content_runtime::tests::components_package_files(&components);
+    let dash_manifest =
+        crate::protected_content_runtime::tests::dash_manifest_from_files(&dash_files);
+    let dash_id_bytes = RuntimeContentIdentityV1::MediaDash(components.head.clone())
+        .canonical_bytes()
+        .unwrap();
+    let dash_pool = pool_fixture_with_identity(
+        LISTING_KID,
+        &dash_id_bytes,
+        components.head.encrypted_content(),
+    );
+    let mut dash_content = content_with(LISTING_FOLDER, "metadata.json", &dash_pool.metadata);
+    dash_content
+        .folders
+        .entry(LISTING_COVER.to_string())
+        .or_default()
+        .insert(
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string(),
+            serde_json::to_vec(&dash_manifest).unwrap(),
+        );
+    let dash_env =
+        ListingEnv::new(chain_with_item(LISTING_FOLDER, LISTING_KID), dash_content).await;
+    dash_env.install_known_pool(&dash_pool.descriptor).await;
+    let (_, dash_answer) = dash_env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        dash_answer["buy_progress"]["stage"], "purchase_approval",
+        "{dash_answer}"
+    );
+    assert_eq!(
+        dash_env.content_paths(),
+        vec![
+            "metadata.json",
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH
+        ]
+    );
+    assert_eq!(
+        dash_env.content.lock().unwrap().known_holders_only,
+        vec![true, false]
+    );
+
+    // 2. Object item: valid `_elastos_object.json` reaches Wallet without fetching `object.epc1`.
+    let framed = vec![0x42u8; 4096 + 64 + 16];
+    let enc = EncryptedContentIdentityV1::new(
+        Digest32::new(sha2::Sha256::digest(&framed).into()),
+        framed.len() as u64,
+    )
+    .unwrap();
+    let obj_identity =
+        ChunkedPayloadObjectIdentityV1::new(enc.clone(), "application/pdf", 4096, 64).unwrap();
+    let obj_manifest_json = format!(
+        r#"{{"schema":"elastos.protected-content.object-manifest/v1","content_type":{:?},"plaintext_bytes":{},"framed_header_bytes":{},"encrypted_content":{{"sha256":{:?},"bytes":{}}}}}"#,
+        obj_identity.content_type(),
+        obj_identity.plaintext_bytes(),
+        obj_identity.framed_header_bytes(),
+        hex::encode(
+            obj_identity
+                .encrypted_content()
+                .ciphertext_sha256()
+                .as_bytes()
+        ),
+        obj_identity.encrypted_content().ciphertext_bytes(),
+    )
+    .into_bytes();
+    let mut obj_entries = vec![
+        crate::content::ContentObjectFile {
+            path: "protected-content/v1/manifest.json".to_string(),
+            sha256: hex::encode(sha2::Sha256::digest(&obj_manifest_json)),
+            size: obj_manifest_json.len() as u64,
+        },
+        crate::content::ContentObjectFile {
+            path: crate::protected_content_runtime::PROTECTED_CONTENT_OBJECT_EPC1_PATH.to_string(),
+            sha256: hex::encode(
+                obj_identity
+                    .encrypted_content()
+                    .ciphertext_sha256()
+                    .as_bytes(),
+            ),
+            size: obj_identity.encrypted_content().ciphertext_bytes(),
+        },
+    ];
+    obj_entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut digest_hasher = sha2::Sha256::new();
+    for file in &obj_entries {
+        digest_hasher.update(file.path.as_bytes());
+        digest_hasher.update(b"\0");
+        digest_hasher.update(file.sha256.as_bytes());
+        digest_hasher.update(b"\0");
+        digest_hasher.update(file.size.to_string().as_bytes());
+        digest_hasher.update(b"\0");
+    }
+    let obj_outer_manifest = crate::content::ContentObjectManifest {
+        schema: "elastos.content.object.manifest/v1".to_string(),
+        kind: "protected-content".to_string(),
+        content_digest: format!("sha256:{:x}", digest_hasher.finalize()),
+        files: obj_entries,
+        links: Vec::new(),
+        object_did: None,
+        publisher_did: None,
+    };
+    let obj_id_bytes = RuntimeContentIdentityV1::Object(obj_identity)
+        .canonical_bytes()
+        .unwrap();
+    let obj_pool = pool_fixture_with_identity(LISTING_KID, &obj_id_bytes, &enc);
+    let mut obj_content = content_with(LISTING_FOLDER, "metadata.json", &obj_pool.metadata);
+    obj_content
+        .folders
+        .entry(LISTING_COVER.to_string())
+        .or_default()
+        .insert(
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string(),
+            serde_json::to_vec(&obj_outer_manifest).unwrap(),
+        );
+    let obj_env = ListingEnv::new(chain_with_item(LISTING_FOLDER, LISTING_KID), obj_content).await;
+    obj_env.install_known_pool(&obj_pool.descriptor).await;
+    let (_, obj_answer) = obj_env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        obj_answer["buy_progress"]["stage"], "purchase_approval",
+        "{obj_answer}"
+    );
+    assert_eq!(
+        obj_env.content_paths(),
+        vec![
+            "metadata.json",
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH
+        ]
+    );
+    assert_eq!(
+        obj_env.content.lock().unwrap().known_holders_only,
+        vec![true, false]
+    );
+}
+
+/// Irzhy Q1: removing encrypted content AFTER a payment approval has already
+/// been raised must never block reconciliation or double-charge.
+#[tokio::test]
+async fn buy_offer_reconciles_already_raised_purchase_when_encrypted_content_disappears() {
+    let env = buy_env().await;
+    let (_, first) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "purchase_approval",
+        "{first}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    env.content.lock().unwrap().folders.remove(LISTING_COVER);
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().has_access = true;
+
+    let (_, done) = env.buy_offer(native_buy_body()).await;
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+/// Irzhy Q1: if USDC spending allowance confirms and then encrypted content
+/// disappears before the payment approval is raised, block payment approval
+/// while preserving the confirmed allowance, then resume directly to
+/// `purchase_approval` once content returns.
+#[tokio::test]
+async fn buy_offer_guards_usdc_post_allowance_missing_content_and_resumes() {
+    let pool = listing_pool_fixture(LISTING_KID);
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with_pool(LISTING_FOLDER, &pool),
+    )
+    .await;
+    env.install_known_pool(&pool.descriptor).await;
+
+    let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+    let (_, first) = env.buy_offer(body.clone()).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+
+    env.wallet.complete_latest_transaction_approval().await;
+    let id_path = crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH;
+    env.content
+        .lock()
+        .unwrap()
+        .folders
+        .get_mut(LISTING_COVER)
+        .unwrap()
+        .remove(id_path);
+    env.content.lock().unwrap().holder_answers.insert(
+        id_path.to_string(),
+        crate::carrier::CARRIER_FETCH_NO_HOLDER_CODE,
+    );
+
+    let (_, blocked) = env.buy_offer(body.clone()).await;
+    assert_eq!(blocked["status"], "error", "{blocked}");
+    assert_eq!(blocked["code"], "library_error", "{blocked}");
+    assert_eq!(
+        blocked["message"],
+        crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE,
+        "{blocked}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 1);
+    let preserved = env.market_purchase().expect("attempt must stay preserved");
+    assert!(
+        matches!(
+            preserved.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+                confirmed_approval: Some(_),
+                confirmed_buy: None,
+            }
+        ),
+        "{:?}",
+        preserved.progress
+    );
+
+    env.content.lock().unwrap().holder_answers.remove(id_path);
+    env.content
+        .lock()
+        .unwrap()
+        .folders
+        .entry(LISTING_COVER.to_string())
+        .or_default()
+        .insert(id_path.to_string(), pool.content_identity_bytes.clone());
+    let (_, resumed) = env.buy_offer(body).await;
+    assert_eq!(
+        resumed["buy_progress"]["stage"], "purchase_approval",
+        "{resumed}"
+    );
+    assert_eq!(env.wallet_transaction_requests().await, 2);
 }

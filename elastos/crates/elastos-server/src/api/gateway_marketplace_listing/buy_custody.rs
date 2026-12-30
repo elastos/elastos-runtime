@@ -1,5 +1,106 @@
 use super::*;
 
+/// Upper bound on an encrypted content manifest or identity probed before
+/// payment (covers multi-hour dual-rendition DASH manifests without buffering
+/// unbounded payloads).
+const MARKET_BUY_CONTENT_MANIFEST_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Verify that at least one reachable encrypted-content holder serves a
+/// valid manifest or identity matching `dataset.content_identity` before
+/// raising any Wallet approval (never fetches `object.epc1` or DASH segments).
+async fn verify_market_buy_encrypted_content_available(
+    state: &GatewayState,
+    dataset: &crate::protected_content_runtime::SharedReadDataset,
+) -> MarketItemCustody {
+    use elastos_protected_content_contracts::CanonicalContract as _;
+    use elastos_protected_content_provider_contracts::CencFmp4MediaIdentityV1;
+    use elastos_protected_content_runtime::RuntimeContentIdentityV1;
+
+    if !is_market_folder_cid(&dataset.content_cid) {
+        return MarketItemCustody::NotHeldHere;
+    }
+    let path = match &dataset.content_identity {
+        RuntimeContentIdentityV1::MediaDash(_) | RuntimeContentIdentityV1::Object(_) => {
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH
+        }
+        RuntimeContentIdentityV1::Media(_) => {
+            crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH
+        }
+    };
+    let bytes = match super::folder::fetch_market_content_file(
+        state,
+        &dataset.content_cid,
+        path,
+        MARKET_BUY_CONTENT_MANIFEST_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(MarketFolderFileError::NoHolder(_) | MarketFolderFileError::Unreadable(_)) => {
+            tracing::debug!(
+                content_cid = %dataset.content_cid,
+                path,
+                "market buy: encrypted content unavailable; refused before payment"
+            );
+            return MarketItemCustody::Unknown;
+        }
+        Err(MarketFolderFileError::NotFound(_)) => {
+            tracing::debug!(
+                content_cid = %dataset.content_cid,
+                path,
+                "market buy: encrypted content manifest missing; refused before payment"
+            );
+            return MarketItemCustody::NotHeldHere;
+        }
+    };
+    let valid =
+        match &dataset.content_identity {
+            RuntimeContentIdentityV1::MediaDash(expected_head) => {
+                crate::content::parse_content_object_manifest(&dataset.content_cid, &bytes)
+                    .and_then(|manifest| {
+                        crate::protected_content_runtime::verify_protected_content_dash_manifest(
+                            &manifest,
+                            expected_head,
+                        )
+                        .map(|_| ())
+                    })
+            }
+            RuntimeContentIdentityV1::Object(expected_object) => {
+                crate::content::parse_content_object_manifest(&dataset.content_cid, &bytes)
+                    .and_then(|manifest| {
+                        crate::protected_content_runtime::protected_content_object_manifest_files(
+                            &manifest,
+                            expected_object,
+                        )
+                        .map(|_| ())
+                    })
+            }
+            RuntimeContentIdentityV1::Media(expected_media) => {
+                CencFmp4MediaIdentityV1::from_canonical_bytes(&bytes)
+                    .map_err(|_| anyhow::anyhow!("encrypted media identity is invalid"))
+                    .and_then(|actual| {
+                        if &actual == expected_media {
+                            Ok(())
+                        } else {
+                            anyhow::bail!("encrypted media identity mismatch")
+                        }
+                    })
+            }
+        };
+    match valid {
+        Ok(()) => MarketItemCustody::Pool,
+        Err(error) => {
+            tracing::debug!(
+                content_cid = %dataset.content_cid,
+                path,
+                %error,
+                "market buy: encrypted content manifest/identity invalid; refused before payment"
+            );
+            MarketItemCustody::NotHeldHere
+        }
+    }
+}
+
 /// Prepayment custody availability check for `buy_offer`: reads shared
 /// metadata, then delegates to [`runtime_market_buy_item_custody_with_metadata`].
 pub(crate) async fn runtime_market_buy_item_custody(
@@ -18,8 +119,9 @@ pub(crate) async fn runtime_market_buy_item_custody(
 
 /// Prepayment custody availability check for `buy_offer` using already-fetched
 /// shared metadata: verifies KID binding, renews expired known pools, checks
-/// cached pool routes, and makes one read-only `discover_item_pool` attempt
-/// when `Unresolved` before failing closed as `Unresolved`.
+/// cached pool routes, makes one read-only `discover_item_pool` attempt when
+/// `Unresolved`, and probes `dataset.content_cid`'s manifest/identity before
+/// returning `MarketItemCustody::Pool`.
 pub(crate) async fn runtime_market_buy_item_custody_with_metadata(
     state: &GatewayState,
     item: &RuntimeMarketItem,
@@ -59,6 +161,13 @@ pub(crate) async fn runtime_market_buy_item_custody_with_metadata(
             kid_unreadable: false,
         },
     );
+    if cached == MarketItemCustody::Pool {
+        let Ok(Some(dataset)) = crate::protected_content_market::shared_read_dataset(metadata)
+        else {
+            return MarketItemCustody::NotHeldHere;
+        };
+        return verify_market_buy_encrypted_content_available(state, &dataset).await;
+    }
     if cached != MarketItemCustody::Unresolved {
         return cached;
     }
@@ -110,7 +219,7 @@ pub(crate) async fn runtime_market_buy_item_custody_with_metadata(
                 tracing::debug!(%error, "market buy: discovered pool was not retained");
                 return MarketItemCustody::Unresolved;
             }
-            MarketItemCustody::Pool
+            verify_market_buy_encrypted_content_available(state, &dataset).await
         }
         Err(_) => MarketItemCustody::Unresolved,
     }

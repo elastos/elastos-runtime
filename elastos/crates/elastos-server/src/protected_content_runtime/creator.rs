@@ -3158,7 +3158,7 @@ pub(super) fn verify_protected_content_dash_receipt(
 /// Object twin of `verify_protected_content_manifest_and_files`. Each fetched
 /// file is verified and dropped before the next one is fetched.
 /// The manifest of an object item names exactly its identity's files.
-pub(super) fn protected_content_object_manifest_files(
+pub(crate) fn protected_content_object_manifest_files(
     manifest: &crate::content::ContentObjectManifest,
     object_identity: &ChunkedPayloadObjectIdentityV1,
 ) -> anyhow::Result<Vec<crate::content::ContentObjectFile>> {

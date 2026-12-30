@@ -52,6 +52,8 @@ const BACKEND_ERROR_CODE: &str = "backend_unavailable";
 
 type HandleBytes = [u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
 type AuditDigest = [u8; 32];
+const MAX_PREPARED_REPLAYS_V1: usize = 4096;
+const MAX_CANCELLED_PREPARED_V1: usize = 4096;
 const MAX_OPEN_REPLAYS_V1: usize = 4096;
 const MAX_OPEN_REPLAYS_PER_WALLET_V1: usize = 16;
 const MAX_CLOSED_VIEWERS_V1: usize = 4096;
@@ -423,7 +425,7 @@ impl DecryptProvider {
                     };
                 }
                 if state.prepared_by_handle.len() >= MAX_PREPARED_RECIPIENTS_V1
-                    || state.prepared_replays.len() >= MAX_PREPARED_RECIPIENTS_V1
+                    || state.prepared_replays.len() >= MAX_PREPARED_REPLAYS_V1
                 {
                     return typed_response(DecryptProviderResponseV1::new_failure(
                         request.audit_request_id(),
@@ -573,12 +575,18 @@ impl DecryptProvider {
                 let Ok(wallet) = wallet else {
                     return invalid_request();
                 };
-                if state
-                    .open_replays
-                    .values()
-                    .filter(|entry| entry.wallet == wallet)
-                    .count()
-                    >= MAX_OPEN_REPLAYS_PER_WALLET_V1
+                // `OpenLocalPoolViewerSession` runs on the owner's single-tenant
+                // local provider rather than a shared custody node, so exempt it
+                // from the per-wallet 16-open replay quota while still enforcing
+                // `MAX_VIEWER_SESSIONS_V1` (64 active) and `MAX_OPEN_REPLAYS_V1`
+                // (4096 total) plus exact idempotent replay deduplication.
+                if request.op() != DecryptProviderRequestOpV1::OpenLocalPoolViewerSession
+                    && state
+                        .open_replays
+                        .values()
+                        .filter(|entry| entry.wallet == wallet)
+                        .count()
+                        >= MAX_OPEN_REPLAYS_PER_WALLET_V1
                 {
                     return typed_response(DecryptProviderResponseV1::new_failure(
                         request.audit_request_id(),
@@ -779,6 +787,16 @@ impl DecryptProvider {
                         ));
                     }
                 };
+                if state.cancelled_prepared.len() >= MAX_CANCELLED_PREPARED_V1 {
+                    if let Some(evict_handle) = state
+                        .cancelled_prepared
+                        .iter()
+                        .min_by_key(|(_, tombstone)| tombstone.expires_at)
+                        .map(|(evict_handle, _)| *evict_handle)
+                    {
+                        state.cancelled_prepared.remove(&evict_handle);
+                    }
+                }
                 state.cancelled_prepared.insert(
                     handle,
                     HandleTombstone {

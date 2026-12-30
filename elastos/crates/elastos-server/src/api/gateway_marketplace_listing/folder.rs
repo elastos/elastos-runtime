@@ -65,29 +65,66 @@ pub(super) async fn fetch_market_folder_file(
     folder: &str,
     path: &str,
 ) -> Result<Vec<u8>, MarketFolderFileError> {
+    fetch_market_folder_file_with_options(
+        state,
+        folder,
+        path,
+        MARKET_LISTING_DOCUMENT_MAX_BYTES,
+        true,
+    )
+    .await
+}
+
+/// Bounded read of a protected encrypted-content manifest or identity file.
+/// Uses `known_holders_only = false` so a fresh buyer that has not yet joined
+/// the content CID's gossip topic discovers live holders within the timeout.
+pub(super) async fn fetch_market_content_file(
+    state: &GatewayState,
+    cid: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, MarketFolderFileError> {
+    fetch_market_folder_file_with_options(state, cid, path, max_bytes, false).await
+}
+
+async fn fetch_market_folder_file_with_options(
+    state: &GatewayState,
+    folder: &str,
+    path: &str,
+    max_bytes: usize,
+    known_holders_only: bool,
+) -> Result<Vec<u8>, MarketFolderFileError> {
     let registry = state.provider_registry.as_ref().ok_or_else(|| {
         MarketFolderFileError::Unreadable("content provider unavailable".to_string())
     })?;
     let started = tokio::time::Instant::now();
     let mut stage = crate::action_trace::Stage::new(path, "content");
-    // This Home's own store, then the holders Carrier knows now. A folder
-    // no known holder serves is answered as soon as each has refused, rather
-    // than after the wait for a holder to announce itself.
+    // Listing reads ask only the holders Carrier knows now so an absent
+    // folder answers promptly; content probes allow discovery within the same
+    // bounded timeout for fresh buyers.
     let deadline = started + MARKET_LISTING_FETCH_TIMEOUT;
+    let fetch = async {
+        if known_holders_only {
+            crate::content::fetch_bytes_from_known_holders_capped(
+                registry,
+                folder,
+                Some(path),
+                max_bytes,
+            )
+            .await
+        } else {
+            crate::content::fetch_bytes_via_provider_capped(registry, folder, Some(path), max_bytes)
+                .await
+        }
+    };
     let read = tokio::time::timeout_at(
         (started + PRIVATE_READ_TIMEOUT).min(deadline),
-        crate::content::fetch_bytes_from_known_holders_capped(
-            registry,
-            folder,
-            Some(path),
-            MARKET_LISTING_DOCUMENT_MAX_BYTES,
-        )
-        .instrument(stage.span()),
+        fetch.instrument(stage.span()),
     )
     .await;
     stage.finish(match &read {
         Err(_) => "timeout",
-        Ok(Ok(bytes)) if bytes.len() > MARKET_LISTING_DOCUMENT_MAX_BYTES => "oversized",
+        Ok(Ok(bytes)) if bytes.len() > max_bytes => "oversized",
         Ok(Ok(_)) => "ok",
         Ok(Err(error)) => match MarketFolderFileError::of(error) {
             MarketFolderFileError::NotFound(_) => "not_found",
@@ -109,7 +146,7 @@ pub(super) async fn fetch_market_folder_file(
             registry,
             folder,
             path,
-            MARKET_LISTING_DOCUMENT_MAX_BYTES,
+            max_bytes,
             deadline,
         )
         .await
@@ -130,7 +167,7 @@ pub(super) async fn fetch_market_folder_file(
     };
     log_market_listing_phase(&format!("folder_read:{path}"), started);
     let bytes = result?;
-    if bytes.len() > MARKET_LISTING_DOCUMENT_MAX_BYTES {
+    if bytes.len() > max_bytes {
         return Err(MarketFolderFileError::Unreadable(
             "market listing document is too large".to_string(),
         ));
