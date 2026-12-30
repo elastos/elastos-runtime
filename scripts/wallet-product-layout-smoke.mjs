@@ -721,6 +721,7 @@ async function run(engine) {
       await payment.waitForFunction(w => innerWidth === w, width);
       await assertNoHorizontalOverflow(payment, "Payment approval at " + width);
       assert(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "Account balances fit the card");
+      assert(await payment.locator(".wallet-asset-row").evaluateAll(rows => rows.every(r => r.scrollWidth <= r.clientWidth)), "Asset rows fit the card at " + width);
       await controlRect(payment, "#wallet-balance-retry", "Retry at " + width);
       await controlRect(payment, "[data-wallet-request-managed-approve]", "Approve at " + width);
       await controlRect(payment, "[data-wallet-request-reject]", "Reject at " + width);

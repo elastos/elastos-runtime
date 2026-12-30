@@ -2539,13 +2539,22 @@ textarea {
     overflow-wrap: anywhere;
   }
 
-  .wallet-asset-info small {
+  .wallet-asset-info {
+    flex: 1 1 0;
+  }
+
+  .wallet-asset-values {
+    flex: 0 1 auto;
+  }
+
+  .wallet-asset-row small {
     white-space: normal;
   }
 }
 
 @media (max-width: 340px) {
-  .wallet-account-top {
+  .wallet-account-top,
+  .wallet-accounts-section .wallet-section-heading {
     flex-wrap: wrap;
   }
 }
