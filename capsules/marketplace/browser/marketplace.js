@@ -324,7 +324,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     { id: "apps", label: "Apps", icon: "package" },
     { id: "viewers", label: "Viewers", icon: "play" },
     { id: "models", label: "Models", icon: "package" },
-    { id: "content", label: "Content", icon: "document" },
+    { id: "content", label: "Home content", icon: "document" },
   ];
 
   // Every model row and detail, local or shared, uses the content icon.
@@ -806,6 +806,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       button.className = "store-nav-item";
       button.type = "button";
       button.dataset.destination = category.id;
+      button.hidden = category.id === "content";
       button.innerHTML = `
         <span class="store-nav-icon" aria-hidden="true">${icons[category.icon] || icons.package}</span>
         <span class="store-nav-label-text">${escapeHtml(category.label)}</span>
@@ -1465,7 +1466,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function render() {
     syncProtectedContent();
-    selectDestination(state.destination, { silent: true });
+    // Only launchable Home items belong here. The Feed has its own media catalog.
+    const homeContent = els.categoryList.querySelector('[data-destination="content"]');
+    homeContent.hidden = !state.apps.some((app) => app.category === "content");
+    const removed = homeContent.hidden && state.destination === "content";
+    selectDestination(removed ? "discover" : state.destination, { silent: true });
     updateInstalledBadge();
     const surfaceBlocked = renderSurfaceState();
     if (!surfaceBlocked) {
@@ -1684,7 +1689,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // The tab a person is already on still takes them back to the whole of
       // it. Pressing Explore while inside one of its sections is how anyone
       // would expect to leave that section.
-      if (state.exploreGroup) {
+      if (next === "earnings") {
+        ensureMediaTabData({ refreshEarnings: true });
+      } else if (state.exploreGroup) {
         state.exploreGroup = "";
         state.exploreFilter = "all";
         refreshCatalogForView();
@@ -2181,9 +2188,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function submitEarningsWithdraw(operative, payToken, title) {
+  async function submitEarningsWithdraw(target) {
+    const { operative, payToken, title } = target.dataset;
+    const expectedAccount = target.closest(".earnings-view")?.dataset.account;
     const busyKey = withdrawalKey(operative, payToken);
-    if (state.earningsBusyKey) return;
+    if (!expectedAccount || state.earningsBusyKey) return;
+    let accountChangeMessage = "";
     state.earningsBusyKey = busyKey;
     state.earningsStatusNote = "";
     state.earningsStatusError = false;
@@ -2195,7 +2205,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           "content-type": "application/json",
           "x-elastos-home-token": homeToken,
         },
-        body: JSON.stringify({ operative, pay_token: payToken, title }),
+        body: JSON.stringify({ operative, pay_token: payToken, title, expected_account: expectedAccount }),
       }, 30_000);
       const payload = await response.json();
       if (payload.status === "confirmed") {
@@ -2212,6 +2222,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.earningsStatusNote = "Withdrawal approval expired before signing.";
         state.earningsStatusError = false;
       } else {
+        if (payload.code === "earnings_account_changed") accountChangeMessage = payload.message;
         state.earningsStatusNote = payload.message || "Could not start withdrawal right now.";
         state.earningsStatusError = true;
       }
@@ -2222,9 +2233,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // Runtime may have recorded the withdrawal even if its reply was lost.
       // Only read its status. A new POST needs a separate user action.
       await loadEarningsData({ afterWithdrawal: true });
+      if (accountChangeMessage) {
+        state.earningsStatusNote = accountChangeMessage;
+        state.earningsStatusError = true;
+      }
       state.earningsBusyKey = "";
       if (state.destination === "media" && state.mediaTab === "earnings") render();
     }
+  }
+
+  function earningsDetails(label, fields) {
+    const rows = fields.filter(([, value]) => value).map(([name, value]) =>
+      `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`);
+    return rows.length ? `<details class="earnings-details">
+      <summary>${escapeHtml(label)}</summary><dl>${rows.join("")}</dl>
+    </details>` : "";
   }
 
   function renderEarningsSections() {
@@ -2250,7 +2273,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const positions = Array.isArray(data.positions) ? data.positions : [];
     const royaltyPositions = positions.filter((pos) => Number(pos.royalty_units || 0) > 0).length;
     const withRewards = positions.filter((pos) => Boolean(pos.has_claimable)).length;
-    const accountLabel = data.account ? shortContractAddress(data.account) : "—";
+    const walletDetails = earningsDetails("Wallet details", [["Wallet address", data.account]]);
     const statusMarkup = state.earningsStatusNote
       ? `<p class="${state.earningsStatusError ? "resale-error-note" : "earnings-pending-note"}" role="status">${escapeHtml(state.earningsStatusNote)}</p>`
       : "";
@@ -2267,10 +2290,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const statusActions = `
       <button type="button" class="btn btn-sm" data-action="check-earnings-status">Check status</button>
       <button type="button" class="btn btn-sm" data-action="open-wallet">Open Wallet</button>`;
+    let untitled = 0;
     const listMarkup = positions.length
       ? `<div class="earnings-list">${positions.map((pos) => {
           const op = String(pos.operative || "");
-          const title = String(pos.title || `Asset ${shortContractAddress(op)}`);
+          const title = String(pos.title || "").trim();
+          const displayTitle = !title || /^(?:Asset )?0x(?:[a-f0-9]{4}…[a-f0-9]{4}|[a-f0-9]{40}|[a-f0-9]{64})$/i.test(title)
+            ? `Untitled item ${++untitled}` : title;
           const role = String(pos.role || "Holder");
           const royaltyUnits = Number(pos.royalty_units || 0);
           const rewards = Array.isArray(pos.rewards) ? pos.rewards : [];
@@ -2281,6 +2307,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             const busyKey = withdrawalKey(op, payToken);
             const pending = reward.pending_attempt || unlinked.get(busyKey);
             unlinked.delete(busyKey);
+            if (!claimable && !pending) return "";
             const busy = state.earningsBusyKey === busyKey;
             const pendingNote = pending
               ? `<p class="earnings-pending-note" role="status">${escapeHtml(withdrawAttemptStatusCopy(pending))}</p>`
@@ -2290,12 +2317,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                   ${statusActions}
                   <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : "Resume withdrawal"}</button>
                 </div>`
-              : claimable
-              ? `<div class="earnings-reward-actions">
-                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw all ${escapeHtml(reward.symbol || "earnings")}`}</button>
-                </div>`
               : `<div class="earnings-reward-actions">
-                  <button type="button" class="btn btn-sm" disabled>Nothing to withdraw</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw all ${escapeHtml(reward.symbol || "earnings")}`}</button>
                 </div>`;
             return `
               <div class="earnings-reward-row">
@@ -2303,27 +2326,28 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                 ${actionsMarkup}
               </div>
               ${pendingNote}
+              ${pending?.tx_hash ? earningsDetails("Transaction details", [["Transaction ID", pending.tx_hash]]) : ""}
             `;
           }).join("");
           return `
             <article class="earnings-item" data-operative="${escapeAttr(op)}">
               <div class="earnings-item-head">
                 <div class="earnings-item-title-wrap">
-                  <div class="earnings-item-title">${escapeHtml(title)}</div>
+                  <div class="earnings-item-title">${escapeHtml(displayTitle)}</div>
                   <div class="earnings-item-meta">
                     <span class="earnings-role-badge">${escapeHtml(role)}</span>
                     ${royaltyUnits > 0 ? `<span>${escapeHtml(pos.royalty_percent_display || formatDeciPercent(royaltyUnits))} royalty</span>` : ""}
-                    <span title="${escapeAttr(op)}">${escapeHtml(shortContractAddress(op))}</span>
                   </div>
                 </div>
               </div>
-              <div class="earnings-reward-rows">${rowsMarkup}</div>
+              <div class="earnings-reward-rows">${rowsMarkup || '<span class="earnings-reward-zero">Nothing to withdraw</span>'}</div>
+              ${earningsDetails("Item details", [["Contract address", op]])}
             </article>
           `;
         }).join("")}</div>`
       : unlinked.size ? "" : emptyState(
-          "No earnings positions yet",
-          "Creator sales, royalties, and secondary resale proceeds appear here once settled on chain.",
+          "No earnings yet",
+          "Your sales and royalties will appear here.",
           `<svg class="icon" style="width:40px;height:40px" aria-hidden="true"><use href="#i-earnings"/></svg>`,
         );
     // A saved attempt alone is not a balance for the selected account. Keep it read-only.
@@ -2332,35 +2356,37 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ? "Signed in Wallet. Resume when the balance appears."
         : withdrawAttemptStatusCopy(attempt);
       return `<article class="earnings-item">
-        <div class="earnings-item-title">Pending withdrawal · ${escapeHtml(shortContractAddress(attempt.operative))}</div>
+        <div class="earnings-item-title">Pending withdrawal</div>
         <div class="earnings-reward-row">
           <span class="earnings-reward-amount">${escapeHtml(attempt.amount_display || attempt.symbol || "")}</span>
           <div class="earnings-reward-actions">${statusActions}</div>
         </div>
         <p class="earnings-pending-note" role="status">${escapeHtml(progress)}</p>
+        ${earningsDetails("Withdrawal details", [["Contract address", attempt.operative], ["Transaction ID", attempt.tx_hash]])}
       </article>`;
     }).join("");
     els.storeSections.innerHTML = `
-      <section class="earnings-view">
+      <section class="earnings-view" data-account="${escapeAttr(data.account || "")}">
         <div class="earnings-header-actions">
-          <p class="earnings-subtitle">Balances settle on chain to your Earnings and withdraw to <span title="${escapeAttr(data.account || "")}">${escapeHtml(accountLabel)}</span> (plus network gas).</p>
+          ${walletDetails}
           <button type="button" class="btn btn-sm" data-action="refresh-earnings"${state.earningsLoading ? ' disabled aria-busy="true"' : ""}>${state.earningsLoading ? "Refreshing…" : "Refresh"}</button>
         </div>
         ${statusMarkup}
-        <div class="earnings-dashboard-cards">
+        ${positions.length || totals.length || savedMarkup ? `<div class="earnings-dashboard-cards">
           <div class="earnings-dash-card earnings-dash-primary">
-            <span class="earnings-dash-label">Claimable totals</span>
+            <span class="earnings-dash-label">Available to withdraw</span>
             <div class="earnings-total-list">${totalsMarkup}</div>
           </div>
           <div class="earnings-dash-card">
-            <span class="earnings-dash-label">Royalty positions</span>
+            <span class="earnings-dash-label">Items with royalties</span>
             <span class="earnings-dash-value">${royaltyPositions}</span>
           </div>
           <div class="earnings-dash-card">
-            <span class="earnings-dash-label">With rewards</span>
+            <span class="earnings-dash-label">Items with earnings</span>
             <span class="earnings-dash-value">${withRewards}</span>
           </div>
-        </div>
+        </div>` : ""}
+        ${withRewards ? '<p class="earnings-subtitle">Network fees apply to withdrawals.</p>' : ""}
         ${savedMarkup}
         ${listMarkup}
       </section>
@@ -3519,7 +3545,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return catalogRow ? String(catalogRow.channelName).trim() : "";
   }
 
-  // Who listed the item: channel name first when known, else shortened address.
+  // Keep seller addresses in the offer details.
   function sellerByline(listing) {
     const channel = channelNameFor(listing);
     if (channel) {
@@ -3528,7 +3554,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (listing.accessState === "creator") {
       return "by you";
     }
-    return listing.sellerAddress ? `by ${abbreviateAddress(listing.sellerAddress)}` : "";
+    return "";
   }
 
   // Nothing left to sell. Read from the quantity Runtime published, as a
@@ -3666,12 +3692,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // and two files, and it differs from the title because the title comes from
   // the published document.
   //
-  // An item known only to the index has no file name -- its `name` IS the
-  // title -- so the line would echo the title and say nothing. It says who is
-  // selling it and how many are left instead, which is what a card about
-  // someone else's item is otherwise missing. A bought item keeps who listed
-  // it and drops the stock: how many are left is a buyer's question, and
-  // this person already bought.
+  // The footer already shows the number of copies available.
   function mediaCardSubtitle(listing, title) {
     const fileName = listing.displayName;
     if (fileName && fileName !== title) {
@@ -3688,7 +3709,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       && uint256Decimal(listing.quantity) === "0"
       && listing.price !== undefined && listing.price !== null && listing.price !== ""
       && uint256Decimal(listing.price) === "0";
-    return freeNoSale ? "Channel access" : `${uint256Decimal(listing.quantity)} available`;
+    return freeNoSale ? "Channel access" : "";
   }
 
   // The design's four card states, named from what Runtime says. A catalog
@@ -4948,6 +4969,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function renderOfferSheetContent(listing, options = {}) {
     const focusMark = offerSheetFocusMark();
+    const openSellers = new Set([...els.detailContent.querySelectorAll(".offer-row:has(details[open])")]
+      .map(row => row.dataset.seller));
     currentOfferListing = listing;
     const changedFor = options.termsChangedFor || "";
     const changedOffer = changedFor ? listing.offers.find((entry) => entry.seller === changedFor) : null;
@@ -5064,7 +5087,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <div class="modal-section-title">Offers</div>
           <ul class="offer-list">
             ${offers.length
-              ? offers.map((offer) => renderOfferRow(offer, {
+              ? offers.map((offer, index) => renderOfferRow(offer, {
+                sellerLabel: offers.length === 1 ? "Seller" : `Seller ${index + 1}`,
                 busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
                 readOnly: Boolean(ownership) || checkAccess || (buyBlockedIncompatible && !inProgress),
@@ -5102,6 +5126,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         </div>
       </footer>
     `;
+    for (const details of els.detailContent.querySelectorAll(".offer-row-seller")) {
+      details.open = openSellers.has(details.closest(".offer-row").dataset.seller);
+    }
     bindAppActions(els.detailContent);
     if (manageResale) {
       bindResaleForm(els.detailContent, listing);
@@ -5168,6 +5195,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     return {
       seller: active.closest(".offer-row")?.dataset.seller || "",
+      sellerDetails: active.matches(".offer-row-seller summary"),
       action: active.dataset.action || "",
     };
   }
@@ -5179,7 +5207,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const byData = (selector, name, value) => [...els.detailContent.querySelectorAll(selector)]
       .find((node) => node.dataset[name] === value);
     const row = mark.seller ? byData(".offer-row", "seller", mark.seller) : null;
-    const target = row?.querySelector("button:not([disabled])")
+    const target = (mark.sellerDetails && row?.querySelector("summary"))
+      || row?.querySelector("button:not([disabled])")
       || (mark.action ? byData("[data-action]", "action", mark.action) : null)
       || els.detailContent.querySelector("[data-action='close-detail']");
     target?.focus();
@@ -5196,12 +5225,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, readOnly, quoteInvalidated, inProgress, buyerBalances } = {}) {
+  function renderOfferRow(offer, { sellerLabel, busy, highlighted, readOnly, quoteInvalidated, inProgress, buyerBalances } = {}) {
     // A seller can change the pay token while a purchase settles. Use the
     // recorded terms for both the price and the balance on that row.
     const terms = inProgress?.recorded?.seller === offer.seller ? inProgress.recorded : offer;
     const money = formatMoney(terms);
-    const sellerLabel = abbreviateAddress(offer.seller);
     const seller = escapeAttr(offer.seller);
     let meta = `${escapeHtml(uint256Decimal(offer.quantity))} available${highlighted ? " · new terms" : ""}`;
     let action = "";
@@ -5228,16 +5256,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       meta = "Purchase in progress";
       rowClass = " offer-row-in-progress";
       const label = busy?.paused ? "Check status" : "Continue";
-      const accessibleLabel = label === "Continue" ? `Continue the purchase from ${offer.seller}` : `Check status of the purchase from ${offer.seller}`;
+      const accessibleLabel = label === "Continue" ? `Continue the purchase from ${sellerLabel}` : `Check status of the purchase from ${sellerLabel}`;
       action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(accessibleLabel)}">${label}</button>`;
       if (busy?.awaitsPerson) {
         action += `<button class="modal-btn secondary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`;
       }
     } else if (inProgress) {
       meta = OFFER_IN_PROGRESS_COPY;
-      action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
+      action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${sellerLabel}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
     } else {
-      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller} for ${money.title}`)}" title="${escapeAttr(`Buy from ${offer.seller}`)}">Buy</button>`;
+      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${sellerLabel} for ${money.title}`)}">Buy</button>`;
     }
     // Balance is informational. Runtime decides whether a new payment can start.
     const held = buyerBalances?.[terms.payToken];
@@ -5254,7 +5282,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `
       <li class="offer-row${rowClass}" data-seller="${seller}">
         <div class="offer-row-text">
-          <div class="offer-row-seller" title="${seller}">${escapeHtml(sellerLabel)}</div>
+          <details class="offer-row-seller">
+            <summary>${escapeHtml(sellerLabel)}</summary>
+            <span class="mono">${escapeHtml(offer.seller)}</span>
+          </details>
           <div class="offer-row-meta">${meta}</div>
         </div>
         <div class="offer-row-price" title="${escapeAttr(offer._gone ? "" : money.title)}">${price}</div>
@@ -6794,7 +6825,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           void loadEarningsData().then(render);
         }
         if (action === "withdraw-earnings") {
-          void submitEarningsWithdraw(target.dataset.operative, target.dataset.payToken, target.dataset.title);
+          void submitEarningsWithdraw(target);
         }
         if (action === "check-resale-status" && currentOfferListing) {
           void loadResaleTerms(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, currentOfferListing.asset?.title || "", { force: true });

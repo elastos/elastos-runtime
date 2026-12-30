@@ -306,10 +306,9 @@ function startServer(scenario) {
       poll.objects = [historyMessage(1, `My DID ${sharedDid} ${sharedDid}/path`, "2026-03-09T12:00:00Z")];
     }
     if (historyScenario) {
-      // As Runtime sends them: only unavailable history has words to show.
       const details = {
-        searching: "",
-        available: "",
+        searching: "Live · Checking for earlier posts…",
+        available: "Live · Up to 30 days of earlier posts. Some may be missing.",
         unavailable: "Earlier Community posts cannot be loaded right now.",
       };
       poll.transport.history = { status: trace.historyStatus, detail: details[trace.historyStatus] };
@@ -1625,13 +1624,9 @@ async function runScenario(scenario) {
       const draft = "Keep this draft while recent history is checked";
       await frame.locator("#message-input").fill(draft);
       const historyStatus = async (status) => {
-        // Searching and available history leave the header at Live; only
-        // unavailable history is shown.
         await frame.waitForFunction(expected => {
           const detail = document.querySelector("#conversation-detail");
-          return expected === "unavailable"
-            ? detail?.dataset.historyStatus === "unavailable"
-            : detail?.textContent === "Live" && detail?.dataset.historyStatus === undefined;
+          return detail?.dataset.historyStatus === expected && detail.textContent.trim().length > 0;
         }, status);
         assert(await frame.locator("#conversation-detail").isVisible(), "history status is hidden in shell mode");
         assert(await frame.locator("#message-input").isEnabled() && await frame.locator("#send-button").isEnabled()
@@ -1653,19 +1648,23 @@ async function runScenario(scenario) {
       trace.historyStatus = "available";
       trace.historyPhase = 1;
       await historyStatus("available");
+      assert((await frame.locator("#conversation-detail").innerText()).includes("Some may be missing."),
+        "an answered history request must not imply complete coverage");
       await messageOrder([4, 2, 3, 1]);
       await waitFor(() => trace.pollCursors.includes(4));
-      trace.historyStatus = "unavailable";
-      await historyStatus("unavailable");
-      assert((await frame.locator("#conversation-detail").innerText()).includes("Earlier Community posts cannot be loaded right now."),
-        "unavailable history is not explained");
       await page.setViewportSize({ width: 375, height: 900 });
-      await frame.waitForFunction(() => {
+      const fitsPhone = () => frame.waitForFunction(() => {
         const detail = document.querySelector("#conversation-detail");
         return innerWidth === 375 && detail && getComputedStyle(detail).whiteSpace === "normal"
           && detail.scrollWidth <= detail.clientWidth + 1 && detail.scrollHeight <= detail.clientHeight + 1;
       });
+      await historyStatus("available");
+      await fitsPhone();
+      trace.historyStatus = "unavailable";
       await historyStatus("unavailable");
+      assert((await frame.locator("#conversation-detail").innerText()).includes("Earlier Community posts cannot be loaded right now."),
+        "unavailable history is not explained");
+      await fitsPhone();
       await page.setViewportSize({ width: 1280, height: 900 });
 
       await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();

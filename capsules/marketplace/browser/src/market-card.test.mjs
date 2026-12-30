@@ -83,6 +83,13 @@ test("an item whose pool is not connected offers the default pool connect action
   }
 });
 
+test("an audio-only MP4 is distinct from a video on the Feed", () => {
+  assert.equal(formatBadge({ mimeType: "audio/mp4" }), "AUDIO");
+  assert.equal(formatBadge({ mimeType: "audio/mp4" }, "recording.mp4"), "AUDIO");
+  assert.equal(formatBadge({ mimeType: "video/mp4" }), "MP4");
+  assert.equal(formatBadge({ mimeType: "audio/mp4" }, "recording.m4a"), "M4A");
+});
+
 // PR5 point 2: a catalog item is told only its kind (`video/*`).
 test("the format badge names a wildcard MIME's kind, and keeps concrete badges", () => {
   const badge = (mimeType) => formatBadge({ mimeType });

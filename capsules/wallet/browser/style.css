@@ -1859,6 +1859,14 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   gap: 2px;
 }
 
+.wallet-flow-row .wallet-recipient {
+  color: var(--ink);
+  font-family: var(--mono);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .wallet-flow-row span,
 .wallet-flow-hint {
   color: var(--ink-mute);

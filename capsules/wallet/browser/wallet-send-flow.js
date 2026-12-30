@@ -395,7 +395,7 @@ export function createWalletSendFlow({
     );
     const rows = [
       flowStaticRow("From", account.name),
-      flowStaticRow("To", shortAddress(to)),
+      flowStaticRow("To", to, "wallet-recipient"),
       flowStaticRow("Amount", `${amount} ${asset.symbol}`),
       flowStaticRow("Network", account.network),
       flowStaticRow("Signer", METHOD_LABELS[account.method] || "Unknown"),
@@ -654,13 +654,12 @@ export function createWalletSendFlow({
     const chainNamespace = readText(request?.chain_namespace);
     const network = readText(request?.send_network || request?.network)
       || (chainNamespace === "eip155:20" ? "esc-mainnet" : chainNamespace === "eip155:8453" ? "base-mainnet" : chainNamespace || "Configured network");
-    const toRaw = readText(request?.send_to);
-    const toDisplay = toRaw ? shortAddress(toRaw) : "Original recipient";
+    const toDisplay = readText(request?.send_to) || "Original recipient";
     const detail = error?.status
       ? "The network provider reported an error while sending. Delivery is uncertain until reconciled with the network. Check status before trying again."
       : "Connection was lost while sending. Delivery is uncertain — this transaction may or may not have reached the network. Check status before trying again.";
     const rows = [
-      flowStaticRow("To", toDisplay),
+      flowStaticRow("To", toDisplay, "wallet-recipient"),
       flowStaticRow("Amount", formatHexWeiDisplay(request?.send_value_hex, chainNamespace)),
       flowStaticRow("Network", network),
       textNode("p", detail, "wallet-flow-hint"),
@@ -740,10 +739,9 @@ export function createWalletSendFlow({
     const chainNamespace = readText(request?.chain_namespace);
     const network = readText(request?.send_network || request?.network)
       || (chainNamespace === "eip155:20" ? "esc-mainnet" : chainNamespace === "eip155:8453" ? "base-mainnet" : chainNamespace || "Configured network");
-    const toRaw = readText(request?.send_to);
-    const toDisplay = toRaw ? shortAddress(toRaw) : "Original recipient";
+    const toDisplay = readText(request?.send_to) || "Original recipient";
     const rows = [
-      flowStaticRow("To", toDisplay),
+      flowStaticRow("To", toDisplay, "wallet-recipient"),
       flowStaticRow("Amount", formatHexWeiDisplay(request?.send_value_hex, chainNamespace)),
       flowStaticRow("Network", network),
       textNode(

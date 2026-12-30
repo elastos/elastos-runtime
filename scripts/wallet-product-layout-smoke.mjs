@@ -710,7 +710,8 @@ async function run(engine) {
       }) : route.continue());
     await outage.goto(server.baseUrl + "/fixture-host.html?mode=rail");
     const payment = await walletFrame(outage);
-    await payment.getByText("ELA balance unavailable", { exact: true }).waitFor();
+    await payment.getByText("Reopen Wallet to check ELA on Elastos Smart Chain.", { exact: true }).waitFor();
+    assert(await payment.locator("#wallet-total-balance").textContent() === "Unavailable", "A failed ELA read hides the total");
     const summary = payment.locator(".wallet-card-balance").filter({ hasText: /ETH.*USDC.*ELA unavailable/ });
     await summary.waitFor();
     // These are the iframe widths inside 390, 360 and 320 pixel Home screens.

@@ -26,11 +26,13 @@ export function formatBadge(listing, fileName = "") {
   // A file's own extension is the most exact name for its type (CBZ, EPUB,
   // MD); the MIME type answers when the name has none.
   const extension = /\.([a-z0-9]{1,5})$/i.exec(String(fileName || "").trim());
+  const mime = String(listing.mimeType || "").toLowerCase();
+  // Protected audio and video can share the MP4 container.
+  if (mime === "audio/mp4" && (!extension || extension[1].toLowerCase() === "mp4")) return "AUDIO";
   if (extension) {
     const named = extension[1].toUpperCase();
     return { JPEG: "JPG", HTM: "HTML" }[named] || named;
   }
-  const mime = String(listing.mimeType || "").toLowerCase();
   const subtype = mime.slice(mime.indexOf("/") + 1);
   // A catalog item is told only its kind (`video/*`): the badge names the
   // kind, not the wildcard.

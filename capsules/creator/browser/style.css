@@ -266,7 +266,12 @@ textarea {
   gap: 14px;
 }
 
+/* Keep progress and recovery visible while gated, but hide the empty Publish card. */
 .shell.gated #creator-form {
+  display: none;
+}
+
+.shell.gated #creator-form:has(#step-publish > :not(.gated-hide, .hidden, [hidden])) {
   display: block;
 }
 

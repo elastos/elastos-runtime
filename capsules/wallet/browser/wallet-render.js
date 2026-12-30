@@ -7,7 +7,7 @@ import {
   walletDisplay,
   accountDisplayName,
   isPasskeyManagedAccount,
-} from "./wallet-format.js?v=wallet-20261229c";
+} from "./wallet-format.js?v=wallet-20261230a";
 
 const METHOD_ICON_SRC = Object.freeze({
   metamask: "./icons/metamask.png",
@@ -179,7 +179,7 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   top.append(identity, balance, more);
 
   const assets = account.assets.slice(0, 3);
-  if (assets.length === 0) {
+  if (privacyMode || assets.length === 0) {
     card.append(top);
     return card;
   }

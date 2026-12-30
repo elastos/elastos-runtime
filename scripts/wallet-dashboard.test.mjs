@@ -160,10 +160,10 @@ for (const engine of ['chromium','webkit']) {
       });
       await f.show('wallet'); await f.refresh();
       const total=f.wallet.locator('#wallet-total-balance');
-      await total.filter({hasText:'USDC balance unavailable'}).waitFor();
-      assert.doesNotMatch(await total.textContent(),/\$4,524/);
-      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'USDC (Base) could not load — total is hidden until all balances load. Loaded balances appear below.');
       await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'USDC unavailable'}).waitFor();
+      assert.equal(await total.textContent(),'Unavailable');
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'Reopen Wallet to check USDC on Base.');
+      assert.equal(await f.wallet.locator('#wallet-delta').isVisible(),false);
       const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
       assert.match(cardBalance,/USDC unavailable/);
       assert.doesNotMatch(cardBalance,/\$4,524/);
@@ -172,6 +172,41 @@ for (const engine of ['chromium','webkit']) {
       await total.filter({hasText:'$5,024'}).waitFor();
       assert.equal(await f.wallet.locator('#wallet-balance-state').evaluate(node=>node.hidden),true);
       await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'500 USDC'}).waitFor();
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet distinguishes an unavailable ELA balance from zero in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      const unavailableNetworks=new Set(['esc-mainnet']);
+      await f.page.route('**/api/provider/chain/balance', route=>{
+        const {network,address}=route.request().postDataJSON();
+        if(address!==homeAddress||!unavailableNetworks.has(network))return route.continue();
+        return route.fulfill({headers:{'access-control-allow-origin':'*'},json:{status:'error',message:'private provider detail'}});
+      });
+      f.fixture.state.balanceValues[homeAddress]['esc-mainnet']='0';
+      await f.show('wallet'); await f.refresh();
+      const ela=f.wallet.locator('.wallet-asset-row').filter({hasText:'Elastos Smart Chain'});
+      const total=f.wallet.locator('#wallet-total-balance');
+      const status=f.wallet.locator('#wallet-balance-state');
+      await ela.getByText('Unavailable',{exact:true}).waitFor();
+      assert.equal(await total.textContent(),'Unavailable');
+      assert.equal(await status.textContent(),'Reopen Wallet to check ELA on Elastos Smart Chain.');
+      assert.doesNotMatch(await f.wallet.locator('.wallet-page').innerText(),/private provider detail/);
+      await f.wallet.locator('#wallet-assets').getByText('0.5 ETH',{exact:true}).waitFor();
+      await f.wallet.getByRole('button',{name:'Hide balances'}).click();
+      assert.equal(await total.textContent(),'••••••');
+      assert.doesNotMatch(await f.wallet.locator('.wallet-page').innerText(),/0\.5 ETH/);
+      await f.wallet.getByRole('button',{name:'Show balances'}).click();
+      unavailableNetworks.add('base-mainnet');
+      await f.refresh();
+      await status.filter({hasText:'Reopen Wallet to check balances again.'}).waitFor();
+      assert.equal(await total.textContent(),'Unavailable');
+      unavailableNetworks.clear();
+      await f.refresh();
+      await ela.getByText('0 ELA',{exact:true}).waitFor();
+      assert.equal(await total.textContent(),'0.5 ETH');
+      assert.match(await status.textContent(),/without price/);
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });

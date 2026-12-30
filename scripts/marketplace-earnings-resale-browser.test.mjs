@@ -359,6 +359,65 @@ async function startFixtureServer({ sold = false, revokePending = false, approve
 const playwright = await importProductSmokePlaywright();
 
 for (const engineName of ["chromium", "webkit"]) {
+  test(`Marketplace binds withdrawals to the displayed account in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
+    const fixture = await startFixtureServer();
+    t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
+    const browser = await playwright[engineName].launch({
+      headless: true,
+      ...(engineName === "chromium" ? { channel: "chromium", ...productSmokeLaunchOptions() } : {}),
+    });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      page.setDefaultTimeout(5000);
+      const other = "0x" + "22".repeat(20);
+      const requests = [];
+      let account = ACCOUNT;
+      await page.route("**/api/apps/marketplace/earnings", async route => {
+        const data = await (await route.fetch()).json();
+        const item = data.positions[0];
+        data.account = account;
+        if (account === other) {
+          data.positions = [
+            { ...item, title: "Asset 0xcccc…cccc" },
+            { ...item, title: "", operative: OP_B, token_id: "0x2", rewards: [], has_claimable: false },
+          ];
+        }
+        await route.fulfill({ json: data });
+      });
+      await page.route("**/api/apps/marketplace/earnings/withdraw", async route => {
+        const body = route.request().postDataJSON();
+        requests.push(body.expected_account);
+        if (body.expected_account !== account) {
+          return route.fulfill({ status: 409, json: { status: "error", code: "earnings_account_changed",
+            message: "Your wallet account changed. Check the balance before withdrawing." } });
+        }
+        await route.continue();
+      });
+      await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`);
+      await page.locator('[data-media-tab="earnings"]').first().click();
+      const view = page.locator(".earnings-view");
+      const withdraw = view.getByRole("button", { name: "Withdraw all USDC" });
+      await withdraw.waitFor();
+      account = other; // Wallet changed without hiding Marketplace.
+      await withdraw.click();
+      await view.locator("details").filter({ hasText: other }).waitFor();
+      assert.deepEqual(requests, [ACCOUNT], "Only the account shown can be requested");
+      assert.equal(fixture.calls.withdrawPost, 0, "A stale request cannot reach the wallet");
+      assert.match(await view.innerText(), /wallet account changed/i);
+      assert.doesNotMatch(await view.innerText(), /0x[0-9a-f]{4}/i);
+      assert.deepEqual(await view.locator(".earnings-item-title").allTextContents(), ["Untitled item 1", "Untitled item 2"]);
+      const detail = view.locator(".earnings-item details").filter({ hasText: OP_B });
+      await detail.locator("summary").press("Enter");
+      assert((await view.innerText()).includes(OP_B));
+      await withdraw.click();
+      await view.getByRole("button", { name: "Resume withdrawal" }).waitFor();
+      assert.deepEqual(requests, [ACCOUNT, other], "The new account needs a fresh action");
+      assert.equal(fixture.calls.withdrawPost, 1);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test(`Marketplace recovers a lost withdrawal response on phone in ${engineName}`, windowTestOptions(engineName, 45_000), async (t) => {
     const fixture = await startFixtureServer();
     t.after(() => new Promise((r) => { fixture.server.closeAllConnections?.(); fixture.server.close(r); }));
@@ -421,10 +480,12 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.getByRole("button", { name: "Resume withdrawal" }).waitFor();
       await page.goto("about:blank");
       // Saved withdrawals can outlive the set of positions in a balance read.
+      const txHash = "0x" + "ab".repeat(32);
       await page.route(earnings, async route => {
         const response = await route.fetch();
         const data = await response.json();
         data.pending_attempts[0].progress = "awaiting_chain_settlement";
+        data.pending_attempts[0].tx_hash = txHash;
         await route.fulfill({ response, json: { ...data, positions: [], totals: [] } });
       }, { times: 1 });
       await enter();
@@ -432,7 +493,12 @@ for (const engineName of ["chromium", "webkit"]) {
       assert.equal(await check.count(), 1, "Saved withdrawal must survive a missing balance row");
       assert.match(await view.innerText(), /1\.9 USDC/);
       assert.match(await view.innerText(), /waiting for network confirmation/);
-      assert.doesNotMatch(await view.innerText(), /No earnings positions|Withdrew/);
+      assert.doesNotMatch(await view.innerText(), /No earnings|Withdrew|0x[0-9a-f]{4}/i);
+      const details = view.locator(".earnings-item summary");
+      await details.click();
+      assert((await view.innerText()).includes(txHash));
+      assert((await view.innerText()).includes(OP_A));
+      await details.click();
       assert.equal(await view.locator('[data-action="open-wallet"]').count(), 1);
       assert.equal(await view.locator('[data-action="withdraw-earnings"]').count(), 0);
       assert.equal(await view.locator(".earnings-total-list").innerText(), "0");
@@ -475,7 +541,9 @@ for (const engineName of ["chromium", "webkit"]) {
       assert.equal(fixture.calls.withdrawPost, 2);
       assert.equal(await page.locator(".earnings-view").count(), 0, "A late withdrawal must leave the Feed in place");
       await tab("earnings");
-      await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
+      await view.locator(".earnings-dashboard-cards").waitFor();
+      assert.equal(await usdc.count(), 0, "A completed withdrawal must have no second submission control");
+      assert.equal(await view.locator('[data-action="withdraw-earnings"]').count(), 1, "The ETH reward stays available");
     } finally {
       await browser.close();
     }
@@ -714,6 +782,32 @@ for (const engineName of ["chromium", "webkit"]) {
         assert.match(earningsText, /0\.0095 ETH/);
         assert.match(earningsText, /1\.9 USDC/);
         assert.match(earningsText, /Creator/);
+        const view = page.locator(".earnings-view");
+        assert.doesNotMatch(await view.innerText(), /0x[0-9a-f]{4}|settle on chain|network gas/i);
+        assert.match(await view.innerText(), /Network fees apply/);
+        assert.equal(await view.getByRole("button", { name: "Withdraw all USDC" }).count(), 1);
+        const wallet = view.locator("details").filter({ hasText: ACCOUNT });
+        const item = view.locator(".earnings-item details").filter({ hasText: OP_A });
+        const posts = fixture.calls.withdrawPost;
+        for (const [details, address] of [[wallet, ACCOUNT], [item, OP_A]]) {
+          const label = details.locator("summary");
+          await label.focus();
+          await label.press("Enter");
+          assert((await view.innerText()).includes(address));
+          assert(await view.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+          await label.press("Enter");
+          assert(!(await view.innerText()).includes(address));
+        }
+        assert.equal(fixture.calls.withdrawPost, posts, "Viewing details cannot start a withdrawal");
+        await page.route("**/api/apps/marketplace/earnings", async route => {
+          const data = await (await route.fetch()).json();
+          await route.fulfill({ json: { ...data, positions: [], totals: [] } });
+        }, { times: 1 });
+        await view.locator('[data-action="refresh-earnings"]').click();
+        await view.getByText("No earnings yet", { exact: true }).waitFor();
+        assert.doesNotMatch(await view.innerText(), /0x[0-9a-f]{4}|gas|position|withdraw/i);
+        assert.equal(await view.locator(".earnings-dash-card, [data-action=withdraw-earnings]").count(), 0);
+        assert.equal(fixture.calls.withdrawPost, posts);
         await context.close();
       }
 
@@ -747,7 +841,9 @@ for (const engineName of ["chromium", "webkit"]) {
         assert.equal(await earningsView.getByRole("button", { name: "Resume withdrawal" }).count(), 1);
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck, "Check status must stay observational");
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
-        await page.waitForSelector('button[disabled]:has-text("Nothing to withdraw")');
+        await earningsView.getByText("Withdrawal transaction confirmed.", { exact: true }).waitFor();
+        assert.equal(await earningsView.locator(`[data-action="withdraw-earnings"][data-pay-token="${USDC}"]`).count(), 0);
+        assert.equal(await earningsView.locator(`[data-action="withdraw-earnings"][data-pay-token="${ETH}"]`).count(), 1);
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck + 1);
         // Older gateways echo the pre-approval quote as withdrawn_display.
         // A mined transaction alone cannot prove the quantity received.

@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261229c";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261230a";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261229c";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261229c";
+} from "./wallet-api.js?v=wallet-20261230a";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261230a";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -30,14 +30,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261229c";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261229c";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261229c";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261229c";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261229c";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261229c";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261229c";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261229c";
+} from "./wallet-format.js?v=wallet-20261230a";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261230a";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261230a";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261230a";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261230a";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261230a";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261230a";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261230a";
 import {
   accountCard,
   assetRow,
@@ -47,7 +47,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261229c";
+} from "./wallet-render.js?v=wallet-20261230a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -911,12 +911,12 @@ function renderHero(accounts) {
     }
   }
   const unavailableEntries = [...unavailableBySymbol.values()];
-  const unavailableSymbols = unavailableEntries.map((entry) => entry.symbol);
+  const balancesUnavailable = unavailableEntries.length > 0 && currentBalanceRows.length > 0;
   const unpricedAssets = allFunded.filter((asset) => !asset.priceAvailable && !currentPrices[asset.symbol]);
   const missingPrices = unpricedAssets.length;
   const pricedAssets = allFunded.filter((asset) => asset.priceAvailable || Boolean(currentPrices[asset.symbol]));
   const displayCurrency = getDisplayCurrency();
-  const missingQuoteSymbol = totalUsd > 0 && missingPrices === 0 && unavailableSymbols.length === 0
+  const missingQuoteSymbol = totalUsd > 0 && missingPrices === 0 && !balancesUnavailable
     ? displayCurrencyQuoteFallback(displayCurrency, currentPrices)
     : "";
   if (accounts.length === 0) {
@@ -930,10 +930,8 @@ function renderHero(accounts) {
   if (getPrivacyMode()) {
     totalBalanceNode.textContent = "••••••";
     totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
-  } else if (unavailableSymbols.length > 0 && currentBalanceRows.length > 0) {
-    totalBalanceNode.textContent = unavailableSymbols.length === 1
-      ? `${unavailableSymbols[0]} balance unavailable`
-      : "Some balances unavailable";
+  } else if (balancesUnavailable) {
+    totalBalanceNode.textContent = "Unavailable";
     totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
     totalBalanceNode.classList.add("is-warning");
   } else if (missingPrices > 0) {
@@ -960,20 +958,17 @@ function renderHero(accounts) {
     totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
   }
   const delta = delta24h(accounts, currentPrices);
-  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0 || unavailableSymbols.length > 0;
+  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0 || balancesUnavailable;
   deltaNode.classList.toggle("is-negative", delta < 0);
   if (deltaValueNode) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
-  if (unavailableSymbols.length > 0 && currentBalanceRows.length > 0) {
+  if (balancesUnavailable) {
     if (unavailableEntries.length === 1) {
       const { symbol, network } = unavailableEntries[0];
-      const where = network ? `${symbol} (${network})` : symbol;
-      balanceStateNode.textContent = allFunded.length > 0
-        ? `${where} could not load — total is hidden until all balances load. Loaded balances appear below.`
-        : `${where} could not load. Check your network connection or try refreshing.`;
+      balanceStateNode.textContent = `Reopen Wallet to check ${symbol} on ${network}.`;
     } else {
-      balanceStateNode.textContent = "Some network balances could not load — total is hidden until all balances load.";
+      balanceStateNode.textContent = "Reopen Wallet to check balances again.";
     }
   } else if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;

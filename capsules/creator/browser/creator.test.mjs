@@ -1888,7 +1888,7 @@ test("consent gate offers Open Inbox, never Agree", async (t) => {
   assert.equal(h.last().gate, "consent");
   assert.equal(
     h.last().text,
-    "Turn on metadata sharing in Inbox to mint. Your unfinished mints stay available.",
+    "To mint, approve sharing in Inbox. You can still resume unfinished mints.",
   );
   assert.deepEqual(h.last().actions, ["open_inbox"]);
   assert.equal(h.calls.offered, 1, "unfinished-mint recovery is still offered");

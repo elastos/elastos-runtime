@@ -2369,7 +2369,7 @@ export async function waitForPublicIpfsGate(
 }
 
 const PUBLIC_IPFS_TEXT = {
-  consent: "Turn on metadata sharing in Inbox to mint. Your unfinished mints stay available.",
+  consent: "To mint, approve sharing in Inbox. You can still resume unfinished mints.",
   starting: "Connecting to the listing network…",
   stopping: "Turning off public listing sharing…",
   notReady: "Could not connect to the listing network yet.",

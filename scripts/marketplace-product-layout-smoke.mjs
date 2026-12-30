@@ -1295,7 +1295,12 @@ function startServer() {
               signature_state: "manifest-signature-declared",
             },
           ]
-          : catalogCapsules;
+          : state[token]?.homeContent
+            ? [...catalogCapsules, {
+              name: "puzzle", title: "Puzzle", category: "content", role: "content",
+              installed: true, launchable: true, launch_target: "puzzle",
+            }]
+            : catalogCapsules;
         json(response, { schema: "elastos.capsules.catalog/v1", capsules, model_catalog_state: "verified", policy: { protected_content: true } });
         return;
       }
@@ -3006,6 +3011,9 @@ async function run() {
     await frame.locator('.store-row-media').first().waitFor();
     const mediaTitle = await frame.locator("#store-title").textContent();
     assert(mediaTitle?.trim() === "Feed", "Marketplace must expose the Feed destination", { mediaTitle });
+    const homeContent = frame.locator('#category-list [data-destination="content"]');
+    assert(!await homeContent.isVisible(), "Media and signed models must not create an empty Home content category");
+    assert(!await frame.locator(".store-product-context").count(), "Keep the Marketplace title free of a second description");
     await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
     const mediaRows = await frame.locator(".store-row-media").evaluateAll((nodes) =>
       nodes.map((node) => node.textContent?.trim() || ""),
@@ -3111,7 +3119,7 @@ async function run() {
     assert(
       !/Someone Else's Film/.test(foreignMeta || "")
         && !/available/.test(foreignMeta || "")
-        && /by 0x34daf3/.test(foreignMeta || "")
+        && !/0x[0-9a-f]{4}/i.test(foreignMeta || "")
         && /12 available/.test(foreignStock || ""),
       "A card must not repeat its own title or stock count in the line beneath it",
       { foreignMeta, foreignStock },
@@ -3999,17 +4007,31 @@ async function run() {
     assert(paymentRequests() === paymentsBeforePreview
       && await previewButton.evaluate((button) => button === document.activeElement),
       "Closing a failed preview returns to the same listing without starting a purchase");
-    // Each Buy names who it buys from and at what price, for a person who
-    // cannot see the row around it (UI-M5).
-    const buyALabel = await frame
-      .locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"] [data-action="buy-offer"]`)
-      .getAttribute("aria-label");
-    const sellerATitle = await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"] .offer-row-seller`).getAttribute("title");
-    assert(
-      buyALabel === `Buy from ${marketSellerA} for 3 USDC` && sellerATitle === marketSellerA,
-      "A row's Buy must be labelled with the full seller and the price, and the seller's full address must be its title",
-      { buyALabel, sellerATitle },
-    );
+    // Each offer names a distinct seller and price. Reveal the complete address on demand.
+    const sellerRow = frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"]`);
+    const sellerInfo = sellerRow.locator("summary");
+    assert(await sellerRow.getByRole("button", { name: "Buy from Seller 1 for 3 USDC" }).count() === 1
+      && !/0x[0-9a-f]{4}/i.test(await sellerRow.innerText()), "Buy must identify the seller and price without reading a wallet address");
+    await sellerInfo.press("Enter");
+    assert((await sellerRow.innerText()).includes(marketSellerA), "Seller details must show the exact address");
+    await sellerInfo.press("Enter");
+    assert(paymentRequests() === paymentsBeforePreview && !(await sellerRow.innerText()).includes(marketSellerA),
+      "Inspecting a seller cannot start a purchase");
+    for (const [width, height] of [[1040, 714], [844, 390], [390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await setPhoneFormFactor(frame, width < 500);
+      const geometry = await frame.locator("#detail-modal .modal-body").evaluate(body => {
+        const rect = selector => body.querySelector(selector).getBoundingClientRect();
+        const firstBuy = rect('[data-action="buy-offer"]');
+        return { beside: rect(".offer-preview-stage").right <= firstBuy.left,
+          fits: body.scrollWidth <= body.clientWidth + 1,
+          buyVisible: firstBuy.bottom <= body.getBoundingClientRect().bottom + 1 };
+      });
+      assert(geometry.fits && geometry.buyVisible && geometry.beside === (width >= 760),
+        "The first price and Buy action should fit beside or below the preview", { width, height, geometry });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await setPhoneFormFactor(frame, false);
     const offerPrices = await frame.locator("#detail-modal .offer-row-price").evaluateAll(
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
@@ -4923,6 +4945,26 @@ async function run() {
     );
 
     await assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, requestLog, state });
+
+    // Adding and removing launchable Home content changes the sidebar, not the media Feed.
+    const refreshFromHome = () => page.evaluate(() => {
+      window.postToMarketplace({ type: "elastos:menu-command", cmd: "refresh" });
+    });
+    state[normalToken].homeContent = true;
+    await refreshFromHome();
+    await homeContent.waitFor({ state: "visible" });
+    assert((await homeContent.innerText()).trim() === "Home content", "Distinguish Home content from the Feed");
+    await homeContent.click();
+    await frame.locator('.store-row[data-app="puzzle"] .store-pill').click();
+    assert((await lastOpenTarget(page))?.target === "puzzle", "Launch Home content through its catalog target");
+    await frame.locator("#search-input").fill("unmatched");
+    assert(await homeContent.isVisible(), "Searching must keep the selected category available");
+    await frame.locator("#search-input").fill("");
+    state[normalToken].homeContent = false;
+    await refreshFromHome();
+    await homeContent.waitFor({ state: "hidden" });
+    await frame.locator('[data-destination="discover"][aria-current="page"]').waitFor();
+    assert((await frame.locator("#store-title").innerText()).trim() === "Home apps", "Return to Home apps when the last content item leaves");
 
     // A shelf at rest stays put: nothing redraws it unless something
     // changed. A redraw that feeds itself -- a resize answered with a redraw

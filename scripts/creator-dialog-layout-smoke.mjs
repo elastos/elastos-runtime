@@ -77,6 +77,7 @@ async function run() {
   let payTokens = [originalToken];
   const progressStarted = Promise.withResolvers();
   const finishProgress = Promise.withResolvers();
+  let publicIpfsStatus = { gate_open: false };
   let customPublishHandler = null;
   let customChannelsHandler = null;
   const server = createServer(async (req, res) => {
@@ -147,7 +148,7 @@ async function run() {
       return json(res, { status: "ok", data: { object: { revision: fileRevision } } });
     }
     if (url.pathname === "/api/apps/creator/public-ipfs") {
-      json(res, { gate_open: false });
+      json(res, publicIpfsStatus);
       return;
     }
     if (url.pathname === "/api/apps/creator/recovery") {
@@ -1184,6 +1185,23 @@ async function run() {
     );
     customPublishHandler = null;
     customChannelsHandler = null;
+
+    // With consent pending, only real recovery content should expose the Publish card.
+    publicIpfsStatus = { gate_open: true, admin: true, consent_enabled: false };
+    await frame.goto(reloadUrl.href);
+    await frame.locator("#unfinished-close").click();
+    const inbox = frame.getByRole("button", { name: "Open Inbox" });
+    await inbox.waitFor();
+    for (const viewport of [PHONE_VIEWPORT, { width: 1040, height: 720 }]) {
+      await page.setViewportSize(viewport);
+      await setPhoneFormFactor(frame, viewport.width === PHONE_VIEWPORT.width);
+      assert(await frame.locator("#step-publish").isHidden(), `Empty Publish card at ${viewport.width}px`);
+    }
+    await inbox.click();
+    await page.waitForFunction(() => window.viewerRequests.some((request) => request.target === "inbox"));
+    await frame.locator("#fee-replacement").evaluate((node) => { node.hidden = false; });
+    assert(await frame.locator("#fee-replacement > summary").isVisible());
+    assert(await frame.locator("#submit-button").isHidden());
 
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
     console.log("creator-dialog-layout-smoke: OK");

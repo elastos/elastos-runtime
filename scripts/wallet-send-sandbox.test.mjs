@@ -291,10 +291,12 @@ async function startWalletSandboxFixture() {
   src="/apps/wallet/?home_origin=${encodeURIComponent(origin)}#home_token=fixture-wallet"></iframe>
 <script>
 window.passkeyCalls = [];
-window.reloadWallet = () => {
+// Wait for the new frame so Activity never opens on the outgoing Wallet.
+window.reloadWallet = () => new Promise(resolve => {
   const frame = document.getElementById('wallet-frame');
+  frame.addEventListener('load', () => resolve(), { once: true });
   frame.src = '/apps/wallet/?home_origin=${encodeURIComponent(origin)}&r=' + Date.now() + '#home_token=fixture-wallet';
-};
+});
 window.addEventListener('message', (event) => {
   const data = event.data;
   if (data?.type === 'elastos.home.passkey-step-up.request/v1') {
@@ -360,12 +362,24 @@ window.addEventListener('message', (event) => {
   };
 }
 
+async function assertRecipient(wallet, expected) {
+  const modal = wallet.locator('#wallet-hero-back.is-flow:visible, #wallet-modal:visible');
+  const value = modal.locator('.wallet-flow-row:has(> strong:text-is("To")) > span');
+  await value.waitFor({ state: 'visible' });
+  assert.equal(await value.innerText(), expected);
+  for (const element of [value, modal]) {
+    assert(await element.evaluate(node => node.scrollWidth <= node.clientWidth + 1),
+      'The full destination must fit without horizontal scrolling');
+  }
+}
+
 async function openSendAndSubmit(wallet, amount, { clickLabel = 'Sign' } = {}) {
   await wallet.locator('#wallet-send').click();
   await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
   await wallet.locator('.wallet-flow-form input[name="amount"]').fill(amount);
   await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
   await wallet.getByRole('button', { name: 'Review', exact: true }).click();
+  await assertRecipient(wallet, RECIPIENT);
   await wallet.getByRole('button', { name: clickLabel, exact: true }).click();
 }
 
@@ -401,8 +415,18 @@ for (const engine of ['chromium', 'webkit']) {
         `${engine}: USDC must not be offered as a native Send asset`,
       );
       await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
-      await wallet.locator('.wallet-flow-form input[name="amount"]').waitFor();
+      // Two recipients can have the same first and last characters.
+      await page.setViewportSize({ width: 320, height: 568 });
+      for (const recipient of [RECIPIENT, `0x2222${'a'.repeat(32)}2222`]) {
+        await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.01');
+        await wallet.locator('.wallet-flow-form input[name="to"]').fill(recipient);
+        await wallet.getByRole('button', { name: 'Review', exact: true }).click();
+        await assertRecipient(wallet, recipient);
+        await wallet.getByRole('button', { name: 'Back', exact: true }).click();
+      }
+      assert.equal(fixture.state.sendCalls.length, 0);
       await wallet.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // All 5 send outcomes render their exact messages and tone inside #wallet-status.
       const cases = [
@@ -617,7 +641,7 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
       await wallet.getByText('0.05 ETH', { exact: true }).waitFor();
       await wallet.getByText('base-mainnet', { exact: true }).waitFor();
-      await wallet.getByText('0x2222…2222', { exact: true }).waitFor();
+      await assertRecipient(wallet, RECIPIENT);
       await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
       await wallet.locator('#wallet-status').filter({ hasText: `Transaction submitted: ${SHORT_HASH}` }).waitFor();
       assert.equal(fixture.state.resumeCalls.length, resumeBefore + 1);
@@ -658,6 +682,7 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
       await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
       await wallet.getByRole('heading', { name: 'Delivery uncertain' }).waitFor();
+      await assertRecipient(wallet, RECIPIENT);
       const refusedModalText = await wallet.locator('.wallet-modal').innerText();
       assert.doesNotMatch(refusedModalText, /has not been broadcast/i);
       assert.equal(await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).count(), 0);
@@ -722,6 +747,7 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.getByRole('heading', { name: 'Resume send' }).waitFor();
       await wallet.locator('.wallet-modal-actions').getByRole('button', { name: 'Resume send', exact: true }).click();
       await wallet.getByRole('heading', { name: 'Delivery uncertain' }).waitFor();
+      await assertRecipient(wallet, RECIPIENT);
       const lostModalText = await wallet.locator('.wallet-modal').innerText();
       assert.doesNotMatch(lostModalText, /has not been broadcast/i);
       assert.match(lostModalText, /connection was lost/i);

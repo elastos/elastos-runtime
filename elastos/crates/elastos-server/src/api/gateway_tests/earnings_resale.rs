@@ -480,6 +480,21 @@ impl EarningsResaleEnv {
         (status, payload)
     }
 
+    async fn withdraw(&self, pay_token: &str, title: Option<&str>) -> (StatusCode, Value) {
+        self.call(
+            &self.market_token,
+            "POST",
+            "/api/apps/marketplace/earnings/withdraw",
+            Some(json!({
+                "operative": OP_A,
+                "pay_token": pay_token,
+                "expected_account": mock_managed_evm_address(1).unwrap(),
+                "title": title,
+            })),
+        )
+        .await
+    }
+
     async fn wallet_tx_count(&self) -> usize {
         self.wallet
             .approvals
@@ -500,14 +515,7 @@ async fn status_refresh_waits_for_the_writer_and_reloads_the_current_attempt() {
 
     let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
     let principal = &env.authority.principal_id;
-    let (_, first) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC })),
-        )
-        .await;
+    let (_, first) = env.withdraw(USDC, None).await;
     assert_eq!(first["status"], "awaiting_approval");
 
     // Simulate a writer retiring the attempt after the reader enumerated it.
@@ -629,6 +637,89 @@ async fn earnings_groups_tokens_separately_and_reports_wallet_missing() {
 }
 
 #[tokio::test]
+async fn earnings_withdraw_requires_the_displayed_account_before_prepare_or_resume() {
+    let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
+    let (_, earnings) = env
+        .call(
+            &env.market_token,
+            "GET",
+            "/api/apps/marketplace/earnings",
+            None,
+        )
+        .await;
+    let displayed = earnings["account"].as_str().unwrap();
+    let other = mock_managed_evm_address(2).unwrap();
+    let post = |body| {
+        env.call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/earnings/withdraw",
+            Some(body),
+        )
+    };
+    let request = |address: &str| {
+        json!({
+            "operative": OP_A,
+            "pay_token": USDC,
+            "expected_account": address,
+        })
+    };
+    for body in [
+        json!({ "operative": OP_A, "pay_token": USDC }),
+        request(""),
+        request("0xabcd"),
+        request(ETH_NATIVE),
+    ] {
+        let (status, err) = post(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["code"], "invalid_withdraw_request");
+    }
+    let (status, err) = post(request(&other)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "earnings_account_changed");
+    assert_eq!(env.wallet_tx_count().await, 0);
+    assert!(!env.chain.lock().unwrap().requests.iter().any(|req| {
+        req["op"] == "resolve_protected_content_withdraw_rewards"
+            || req["op"] == "prepare_transaction"
+    }));
+
+    let mut mixed = displayed.to_owned();
+    mixed[2..22].make_ascii_uppercase();
+    assert_ne!(mixed, displayed);
+    let (status, first) = post(request(&mixed)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], "awaiting_approval");
+    assert_eq!(first["account"], displayed);
+
+    // A change in Wallet invalidates the old view even on a retry.
+    let other_id = env
+        .wallet
+        .seed_managed_evm_account_for_principal_with_index(&env.authority.principal_id, 2)
+        .await;
+    env.wallet.defaults.lock().await[0]["account_id"] = json!(other_id);
+    let (status, err) = post(request(displayed)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "earnings_account_changed");
+
+    // A failed approval lookup must keep the old attempt on its own account.
+    *env.wallet.approvals_unavailable.lock().await = true;
+    let (status, err) = post(request(&other)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "attempt_in_progress");
+    assert_eq!(env.wallet_tx_count().await, 1);
+    assert_eq!(env.chain.lock().unwrap().broadcast_calls, 0);
+
+    *env.wallet.approvals_unavailable.lock().await = false;
+    env.wallet
+        .set_latest_transaction_approval_status("rejected")
+        .await;
+    let (status, next) = post(request(&other)).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["account"], other);
+    assert_ne!(next["effect_id"], first["effect_id"]);
+}
+
+#[tokio::test]
 async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels() {
     let zero_env = EarningsResaleEnv::new(
         true,
@@ -638,27 +729,13 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
         },
     )
     .await;
-    let (status, err) = zero_env
-        .call(
-            &zero_env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "Zero Film" })),
-        )
-        .await;
+    let (status, err) = zero_env.withdraw(USDC, Some("Zero Film")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{err}");
     assert_eq!(err["code"], "zero_claimable_rewards");
     assert_eq!(zero_env.wallet_tx_count().await, 0);
 
     let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
-    let (status, first) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "🎬".repeat(80) })),
-        )
-        .await;
+    let (status, first) = env.withdraw(USDC, Some(&"🎬".repeat(80))).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["status"], "awaiting_approval");
     let summary = first["approval_summary"].as_str().unwrap();
@@ -683,14 +760,7 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
     assert_eq!(obs["pending_attempts"][0]["progress"], "awaiting_approval");
 
     // Retry with identical args reuses exact effect_id (no duplicate approval).
-    let (_, second) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "Alpha Film" })),
-        )
-        .await;
+    let (_, second) = env.withdraw(USDC, Some("Alpha Film")).await;
     assert_eq!(second["effect_id"], json!(effect_id));
     assert_eq!(env.wallet_tx_count().await, 1);
 
@@ -716,14 +786,7 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
         chain.clear_rewards_on_receipt = Some(USDC.to_string());
     }
     env.wallet.complete_latest_transaction_approval().await;
-    let (status, done) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": USDC, "title": "Alpha Film" })),
-        )
-        .await;
+    let (status, done) = env.withdraw(USDC, Some("Alpha Film")).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["status"], "confirmed");
     assert_eq!(done["remaining_amount"], "0x0");
@@ -737,14 +800,7 @@ async fn earnings_withdraw_blocks_zero_balance_and_completes_with_unified_labels
 #[tokio::test]
 async fn earnings_withdraw_retires_on_decline_and_revert() {
     let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
-    let (_, first) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": ETH_NATIVE })),
-        )
-        .await;
+    let (_, first) = env.withdraw(ETH_NATIVE, None).await;
     let first_id = first["effect_id"].as_str().unwrap().to_string();
     env.wallet
         .set_latest_transaction_approval_status("rejected")
@@ -761,39 +817,18 @@ async fn earnings_withdraw_retires_on_decline_and_revert() {
     assert_eq!(after_decline["pending_attempts"], json!([]));
 
     // Next attempt creates a fresh effect_id; simulate mined revert 0x0.
-    let (_, second) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": ETH_NATIVE })),
-        )
-        .await;
+    let (_, second) = env.withdraw(ETH_NATIVE, None).await;
     let second_id = second["effect_id"].as_str().unwrap().to_string();
     assert_ne!(second_id, first_id);
     env.chain.lock().unwrap().receipt_status = "0x0".to_string();
     env.wallet.complete_latest_transaction_approval().await;
-    let (status, reverted) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": ETH_NATIVE })),
-        )
-        .await;
+    let (status, reverted) = env.withdraw(ETH_NATIVE, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reverted}");
     assert_eq!(reverted["status"], "reverted");
 
     // Retired after revert so a fresh retry gets a new effect_id.
     env.chain.lock().unwrap().receipt_status = "0x1".to_string();
-    let (_, third) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({ "operative": OP_A, "pay_token": ETH_NATIVE })),
-        )
-        .await;
+    let (_, third) = env.withdraw(ETH_NATIVE, None).await;
     assert_ne!(third["effect_id"].as_str().unwrap(), second_id);
 }
 
@@ -1202,18 +1237,7 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
         st.usdc_rewards = "0x4c4b40".to_string(); // 5 USDC
         st.approved_for_all = true;
     }
-    let (status, w_ask) = env
-        .call(
-            &env.market_token,
-            "POST",
-            "/api/apps/marketplace/earnings/withdraw",
-            Some(json!({
-                "operative": OP_A,
-                "pay_token": USDC,
-                "title": long_unicode
-            })),
-        )
-        .await;
+    let (status, w_ask) = env.withdraw(USDC, Some(&long_unicode)).await;
     assert_eq!(status, StatusCode::OK, "{w_ask}");
     let w_summary = w_ask["approval_summary"].as_str().unwrap();
     assert!(

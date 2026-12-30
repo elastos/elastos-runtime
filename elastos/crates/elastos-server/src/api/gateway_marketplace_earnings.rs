@@ -51,6 +51,7 @@ pub(super) struct MarketplaceEarningsQuery {
 pub(super) struct MarketplaceEarningsWithdrawRequest {
     pub(super) operative: String,
     pub(super) pay_token: String,
+    pub(super) expected_account: String,
     #[serde(default)]
     pub(super) title: Option<String>,
 }
@@ -433,6 +434,14 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             "Payment token must be a valid address.",
         );
     }
+    let expected_account = body.expected_account.to_ascii_lowercase();
+    if !is_evm_address_lowercase(&expected_account) || expected_account == ZERO_ADDRESS {
+        return earnings_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_withdraw_request",
+            "Refresh Earnings to check the wallet account.",
+        );
+    }
     let principal_id = launch.context.principal_id.clone();
     let lock = withdraw_lock(&state.data_dir, &principal_id, &operative, &pay_token).await;
     let _guard = lock.lock().await;
@@ -470,6 +479,15 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
         }
     };
 
+    // The displayed account is a precondition. Runtime selects the wallet.
+    if !expected_account.eq_ignore_ascii_case(&account.address) {
+        return earnings_error_response(
+            StatusCode::CONFLICT,
+            "earnings_account_changed",
+            "Your wallet account changed. Check the balance before withdrawing.",
+        );
+    }
+
     let mut active =
         match load_withdraw_attempt(&state.data_dir, &principal_id, &operative, &pay_token) {
             Ok(existing) => existing,
@@ -506,21 +524,23 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                     return confirmed_withdrawal(&state, &existing, snapshot.tx_hash.as_deref())
                         .await;
                 }
-                _ if existing.account_id != account.account_id
-                    || !existing.address.eq_ignore_ascii_case(&account.address) =>
-                {
-                    return earnings_error_response(
-                        StatusCode::CONFLICT,
-                        "attempt_in_progress",
-                        "A withdrawal for this balance is already in progress on another wallet account.",
-                    );
-                }
                 _ => {}
             }
         }
     }
 
     let attempt = match active {
+        // The account must also match when Wallet cannot report progress.
+        Some(existing)
+            if existing.account_id != account.account_id
+                || !existing.address.eq_ignore_ascii_case(&account.address) =>
+        {
+            return earnings_error_response(
+                StatusCode::CONFLICT,
+                "attempt_in_progress",
+                "A withdrawal for this balance is already in progress on another wallet account.",
+            );
+        }
         Some(existing) => existing,
         None => {
             let prepared = match wallet_chain_provider_call(

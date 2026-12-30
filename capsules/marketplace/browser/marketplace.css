@@ -116,19 +116,12 @@ button {
 }
 
 .store-product-name {
-  margin: 0 12px 4px;
+  margin: 0 12px 12px;
   color: var(--text-primary);
   font-size: 28px;
   font-weight: 700;
   letter-spacing: 0;
   line-height: 1.1;
-}
-
-.store-product-context {
-  margin: 0 12px 12px;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.4;
 }
 
 .store-search {
@@ -1013,14 +1006,18 @@ button {
   min-width: 0;
 }
 
-.offer-row-seller {
-  overflow: hidden;
+.offer-row-seller summary {
+  cursor: pointer;
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.offer-row-seller .mono {
+  display: block;
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
 }
 
 .offer-row-meta {
@@ -2528,7 +2525,6 @@ button {
     margin: 0;
   }
 
-  :root:not([data-el-form-factor="phone"]) .store-sidebar:has(+ .media-studio) .store-product-context,
   :root:not([data-el-form-factor="phone"]) .store-sidebar:has(+ .media-studio) .store-nav-section-label {
     display: none;
   }
@@ -3882,6 +3878,7 @@ button {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 #detail-modal .offer-preview-stage .app-icon-img {
@@ -3890,6 +3887,53 @@ button {
 
 :root[data-el-form-factor="phone"] #detail-modal .app-detail-modal {
   max-height: 88vh;
+}
+
+/* Use the space beside a preview for the purchase decision. */
+#detail-modal .app-detail-modal:has(.offer-list) {
+  max-height: calc(100dvh - 32px);
+  overflow-wrap: anywhere;
+}
+
+.modal-body:has(.offer-preview-stage):has(.offer-list) + .modal-footer:has([data-action="close-detail"]:only-child) {
+  display: none;
+}
+
+@media (max-height: 600px) {
+  #detail-modal .app-detail-modal:has(.offer-list) > :is(.modal-header, .modal-body) {
+    padding-block: 12px;
+  }
+
+  .modal-body:has(.offer-list) [data-offer-preview] {
+    margin-bottom: 8px;
+  }
+}
+
+@media (min-width: 760px) {
+  #detail-modal .app-detail-modal:has(.offer-preview-stage):has(.offer-list) {
+    width: min(1040px, 100%);
+  }
+
+  .modal-body:has(.offer-preview-stage):has(.offer-list) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(318px, 1fr);
+    align-content: start;
+    column-gap: 24px;
+  }
+
+  .modal-body:has(.offer-list) [data-offer-preview] {
+    grid-row: 1 / span 3;
+    margin: 0;
+  }
+
+  .modal-body:has(.offer-list) .offer-preview-stage:not(.is-playing),
+  .modal-body:has(.offer-list) .offer-preview-stage video {
+    max-height: 48dvh;
+  }
+}
+
+.modal-body:has(.offer-list) .modal-section:last-child {
+  margin-bottom: 0;
 }
 
 /* Light theme PC2 refinement */
@@ -4542,7 +4586,7 @@ button {
 
 .earnings-dashboard-cards {
   display: grid;
-  grid-template-columns: minmax(220px, 1.8fr) repeat(2, minmax(140px, 1fr));
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -4558,8 +4602,12 @@ button {
 }
 
 .earnings-dash-card.earnings-dash-primary {
-  background: var(--surface-3, var(--surface-2));
-  border-color: var(--border-strong, var(--border));
+  border: 2px solid var(--success);
+}
+
+.earnings-dash-primary .earnings-total-amount {
+  color: var(--success);
+  font-size: 26px;
 }
 
 .earnings-dash-label {
@@ -4600,12 +4648,32 @@ button {
   flex-wrap: wrap;
 }
 
-.earnings-header-actions .earnings-subtitle {
-  flex: 1 1 200px;
-  min-width: 0;
+.earnings-subtitle {
   margin: 0;
   font-size: 13px;
-  color: var(--muted);
+  color: var(--text-secondary);
+}
+
+.earnings-details {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.earnings-details summary {
+  cursor: pointer;
+  padding-block: 10px;
+}
+
+.earnings-details dl {
+  margin: 0;
+}
+
+.earnings-details dd {
+  margin: 4px 0 8px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  color: var(--text-primary);
 }
 
 .earnings-header-actions .btn {
@@ -4808,15 +4876,23 @@ button {
 
 @media (max-width: 720px) {
   .earnings-dashboard-cards {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
-  .earnings-reward-row {
-    align-items: flex-start;
-    flex-direction: column;
+  .earnings-dash-primary {
+    grid-column: 1 / -1;
   }
 
-  .earnings-reward-actions,
+  .earnings-dash-card {
+    padding: 12px;
+  }
+
+  .earnings-details summary {
+    min-height: 44px;
+    line-height: 24px;
+  }
+
   .resale-actions {
     width: 100%;
   }
@@ -4837,7 +4913,11 @@ button {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .earnings-total-amount {
+  .earnings-dash-primary {
+    grid-column: auto;
+  }
+
+  .earnings-dash-primary .earnings-total-amount {
     font-size: 18px;
   }
 }
