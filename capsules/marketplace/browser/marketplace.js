@@ -4808,11 +4808,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else {
         knownAccessSubjects.delete(chainNamespace);
       }
+      if (typeof state !== "undefined" && Array.isArray(state.catalog)) {
+        const chainKey = chainNamespace.toLowerCase();
+        for (const row of state.catalog) {
+          const rowChain = String(row?.chainNamespace || "").toLowerCase();
+          if (row?.cardAction === "open" && (!rowChain || rowChain === chainKey)) {
+            row.cardAction = "buy";
+          }
+        }
+      }
       for (const [other, pending] of [...pendingOfferBuys.entries()]) {
         if (pending.body?.item?.chain_namespace === chainNamespace && pending.subject !== next && !pending.paused) {
           pending.paused = true;
           pendingOfferBuys.set(other, pending);
         }
+      }
+      if (typeof render === "function") {
+        render();
       }
     }
   }
@@ -5523,10 +5535,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           if (offerSheetShowingItem(listing.item) && currentOfferListing !== listing) {
             currentOfferListing.accessState = "purchased";
             currentOfferListing.accessUnknown = false;
-          }
-          const ownedRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);
-          if (ownedRow) {
-            ownedRow.cardAction = "open";
           }
         }
         if (outcome.kind === "custody_elsewhere") {

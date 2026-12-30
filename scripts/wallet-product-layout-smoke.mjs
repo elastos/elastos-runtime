@@ -683,6 +683,48 @@ async function run(engine) {
     assert(await frame.getByText('Requires fresh passkey verification.',{exact:true}).isVisible(),'Import explains its passkey approval');
     await frame.getByRole('button',{name:'Cancel',exact:true}).click();
     await assertNoErrors(page,server,'dashboard journeys');await page.close();
+    // A failed network read must leave the payment decision visible beside funded assets.
+    server.state.accounts = defaultState().accounts;
+    server.state.approvals = [{
+      ...defaultState().approvals[0],
+      capsule_id: "marketplace",
+      chain_namespace: "eip155:8453",
+      intent: "transaction_intent",
+      product_operation: "protected_content_purchase_approval",
+      reason: "Spending allowance for test video, 0.15 USDC",
+    }];
+    const outage = await pageWithErrors({ width: 372, height: 844 });
+    await outage.route("**/api/provider/chain/balance", (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const esc = route.request().postDataJSON().network === "esc-mainnet";
+      return route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: esc ? { status: "error", message: "Network unavailable" }
+          : { status: "ok", data: { balance_hex: hexUnits(9.999991, 18) } },
+      });
+    });
+    await outage.route("**/api/apps/wallet/wallet/token-balance", (route) =>
+      route.request().method() === "POST" ? route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: { status: "ok", data: { balance_hex: hexUnits(500.85, 6) } },
+      }) : route.continue());
+    await outage.goto(server.baseUrl + "/fixture-host.html?mode=rail");
+    const payment = await walletFrame(outage);
+    await payment.getByText("ELA balance unavailable", { exact: true }).waitFor();
+    const summary = payment.locator(".wallet-card-balance").filter({ hasText: /ETH.*USDC.*ELA unavailable/ });
+    await summary.waitFor();
+    // These are the iframe widths inside 390, 360 and 320 pixel Home screens.
+    for (const width of [372, 342, 302]) {
+      await outage.setViewportSize({ width, height: 844 });
+      await payment.waitForFunction(w => innerWidth === w, width);
+      await assertNoHorizontalOverflow(payment, "Payment approval at " + width);
+      assert(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "Account balances fit the card");
+      await controlRect(payment, "[data-wallet-request-managed-approve]", "Approve at " + width);
+      await controlRect(payment, "[data-wallet-request-reject]", "Reject at " + width);
+    }
+    await assertNoErrors(outage, server, "payment during outage");
+    await outage.close();
+
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
     const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).click();await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);

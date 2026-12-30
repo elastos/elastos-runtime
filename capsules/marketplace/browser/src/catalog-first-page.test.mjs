@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { cardIdentityKey, createCardOverrides, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
+import { cardIdentityKey, createCardOverrides, effectiveCardAction, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
 import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
 import { BUY_OPEN_UNKNOWN_WARNING, buyOpenWarning, marketItemClaim, marketItemKey } from "./market-listing.js";
@@ -521,6 +521,7 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     const toastsH = [];
     const postCalls = [];
     const readCalls = [];
+    let renderCalls = 0;
     const sheetListing = {
       item: { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a", operative: `0x${"12".repeat(20)}`, kid: null },
       asset: { uri: `elastos://${CID}`, title: "Field notes" },
@@ -545,7 +546,7 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
       renderOfferSheetContent: () => {},
       loadMediaData: async () => {},
       loadCatalogItems: async () => {},
-      render: () => {},
+      render: () => { renderCalls += 1; },
       showToast: (text, error) => toastsH.push({ text, error }),
       publicError: (m, fb) => m || fb,
       noteListingOnCard: () => {},
@@ -591,7 +592,7 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
       "buyOffer",
     ].map(pageFunction).join("\n");
     const apiH = new Function(...names, `${fns}\nreturn { observeAccessSubject, offerPurchaseKey, buyOffer };`)(...names.map((n) => depsH[n]));
-    return { apiH, stateH, pendingH, invalidatedH, toastsH, postCalls, readCalls, sheetListing, overrides };
+    return { apiH, stateH, pendingH, invalidatedH, toastsH, postCalls, readCalls, sheetListing, overrides, getRenderCalls: () => renderCalls };
   };
 
   // M7: in-flight unassigned buyOffer migrates cleanly when first buyer subject arrives mid-poll.
@@ -665,18 +666,33 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     assert.deepEqual(withdrawnRow.offers, []);
   }
 
-  // M10: already_owned updates sheet, catalog row, and card override together.
+  // M10: already_owned keeps catalogRow.cardAction account-neutral ("buy"),
+  // updates the sheet and account-scoped override, and switching Wallet
+  // accounts clears stale Open state (both override and cached catalog Open)
+  // and repaints immediately.
   {
+    const subjA = "aa".repeat(16);
+    const subjB = "bb".repeat(16);
     const catalogRow = row({ cardAction: "buy" });
+    const indexedOpenRow = row({ tokenId: "0x2b", cardAction: "open" });
     const h = makeBuyOfferHarness({
-      catalog: [catalogRow],
+      catalog: [catalogRow, indexedOpenRow],
       postImpl: async () => ({ kind: "already_owned" }),
     });
+    h.apiH.observeAccessSubject(CHAIN, subjA);
     await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
     assert.equal(h.sheetListing.accessState, "purchased");
     assert.equal(h.sheetListing.accessUnknown, false);
-    assert.equal(catalogRow.cardAction, "open");
+    assert.equal(catalogRow.cardAction, "buy", "already_owned must not mutate shared catalog row");
     assert.equal(h.overrides.get(h.sheetListing.item), "already_owned");
+    assert.equal(effectiveCardAction(catalogRow, h.overrides.get(catalogRow)), "open");
+
+    const rendersBeforeSwitch = h.getRenderCalls();
+    h.apiH.observeAccessSubject(CHAIN, subjB);
+    assert.equal(h.overrides.get(h.sheetListing.item), "");
+    assert.equal(effectiveCardAction(catalogRow, h.overrides.get(catalogRow)), "buy");
+    assert.equal(indexedOpenRow.cardAction, "buy", "account switch resets catalog-originated Open on that chain");
+    assert.ok(h.getRenderCalls() > rendersBeforeSwitch, "account switch repaints immediately");
   }
 });
 

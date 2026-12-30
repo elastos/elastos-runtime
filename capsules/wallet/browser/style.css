@@ -2529,3 +2529,28 @@ textarea {
     gap: 4px;
   }
 }
+
+@media (max-width: 480px) {
+  .wallet-account:has(.wallet-chip.is-unavailable) .wallet-account-top,
+  .wallet-page #wallet-account-card {
+    flex-wrap: wrap;
+  }
+
+  .wallet-account:has(.wallet-chip.is-unavailable) .wallet-card-balance {
+    order: 1;
+    flex-basis: 100%;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .wallet-asset-info small {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 340px) {
+  .wallet-account-top {
+    flex-wrap: wrap;
+  }
+}
