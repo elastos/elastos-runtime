@@ -7,7 +7,7 @@ import {
   walletDisplay,
   accountDisplayName,
   isPasskeyManagedAccount,
-} from "./wallet-format.js?v=wallet-20261230a";
+} from "./wallet-format.js?v=wallet-20261230b";
 
 const METHOD_ICON_SRC = Object.freeze({
   metamask: "./icons/metamask.png",
@@ -267,7 +267,7 @@ export function assetRow(asset, { privacyMode, prices, displayCurrency }) {
   } else {
     amountEl.textContent = `${formatAmount(asset.amount)} ${asset.symbol}`;
     const price = prices?.[asset.symbol]?.usd;
-    fiatEl.textContent = price
+    fiatEl.textContent = asset.symbol !== displayCurrency.toUpperCase() && Number.isFinite(price) && price > 0
       ? formatMoney(asset.amount * price, displayCurrency, prices)
       : "\u00a0";
   }

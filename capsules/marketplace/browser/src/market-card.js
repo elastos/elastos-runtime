@@ -70,6 +70,7 @@ export function formatBadge(listing, fileName = "") {
  * - `override`: what a click on this card learned (`card-overrides.js`);
  * - `downloading`: a copy of it is being built now;
  * - `busy`: a Buy click is reading its listing;
+ * - `soldOut`: the card shows no remaining copies;
  * - `size`: the button size class.
  *
  * Every state here is final: the card never waits for a read. Checks run
@@ -100,7 +101,7 @@ export function catalogCardControl(listing, ctx = {}) {
     const busy = ctx.downloading ? ' disabled aria-busy="true" aria-disabled="true"' : "";
     return `<button class="btn btn-primary ${size}" type="button" data-action="open-catalog-item" ${item}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
   }
-  if (isMarketplaceOfferBuyBlocked({ compatibility: listing?.playbackCompatibility })) {
+  if (ctx.soldOut || isMarketplaceOfferBuyBlocked({ compatibility: listing?.playbackCompatibility })) {
     const busy = ctx.busy ? ' aria-busy="true" aria-disabled="true"' : "";
     return `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}${busy}>Details</button>`;
   }
@@ -122,15 +123,15 @@ const OUT_OF_REACH_OVERRIDES = ["custody_elsewhere", "unavailable", "foreign", "
  * says Open, or a click found it `already_owned`) offers Open, Download and
  * List: Download is disabled once this Home holds a copy, and List stays
  * disabled until listing from a card exists. An item they do not own offers
- * Buy only.
+ * Details when sold out or incompatible, otherwise Buy.
  */
-export function catalogSecondaryActions({ action, override = "", compatibility = "unknown", hasLocalCopy = false, downloading = false, buying = false }) {
+export function catalogSecondaryActions({ action, soldOut = false, override = "", compatibility = "unknown", hasLocalCopy = false, downloading = false, buying = false }) {
   if (OUT_OF_REACH_OVERRIDES.includes(override)) {
     return [];
   }
   const owned = override === "already_owned" || (action === "open" && override !== "no_access");
   if (!owned) {
-    if (isMarketplaceOfferBuyBlocked({ compatibility })) {
+    if (soldOut || isMarketplaceOfferBuyBlocked({ compatibility })) {
       return [{ action: "view-offers", label: "Details", icon: "i-viewer", busy: buying }];
     }
     return [{ action: "buy-listing", label: "Buy", icon: "i-shop", busy: buying }];

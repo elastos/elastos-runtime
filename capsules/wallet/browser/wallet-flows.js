@@ -1,4 +1,4 @@
-import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261230a";
+import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261230b";
 
 export function createWalletFlows({
   modalNode,

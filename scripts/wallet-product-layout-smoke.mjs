@@ -710,9 +710,10 @@ async function run(engine) {
       }) : route.continue());
     await outage.goto(server.baseUrl + "/fixture-host.html?mode=rail");
     const payment = await walletFrame(outage);
-    await payment.getByText("Reopen Wallet to check ELA on Elastos Smart Chain.", { exact: true }).waitFor();
-    assert(await payment.locator("#wallet-total-balance").textContent() === "Unavailable", "A failed ELA read hides the total");
-    const summary = payment.locator(".wallet-card-balance").filter({ hasText: /ETH.*USDC.*ELA unavailable/ });
+    await payment.getByText("Couldn’t load ELA.", { exact: true }).waitFor();
+    assert(await payment.locator("#wallet-total-balance").textContent() === "—", "A failed ELA read hides the total");
+    await payment.locator(".wallet-chip").filter({ hasText: "ELA unavailable" }).first().waitFor();
+    const summary = payment.locator(".wallet-card-balance").filter({ hasText: "—" }).first();
     await summary.waitFor();
     // These are the iframe widths inside 390, 360 and 320 pixel Home screens.
     for (const width of [372, 342, 302]) {
@@ -720,6 +721,7 @@ async function run(engine) {
       await payment.waitForFunction(w => innerWidth === w, width);
       await assertNoHorizontalOverflow(payment, "Payment approval at " + width);
       assert(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "Account balances fit the card");
+      await controlRect(payment, "#wallet-balance-retry", "Retry at " + width);
       await controlRect(payment, "[data-wallet-request-managed-approve]", "Approve at " + width);
       await controlRect(payment, "[data-wallet-request-reject]", "Reject at " + width);
     }

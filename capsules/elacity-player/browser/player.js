@@ -75,6 +75,7 @@ export function buyerFacingPlayerMessage(message, fallback, { code, hostRetryAct
 
 /** Wire identity of the state Runtime answers an unfinished open with. */
 export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1";
+const VIEWER_APPROVAL_ID = /^(?:wallet-request:[a-f0-9]{32}|[a-zA-Z0-9._-]{1,128})$/;
 
 /**
  * Plan B T4.5 (C3): a read answered at the end of a pool session, when the
@@ -167,7 +168,7 @@ export function readOpenProgress(payload) {
   if (!stage) return null;
   const connectorId = typeof value.connector_id === "string" ? value.connector_id.trim() : "";
   const approvalRequestId = typeof value.approval_request_id === "string"
-    && /^[a-zA-Z0-9._-]{1,128}$/.test(value.approval_request_id.trim())
+    && VIEWER_APPROVAL_ID.test(value.approval_request_id.trim())
     ? value.approval_request_id.trim()
     : "";
   return {
@@ -274,7 +275,7 @@ export function readLaunchContext(locationLike) {
 
 export function buildInboxOpenMessage({ homeToken, approvalRequestId = "" }) {
   const cleanId = typeof approvalRequestId === "string" ? approvalRequestId.trim() : "";
-  const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
+  const query = VIEWER_APPROVAL_ID.test(cleanId)
     ? { notification_id: `wallet-approval-request:${cleanId}` }
     : {};
   return { type: "home:open-target", target: "inbox", query, homeToken };
@@ -733,6 +734,18 @@ export function createPlayerController({
   // moving from one stage to another starts its bound afresh.
   let resumeTimer = null;
   let resumeStage = "";
+  let announcedApproval = "";
+
+  // Only a presentation hint. Runtime still decides whether this viewer may open.
+  function announceApproval(progress) {
+    const requestId = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? progress.approvalRequestId : "";
+    if (!homeToken || !windowObject.parent || windowObject.parent === windowObject.top ||
+        requestId === announcedApproval) return;
+    announcedApproval = requestId;
+    windowObject.parent.postMessage({ type: "viewer:approval-pending", requestId, expiresAt: progress.expiresAt }, "*");
+  }
+
   let attempts = 0;
   let rightsApprovalWakeQueued = false;
   let disposed = false;
@@ -991,6 +1004,7 @@ export function createPlayerController({
     // Runtime says when the wallet request lapses. Stopping with it means the
     // player stops asking at the moment there is nothing left to answer.
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
+    announceApproval(progress);
     const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
       ? {
           label: "Open Inbox",
@@ -1125,6 +1139,7 @@ export function createPlayerController({
         if (tries > policy.maxAttempts || (progress.expiresAt && nowSeconds() >= progress.expiresAt)) {
           throw renewalFailure(error);
         }
+        announceApproval(progress);
         resumeStage = progress.stage;
         attempts = tries;
         const message = waitingMessage(progress, nowSeconds(), { renewal: true });

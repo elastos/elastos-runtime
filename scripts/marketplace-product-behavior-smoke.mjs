@@ -50,9 +50,14 @@ const vendorScript = readFileSync(resolve("scripts/vendor-ui-tokens.sh"), "utf8"
 // `cardActions`: the catalog branch returns before the mint-keyed secondary
 // actions (Share, rebuild) are built.
 const cardActionsBody = js.slice(js.indexOf("  function cardActions("), js.indexOf("  function cardSecondaryActions("));
-const cardActionsCatalogFirst = cardActionsBody.includes("if (listing.catalogOnly) {\n      return `${catalogCardMenu(listing, size)}${catalogActionButton(listing, size)}`;")
-  && cardActionsBody.indexOf("if (listing.catalogOnly) {") < cardActionsBody.indexOf("const secondary =")
-  && cardActionsBody.indexOf("const secondary =") > 0;
+const catalogReturn = [
+  'if (listing.catalogOnly) {',
+  'const soldOut = state === "soldout";',
+  'return `${catalogCardMenu(listing, size, soldOut)}${catalogActionButton(listing, size, soldOut)}`;',
+].join(" ");
+const secondaryStart = cardActionsBody.indexOf("const secondary =");
+const cardActionsCatalogFirst = secondaryStart > 0
+  && cardActionsBody.slice(0, secondaryStart).replace(/\s+/g, " ").includes(catalogReturn);
 
 const letterSpacingValues = [...css.matchAll(/letter-spacing:\s*([^;]+);/g)].map((match) => match[1].trim());
 

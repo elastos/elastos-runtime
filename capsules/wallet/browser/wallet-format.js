@@ -142,85 +142,60 @@ export function isEvmChainNamespace(namespace) {
   return value === "eip155" || value.startsWith("eip155:");
 }
 
-export function accountDisplayBalance(account, prices, displayCurrency) {
-  if (!account.balanceAvailable && !account.hasUnavailableAssets) {
-    return "—";
-  }
-  const funded = Array.isArray(account.assets)
-    ? account.assets.filter((asset) => asset && asset.available !== false && (asset.rawValue > 0n || asset.amount > 0))
-    : [];
-  const unavailable = Array.isArray(account.unavailableAssets)
-    ? account.unavailableAssets.filter((asset) => asset && asset.symbol)
-    : [];
-  if (unavailable.length > 0) {
-    const unavailableLabel = unavailable.length === 1
-      ? `${unavailable[0].symbol} unavailable`
-      : "Unavailable";
-    if (funded.length === 0) {
-      return unavailableLabel;
-    }
-    const fundedSummary = funded
-      .map((asset) => (asset.symbol ? `${formatAmount(asset.amount)} ${asset.symbol}` : formatAmount(asset.amount)))
-      .join(" · ");
-    const unavailSuffix = unavailable.length === 1
-      ? `${unavailable[0].symbol} unavailable`
-      : "some balances unavailable";
-    return `${fundedSummary} · ${unavailSuffix}`;
-  }
-  if (funded.length > 0) {
-    const anyUnpriced = funded.some((asset) => !asset.priceAvailable && !prices?.[asset.symbol]);
-    if (anyUnpriced) {
-      return funded
-        .map((asset) => (asset.symbol ? `${formatAmount(asset.amount)} ${asset.symbol}` : formatAmount(asset.amount)))
-        .join(" · ");
-    }
-    return formatMoney(account.usd, displayCurrency, prices);
-  }
-  if (account.amount > 0 && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
-    const primaryAsset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : null;
-    const symbol = (account.network === "Base" && account.symbol === "ELA" && primaryAsset?.symbol)
-      ? primaryAsset.symbol
-      : account.symbol;
-    return symbol
-      ? `${formatAmount(account.amount)} ${symbol}`
-      : formatAmount(account.amount);
-  }
-  if (account.priceAvailable || Object.keys(prices || {}).length > 0) {
-    return formatMoney(account.usd, displayCurrency, prices);
-  }
-  return `${formatAmount(account.amount)} ${account.symbol}`;
+function validPrice(prices, symbol) {
+  const price = prices?.[symbol]?.usd;
+  return Number.isFinite(price) && price > 0 ? price : null;
 }
 
-export function displayCurrencyQuoteFallback(currency, prices) {
-  if (currency === "ela" && !prices?.ELA?.usd) {
-    return "ELA";
+// The hero and the account cards must agree on what constitutes a complete total.
+export function balanceSummary(assets, prices, currency) {
+  const failed = new Set(assets
+    .filter(asset => asset.unavailable || (asset.available && !Number.isFinite(asset.amount)))
+    .map(asset => asset.symbol));
+  if (failed.size) {
+    const label = failed.size === 1 ? [...failed][0] : "balances";
+    return { text: "—", hint: `Couldn’t load ${label}.`, retry: true };
   }
-  if (currency === "btc" && !prices?.BTC?.usd) {
-    return "BTC";
+  if (!assets.length || assets.some(asset => !asset.available)) {
+    return { text: "—", hint: "Loading balances" };
   }
-  return "";
+  const funded = assets.filter(asset => asset.amount > 0);
+  const symbol = currency.toUpperCase();
+  // A confirmed zero or a sum in the requested unit needs no exchange rate.
+  if (funded.every(asset => asset.symbol === symbol)) {
+    const amount = funded.reduce((sum, asset) => sum + asset.amount, 0);
+    return { text: formatCurrency(amount, currency) };
+  }
+  let usd = 0;
+  for (const asset of funded) {
+    const price = validPrice(prices, asset.symbol);
+    if (!price) return { text: "—", hint: "Prices unavailable.", retry: true };
+    usd += asset.amount * price;
+  }
+  if (currency !== "usd" && !validPrice(prices, symbol)) {
+    return { text: "—", hint: `${symbol} price unavailable.`, retry: true };
+  }
+  return { text: formatMoney(usd, currency, prices), converted: true };
+}
+
+export function accountDisplayBalance(account, prices, displayCurrency) {
+  return balanceSummary(account.allAssets ?? account.assets ?? [], prices, displayCurrency).text;
 }
 
 export function formatMoney(usd, currency, prices) {
-  if (!Number.isFinite(usd)) {
-    return "—";
-  }
-  if (currency === "ela") {
-    const price = prices?.ELA?.usd;
-    if (price) {
-      return `${formatAmount(usd / price, 4)} ELA`;
-    }
-  } else if (currency === "btc") {
-    const price = prices?.BTC?.usd;
-    if (price) {
-      return `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}`;
-    }
-  }
+  const rate = currency === "usd" ? 1 : validPrice(prices, currency.toUpperCase());
+  return rate ? formatCurrency(usd / rate, currency) : "—";
+}
+
+function formatCurrency(amount, currency) {
+  if (!Number.isFinite(amount)) return "—";
+  if (currency === "ela") return `${formatAmount(amount, 4)} ELA`;
+  if (currency === "btc") return `₿ ${formatAmount(amount, amount < 0.001 ? 6 : 4)}`;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
-    maximumFractionDigits: usd > 1000 ? 0 : 2,
-  }).format(usd);
+    maximumFractionDigits: amount > 1000 ? 0 : 2,
+  }).format(amount);
 }
 
 export function formatAmount(value, maxFractionDigits = 6) {
@@ -236,10 +211,7 @@ export function delta24h(accounts, prices) {
   let nowTotal = 0;
   let prevTotal = 0;
   for (const account of accounts) {
-    const assets = Array.isArray(account.assets) && account.assets.length > 0
-      ? account.assets
-      : [{ symbol: account.symbol, amount: account.amount }];
-    for (const asset of assets) {
+    for (const asset of account.assets) {
       const price = prices[asset.symbol];
       if (!price || !asset.amount) {
         continue;

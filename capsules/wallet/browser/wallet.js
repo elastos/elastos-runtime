@@ -1,12 +1,12 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261230a";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261230b";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261230a";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261230a";
+} from "./wallet-api.js?v=wallet-20261230b";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-20261230b";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -20,9 +20,8 @@ import {
   cardNetworkLabel,
   chainLabel,
   delta24h,
-  displayCurrencyQuoteFallback,
+  balanceSummary,
   formatAmount,
-  formatMoney,
   isEvmChainNamespace,
   isPasskeyManagedAccount,
   methodForAccount,
@@ -30,14 +29,14 @@ import {
   readText,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261230a";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261230a";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261230a";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261230a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261230a";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261230a";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261230a";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261230a";
+} from "./wallet-format.js?v=wallet-20261230b";
+import { createWalletFlows } from "./wallet-flows.js?v=wallet-20261230b";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261230b";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261230b";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261230b";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261230b";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261230b";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261230b";
 import {
   accountCard,
   assetRow,
@@ -47,7 +46,7 @@ import {
   emptyHero,
   setBusy,
   textNode,
-} from "./wallet-render.js?v=wallet-20261230a";
+} from "./wallet-render.js?v=wallet-20261230b";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -61,6 +60,7 @@ const requestsNode = document.querySelector("#wallet-hero-pending");
 const stateNode = document.querySelector("#wallet-account-state");
 const accountActionsNode = document.querySelector(".wallet-section-actions");
 const balanceStateNode = document.querySelector("#wallet-balance-state");
+const balanceRetryNode = document.querySelector("#wallet-balance-retry");
 const totalBalanceNode = document.querySelector("#wallet-total-balance");
 const deltaNode = document.querySelector("#wallet-delta");
 const deltaValueNode = document.querySelector("#wallet-delta-value");
@@ -102,7 +102,6 @@ let currentApprovalMethods = {};
 // after the person opens it, as in the window presentation.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
-let pricesUnavailable = false;
 let currentRequests = [];
 let selectedAccountId = "";
 let reviewWalletRequestId = readQueryParam("wallet_request");
@@ -316,6 +315,16 @@ function boot() {
     }
   });
   bindPreferenceEvents();
+  balanceRetryNode.addEventListener("click", async () => {
+    balanceRetryNode.disabled = true;
+    try {
+      await refreshWalletMarketState();
+    } catch {
+      showStatus("Couldn’t update balances.", "error");
+    } finally {
+      balanceRetryNode.disabled = false;
+    }
+  });
   document.querySelector("#wallet-activity-open")?.addEventListener("click", openActivityChrome);
   applyRailPresentationChrome();
   window.addEventListener("message", onRuntimeEvents);
@@ -658,7 +667,6 @@ async function refreshWalletMarketState() {
         if (revision !== walletStateRevision) continue;
         currentPrices = prices.prices || {};
         pricesStale = Boolean(prices.stale);
-        pricesUnavailable = Boolean(prices.unavailable);
         currentBalanceRows = balances;
         renderAll();
       } while (walletMarketRefreshQueued);
@@ -737,17 +745,6 @@ function viewAccountForGroup(group) {
   ];
   const fundedAssets = assets.filter((asset) => asset.available && asset.rawValue > 0n);
   const unavailableAssets = assets.filter((asset) => asset.unavailable === true && asset.symbol);
-  const unpricedFundedAssets = fundedAssets.filter((asset) => !asset.priceAvailable);
-  const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
-  const amount = fundedAssets.length === 1 ? fundedAssets[0].amount : 0;
-  const symbol = fundedAssets.length === 1
-    ? fundedAssets[0].symbol
-    : fundedAssets.length > 1
-      ? ""
-      : (assets[0]?.symbol || BALANCE_NETWORKS[primary.chain_namespace]?.symbol || "");
-  const balanceAvailable = assets.some((asset) => asset.available);
-  const priceAvailable = assets.some((asset) => asset.available && asset.priceAvailable)
-    && unpricedFundedAssets.length === 0;
   return {
     ...primary,
     account_id: primary.account_id,
@@ -758,16 +755,7 @@ function viewAccountForGroup(group) {
     network: accountNetworkLabel(group.records),
     method: group.method,
     monogram: METHOD_MONOGRAMS[group.method] || "?",
-    balanceAvailable,
-    priceAvailable,
-    allFundedPriced: unpricedFundedAssets.length === 0,
-    unpricedAssets: unpricedFundedAssets,
-    unavailableAssets,
-    hasUnavailableAssets: unavailableAssets.length > 0,
     allAssets: assets,
-    symbol,
-    amount,
-    usd,
     assets: [...fundedAssets, ...unavailableAssets],
   };
 }
@@ -809,17 +797,14 @@ function tokenAssetsForGroup(records, namespaces) {
     const matching = records.find((item) => item.chain_namespace === ns) || records[0];
     const available = Boolean(row.available);
     const amount = available ? row.amount : 0;
-    const usd = available ? amount * (currentPrices[row.symbol]?.usd || 0) : 0;
     out.push({
       symbol: row.symbol,
       token_address: row.token_address,
       amount,
-      usd,
       rawValue: available ? (row.rawValue || 0n) : 0n,
       available,
       unavailable: row.available === false,
       note: readText(row.note),
-      priceAvailable: Boolean(currentPrices[row.symbol]),
       chain_namespace: ns,
       account_id: matching.account_id,
       network: chainLabel(ns),
@@ -844,15 +829,12 @@ function assetForNamespace(records, namespace) {
     return null;
   }
   const amount = row?.available ? row.amount : 0;
-  const usd = amount * (currentPrices[symbol]?.usd || 0);
   return {
     symbol,
     amount,
-    usd,
     rawValue: row?.rawValue || 0n,
     available: Boolean(row?.available),
     unavailable: Boolean(row && row.available === false),
-    priceAvailable: Boolean(currentPrices[symbol]),
     chain_namespace: namespace,
     account_id: account.account_id,
     network: chainLabel(namespace),
@@ -863,127 +845,27 @@ function balanceKey(namespace, address) {
   return `${readText(namespace)}:${readText(address).toLowerCase()}`;
 }
 
-function fundedAssetsForTotal(accounts) {
-  const out = [];
-  for (const account of accounts) {
-    if (Array.isArray(account.assets) && account.assets.length > 0) {
-      for (const asset of account.assets) {
-        if (asset && asset.available !== false && (asset.rawValue > 0n || asset.amount > 0)) {
-          out.push(asset);
-        }
-      }
-    } else if (account.balanceAvailable && account.amount > 0) {
-      out.push({
-        symbol: account.symbol,
-        amount: account.amount,
-        priceAvailable: account.priceAvailable,
-        rawValue: 1n,
-        available: true,
-      });
-    }
-  }
-  return out;
-}
-
-function formatPerSymbolTotals(fundedAssets) {
-  const totalsBySymbol = new Map();
-  for (const asset of fundedAssets) {
-    const key = readText(asset.symbol);
-    totalsBySymbol.set(key, (totalsBySymbol.get(key) || 0) + Number(asset.amount || 0));
-  }
-  return [...totalsBySymbol.entries()]
-    .map(([symbol, amount]) => (symbol ? `${formatAmount(amount)} ${symbol}` : formatAmount(amount)))
-    .join(" · ");
-}
-
 function renderHero(accounts) {
-  const totalUsd = accounts.reduce((sum, account) => sum + account.usd, 0);
-  const allFunded = fundedAssetsForTotal(accounts);
-  const unavailableBySymbol = new Map();
-  for (const account of accounts) {
-    for (const asset of Array.isArray(account.unavailableAssets) ? account.unavailableAssets : []) {
-      const symbol = readText(asset?.symbol);
-      if (!symbol || unavailableBySymbol.has(symbol)) continue;
-      unavailableBySymbol.set(symbol, {
-        symbol,
-        network: readText(asset?.network) || chainLabel(asset?.chain_namespace),
-      });
+  const masked = getPrivacyMode();
+  const currency = getDisplayCurrency();
+  const summary = accounts.length
+    ? balanceSummary(accounts.flatMap(account => account.allAssets), currentPrices, currency)
+    : { text: "—", hint: "This Home account has no wallet yet." };
+  totalBalanceNode.textContent = masked ? "••••••" : summary.text;
+  const cached = summary.converted && pricesStale;
+  balanceStateNode.textContent = masked ? "" : summary.hint || (cached ? "Using saved prices." : "");
+  balanceStateNode.hidden = !balanceStateNode.textContent;
+  balanceRetryNode.hidden = masked || !summary.retry;
+
+  // The change supplied by the price source is measured in USD.
+  deltaNode.hidden = masked || !summary.converted || cached || currency !== "usd";
+  if (!deltaNode.hidden) {
+    const delta = delta24h(accounts, currentPrices);
+    deltaNode.classList.toggle("is-negative", delta < 0);
+    if (deltaValueNode) {
+      deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
     }
   }
-  const unavailableEntries = [...unavailableBySymbol.values()];
-  const balancesUnavailable = unavailableEntries.length > 0 && currentBalanceRows.length > 0;
-  const unpricedAssets = allFunded.filter((asset) => !asset.priceAvailable && !currentPrices[asset.symbol]);
-  const missingPrices = unpricedAssets.length;
-  const pricedAssets = allFunded.filter((asset) => asset.priceAvailable || Boolean(currentPrices[asset.symbol]));
-  const displayCurrency = getDisplayCurrency();
-  const missingQuoteSymbol = totalUsd > 0 && missingPrices === 0 && !balancesUnavailable
-    ? displayCurrencyQuoteFallback(displayCurrency, currentPrices)
-    : "";
-  if (accounts.length === 0) {
-    totalBalanceNode.textContent = "—";
-    totalBalanceNode.classList.remove("is-loading", "is-warning");
-    balanceStateNode.textContent = "This Home account has no wallet yet.";
-    balanceStateNode.hidden = false;
-    deltaNode.hidden = true;
-    return;
-  }
-  if (getPrivacyMode()) {
-    totalBalanceNode.textContent = "••••••";
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
-  } else if (balancesUnavailable) {
-    totalBalanceNode.textContent = "Unavailable";
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset");
-    totalBalanceNode.classList.add("is-warning");
-  } else if (missingPrices > 0) {
-    const nativeText = formatPerSymbolTotals(allFunded);
-    totalBalanceNode.textContent = nativeText;
-    totalBalanceNode.classList.remove("is-loading", "is-warning");
-    totalBalanceNode.classList.toggle("is-multi-asset", nativeText.length > 10);
-  } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0 && pricesUnavailable) {
-    totalBalanceNode.textContent = "$—,———";
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
-  } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0) {
-    totalBalanceNode.textContent = "$—,———";
-    totalBalanceNode.classList.add("is-loading");
-    totalBalanceNode.classList.remove("is-multi-asset", "is-warning");
-  } else if (totalUsd === 0) {
-    const nativeText = allFunded.length > 0
-      ? formatPerSymbolTotals(allFunded)
-      : formatMoney(totalUsd, displayCurrency, currentPrices);
-    totalBalanceNode.textContent = nativeText;
-    totalBalanceNode.classList.remove("is-loading", "is-warning");
-    totalBalanceNode.classList.toggle("is-multi-asset", allFunded.length > 0 && nativeText.length > 10);
-  } else {
-    totalBalanceNode.textContent = formatMoney(totalUsd, displayCurrency, currentPrices);
-    totalBalanceNode.classList.remove("is-loading", "is-multi-asset", "is-warning");
-  }
-  const delta = delta24h(accounts, currentPrices);
-  deltaNode.hidden = pricedAssets.length === 0 || missingPrices > 0 || balancesUnavailable;
-  deltaNode.classList.toggle("is-negative", delta < 0);
-  if (deltaValueNode) {
-    deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
-  }
-  if (balancesUnavailable) {
-    if (unavailableEntries.length === 1) {
-      const { symbol, network } = unavailableEntries[0];
-      balanceStateNode.textContent = `Reopen Wallet to check ${symbol} on ${network}.`;
-    } else {
-      balanceStateNode.textContent = "Reopen Wallet to check balances again.";
-    }
-  } else if (missingPrices > 0) {
-    balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
-  } else if (missingQuoteSymbol) {
-    balanceStateNode.textContent = `${missingQuoteSymbol} quote unavailable; showing USD.`;
-  } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {
-    balanceStateNode.textContent = "No approved price source configured.";
-  } else if (pricesStale && Object.keys(currentPrices).length > 0) {
-    balanceStateNode.textContent = "Using the latest cached market prices.";
-  } else {
-    balanceStateNode.textContent = "";
-    balanceStateNode.hidden = true;
-    return;
-  }
-  balanceStateNode.hidden = false;
 }
 
 function renderHeroAccount(accounts) {

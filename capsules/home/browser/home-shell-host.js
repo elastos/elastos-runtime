@@ -2456,7 +2456,7 @@ window.addEventListener("message", (event) => {
       && (Object.keys(data.query).length === 0
         || (hasExactMessageKeys(data.query, ["notification_id"])
           && typeof data.query.notification_id === "string"
-          && /^wallet-approval-request:[a-zA-Z0-9._-]{1,128}$/.test(data.query.notification_id)));
+          && /^wallet-approval-request:(?:wallet-request:[a-f0-9]{32}|[a-zA-Z0-9._-]{1,128})$/.test(data.query.notification_id)));
     if (!plainOpen && !notifOpen) return;
   }
   if (["marketplace", "creator"].includes(context.targetId) && target === "inbox"

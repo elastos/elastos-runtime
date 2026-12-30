@@ -320,12 +320,26 @@ html[data-wallet-presentation="rail"] .wallet-hero {
   /* Keep signer controls in place when the market notice appears. */
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(1lh, auto);
+  grid-template-rows: auto minmax(32px, auto);
   row-gap: 6px;
 }
 
-#wallet-balance-state {
-  margin: 0;
+.wallet-balance-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+#wallet-balance-retry {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  padding: 6px 4px;
+  min-height: 32px;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .wallet-hero-face-back {
@@ -694,28 +708,6 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   font-weight: 500;
   letter-spacing: 0;
   line-height: 1;
-}
-
-.wallet-total-value.is-multi-asset {
-  display: flex;
-  align-items: flex-end;
-  font-size: clamp(18px, 4.8vw, 32px);
-  line-height: 1.2;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.wallet-total-value.is-loading {
-  color: var(--ink-mute);
-}
-
-.wallet-total-value.is-warning {
-  display: flex;
-  align-items: center;
-  font-size: clamp(18px, 4.8vw, 24px);
-  line-height: 1.2;
-  color: var(--wallet-warn-ink);
 }
 
 .wallet-chip.is-unavailable {
@@ -2354,11 +2346,6 @@ textarea {
   align-items: center;
   justify-content: center;
   text-align: center;
-}
-
-.wallet-page #wallet-total-balance.is-warning {
-  font-size: 20px;
-  letter-spacing: 0;
 }
 
 .wallet-page .wallet-hero-balance .eyebrow {

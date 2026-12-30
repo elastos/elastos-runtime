@@ -11,11 +11,15 @@ import {
 } from "./shell-popovers.js?v=home-20261101d";
 import { yieldSetupSheetIfOverlay } from "./shell-setup-sheet.js?v=home-20261101d";
 import {
+  browserWindowEntries,
+  focusWindow,
+  sortWindowEntriesByZOrder,
   iframeAllowForLaunch,
   iframeSandboxForLaunch,
   launchHomeTarget,
   openTarget,
 } from "./shell-windows.js?v=home-20261101d";
+import { windowVisibleOnActiveSpace } from "./shell-stages.js?v=home-20261101d";
 import { playUiSound } from "./shell-sounds.js?v=home-20261101d";
 
 /* Inbox rail: right-hand slide-over hosting the Inbox capsule with
@@ -41,6 +45,9 @@ let hideEndHandler = null;
 let pendingRestoreFocus = true;
 let frameReady = false;
 let registered = false;
+const viewerApprovals = new WeakMap();
+let review = null;
+let railOpenedAt = 0;
 
 export function bindInboxRail() {
   if (rail) {
@@ -125,6 +132,7 @@ export function showInboxRail() {
     document.activeElement && document.activeElement !== document.body
       ? document.activeElement
       : null;
+  railOpenedAt = performance.timeOrigin + performance.now();
   rail.hidden = false;
   rail.inert = false;
   rail.setAttribute("aria-hidden", "false");
@@ -154,6 +162,7 @@ export function hideInboxRail({ restoreFocus = true, animate = true } = {}) {
     pendingRestoreFocus = pendingRestoreFocus && restoreFocus;
     return;
   }
+  review = null;
   pendingRestoreFocus = restoreFocus;
   const reduceMotion = Boolean(
     window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
@@ -259,8 +268,54 @@ function postInboxRefresh() {
   }
 }
 
+// The bell has no launch query. Match the exact pending viewer request, never
+// the Inbox count, notification copy or a general Wallet refresh.
+function handleViewerReview(source, message) {
+  const entries = browserWindowEntries();
+  const frameFor = entry => entry?.node.querySelector(".window-frame");
+  const isViewer = entry => entry?.targetId === "elacity-player" || entry?.targetId === "elacity-reader";
+  if (message.type === "viewer:approval-pending") {
+    const viewer = entries.find(entry => isViewer(entry) && frameFor(entry)?.contentWindow === source);
+    if (!viewer) return;
+    const host = frameFor(viewer);
+    if (!/^wallet-request:[a-f0-9]{32}$/.test(message.requestId)) {
+      viewerApprovals.delete(host);
+      return;
+    }
+    viewerApprovals.set(host, { requestId: message.requestId, expiresAt: message.expiresAt, src: host.src });
+    return;
+  }
+
+  const active = shellState.windows.get(shellState.activeWindowId);
+  const inRail = inboxRailOpen() && !hideAnimating && source === frame?.contentWindow;
+  if (!inRail && (inboxRailOpen() || active?.targetId !== "inbox" || frameFor(active)?.contentWindow !== source)) return;
+  const visible = entries.filter(entry => !entry.node.classList.contains("hidden") && windowVisibleOnActiveSpace(entry));
+  const viewer = inRail ? active : sortWindowEntriesByZOrder(visible).find(entry => entry !== active);
+  if (!isViewer(viewer) || !visible.includes(viewer)) return;
+  const host = frameFor(viewer);
+  const pending = viewerApprovals.get(host);
+  if (!pending?.requestId || pending.requestId !== message.requestId || pending.src !== host.src ||
+      (pending.expiresAt && pending.expiresAt <= Date.now() / 1000)) return;
+  if (message.phase === "start") {
+    // The message can arrive after the user has already closed and reopened Inbox.
+    if (inRail && !(message.at >= railOpenedAt)) return;
+    review = { source, pending };
+    return;
+  }
+  if (message.phase !== "done" || review?.source !== source || review.pending !== pending) return;
+  review = null;
+  viewerApprovals.delete(host);
+  if (inRail) hideInboxRail({ restoreFocus: false, animate: false });
+  else focusWindow(viewer.id);
+  host.focus({ preventScroll: true });
+}
+
 function onInboxChromeMessage(event) {
   if (event.origin !== "null") {
+    return;
+  }
+  if (event.source && (event.data?.type === "viewer:approval-pending" || event.data?.type === "inbox:wallet-review")) {
+    handleViewerReview(event.source, event.data);
     return;
   }
   if (!frame?.contentWindow || event.source !== frame.contentWindow) {

@@ -164,6 +164,13 @@
       }
     }
 
+    function notifyWalletReview(requestId, phase) {
+      if (!state.homeToken || window.parent === window.top || !/^wallet-request:[a-f0-9]{32}$/.test(requestId)) return;
+      window.parent.postMessage({
+        type: "inbox:wallet-review", requestId, phase, at: performance.timeOrigin + performance.now(),
+      }, "*");
+    }
+
     function notifyRailChrome() {
       if (presentation !== "rail" || window.parent === window) {
         return;
@@ -1365,9 +1372,12 @@
     async function runAction(actionId) {
       setButtonsDisabled(true);
       try {
+        const rejectId = actionId.startsWith("wallet-reject-request:") && actionId.slice("wallet-reject-request:".length);
+        if (rejectId) notifyWalletReview(rejectId, "start");
         const outcome = await inboxAction(actionId);
-        if (actionId.startsWith("wallet-reject-request:")) {
-          const id = "wallet-approval-request:" + actionId.slice("wallet-reject-request:".length);
+        if (rejectId) {
+          notifyWalletReview(rejectId, "done");
+          const id = "wallet-approval-request:" + rejectId;
           const entry = state.entries.find(e => e.id === id);
           if (entry) {
             const message = outcome.message?.startsWith("Request dismissed.")
@@ -1406,6 +1416,7 @@
       button.disabled = true;
       setStatus("Confirm with your passkey to sign.");
       try {
+        notifyWalletReview(requestId, "start");
         const stepUpToken = await requestPasskeyStepUp("wallet.approve", {
           request_id: requestId,
           reason: "Approved in Inbox",
@@ -1413,6 +1424,7 @@
         await inboxAction("wallet-approve-request:" + requestId, {
           step_up_token: stepUpToken,
         });
+        notifyWalletReview(requestId, "done");
         setStatus("Request signed.");
         await loadInbox();
         notifyHome();

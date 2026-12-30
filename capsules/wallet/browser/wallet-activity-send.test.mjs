@@ -163,107 +163,33 @@ test("resolveSendOutcome requires send_outcome or receipt before reporting submi
   assert.equal(resolveSendOutcome({ transaction_hash: hash, receipt: { receipt: { status: "0x0" } } }, hash), "reverted");
 });
 
-test("accountDisplayBalance never shows partial USD or mixes symbols across EVM chains", async () => {
+test("Wallet shows a single total only when all balances and required prices are known", async () => {
   const { accountDisplayBalance } = await import("./wallet-format.js");
-  const partial = {
-    balanceAvailable: true,
-    priceAvailable: false,
-    usd: 3,
-    symbol: "",
-    amount: 0,
-    assets: [
-      { symbol: "ELA", amount: 1.5, rawValue: 15n * 10n ** 17n, available: true, priceAvailable: true, usd: 3 },
-      { symbol: "ETH", amount: 9.997858, rawValue: 9997858n * 10n ** 12n, available: true, priceAvailable: false, usd: 0 },
-    ],
-  };
-  assert.equal(accountDisplayBalance(partial, { ELA: { usd: 2 } }, "usd"), "1.5 ELA · 9.997858 ETH");
+  const ela = { symbol: "ELA", amount: 1.5, available: true };
+  const eth = { symbol: "ETH", amount: 0.5, available: true };
+  const prices = { ELA: { usd: 2 }, ETH: { usd: 3000 }, BTC: { usd: 30000 } };
+  const total = (allAssets, quotes = prices, currency = "usd") =>
+    accountDisplayBalance({ allAssets }, quotes, currency);
 
-  const ethOnly = {
-    balanceAvailable: true,
-    priceAvailable: false,
-    usd: 0,
-    symbol: "ETH",
-    amount: 0.5,
-    assets: [
-      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: false, usd: 0 },
-    ],
-  };
-  assert.equal(accountDisplayBalance(ethOnly, {}, "usd"), "0.5 ETH");
-
-  const allPriced = {
-    balanceAvailable: true,
-    priceAvailable: true,
-    usd: 1503,
-    symbol: "",
-    amount: 0,
-    assets: [
-      { symbol: "ELA", amount: 1.5, rawValue: 15n * 10n ** 17n, available: true, priceAvailable: true, usd: 3 },
-      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
-    ],
-  };
-  assert.equal(accountDisplayBalance(allPriced, { ELA: { usd: 2 }, ETH: { usd: 3000 } }, "usd"), "$1,503");
-
-  const escUnavailable = {
-    balanceAvailable: true,
-    priceAvailable: true,
-    hasUnavailableAssets: true,
-    usd: 1525,
-    symbol: "",
-    amount: 0,
-    unavailableAssets: [{ symbol: "ELA", network: "Elastos Smart Chain", available: false, unavailable: true }],
-    assets: [
-      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
-      { symbol: "USDC", amount: 25, rawValue: 25n * 10n ** 6n, available: true, priceAvailable: true, usd: 25 },
-      { symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true, network: "Elastos Smart Chain" },
-    ],
-  };
-  assert.equal(
-    accountDisplayBalance(escUnavailable, { ETH: { usd: 3000 }, USDC: { usd: 1 } }, "usd"),
-    "0.5 ETH · 25 USDC · ELA unavailable",
-  );
-
-  const usdcUnavailable = {
-    balanceAvailable: true,
-    priceAvailable: true,
-    hasUnavailableAssets: true,
-    usd: 1500,
-    symbol: "",
-    amount: 0,
-    unavailableAssets: [{ symbol: "USDC", network: "Base", available: false, unavailable: true }],
-    assets: [
-      { symbol: "ETH", amount: 0.5, rawValue: 5n * 10n ** 17n, available: true, priceAvailable: true, usd: 1500 },
-      { symbol: "USDC", amount: 0, rawValue: 0n, available: false, unavailable: true, network: "Base" },
-    ],
-  };
-  assert.equal(
-    accountDisplayBalance(usdcUnavailable, { ETH: { usd: 3000 } }, "usd"),
-    "0.5 ETH · USDC unavailable",
-  );
-
-  const noneLoaded = {
-    balanceAvailable: false,
-    priceAvailable: false,
-    hasUnavailableAssets: true,
-    usd: 0,
-    symbol: "ELA",
-    amount: 0,
-    unavailableAssets: [{ symbol: "ELA", network: "Elastos Smart Chain", available: false, unavailable: true }],
-    assets: [{ symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true }],
-  };
-  assert.equal(accountDisplayBalance(noneLoaded, {}, "usd"), "ELA unavailable");
-
-  const multiNoneLoaded = {
-    ...noneLoaded,
-    unavailableAssets: [
-      { symbol: "ELA", available: false, unavailable: true },
-      { symbol: "USDC", available: false, unavailable: true },
-    ],
-    assets: [
-      { symbol: "ELA", amount: 0, rawValue: 0n, available: false, unavailable: true },
-      { symbol: "USDC", amount: 0, rawValue: 0n, available: false, unavailable: true },
-    ],
-  };
-  assert.equal(accountDisplayBalance(multiNoneLoaded, {}, "usd"), "Unavailable");
+  const partial = { balanceAvailable: true, assets: [ela, eth], allAssets: [ela, eth] };
+  assert.equal(accountDisplayBalance(partial, { ELA: prices.ELA }, "usd"), "—");
+  assert.equal(total([ela, eth]), "$1,503");
+  assert.equal(total([ela, eth], prices, "ela"), "751.5 ELA");
+  assert.equal(total([ela, eth], prices, "btc"), "₿ 0.0501");
+  assert.equal(total([ela, ela], {}, "ela"), "3 ELA");
+  assert.equal(total([{ ...eth, amount: 0 }], {}), "$0.00");
+  assert.equal(total([{ ...eth, amount: 0 }], {}, "btc"), "₿ 0");
+  assert.equal(total([], {}), "—");
+  assert.equal(total([{ ...eth, amount: NaN }]), "—");
+  assert.equal(total([ela, { ...eth, amount: 0 }], { ELA: prices.ELA }), "$3.00");
+  assert.equal(total([eth, { ...ela, available: false }]), "—");
+  assert.equal(total([eth, { ...ela, available: false, unavailable: true }]), "—");
+  assert.equal(total([ela, { symbol: "USDC", unavailable: true }]), "—");
+  assert.equal(total([ela], { ELA: prices.ELA }, "btc"), "—");
+  for (const usd of [undefined, 0, -1, Infinity, NaN]) {
+    assert.equal(total([ela, eth], { ELA: prices.ELA, ETH: { usd } }), "—");
+    assert.equal(total([eth], { ...prices, BTC: { usd } }, "btc"), "—");
+  }
 });
 
 test("activityTitle names confirmed product operations while preserving generic send label", () => {

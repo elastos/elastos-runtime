@@ -137,7 +137,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     // index's own Buy or Open answer. Explore shows these; My listings
     // never does.
     catalog: [],
-    catalogLoading: false,
+    // First page in flight, so a channel can supersede a filtered Feed read.
+    catalogLoading: "",
     catalogLoaded: false,
     // When the last market read finished (ms), for CATALOG_STALE_MS.
     catalogReadAt: 0,
@@ -1013,7 +1014,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     cancelCatalogSearchScan();
     const read = ++catalogReadSeq;
     const current = () => read === catalogReadSeq;
-    state.catalogLoading = true;
+    state.catalogLoading = catalogItemsUrl(0);
     state.catalogFailed = false;
     // A next page of the order or kind left behind is no longer wanted.
     state.catalogLoadingMore = false;
@@ -1036,7 +1037,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // an outside service as fast as the page can draw.
       if (current()) {
         state.catalogLoaded = true;
-        state.catalogLoading = false;
+        state.catalogLoading = "";
         state.catalogReadAt = Date.now();
         if (state.search && catalogShelf() && state.catalogNextOffset !== null) {
           scheduleCatalogSearchScan();
@@ -1069,7 +1070,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // person's move, never from a paint: a market that cannot be read must not
   // be asked once per frame.
   function refreshCatalogForView() {
-    if (catalogShelf() && !state.catalogLoading && state.catalogQuery !== catalogItemsUrl(0)) {
+    const channel = state.mediaTab === "shops" && state.selectedShop && state.catalogReady && !state.catalogNeedsApproval;
+    if ((catalogShelf() || channel) && (state.catalogLoading || state.catalogQuery) !== catalogItemsUrl(0)) {
       loadCatalogItems().then(render);
     }
   }
@@ -2971,7 +2973,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function renderChannelDetail(shop) {
     const itemLabel = shop.itemsCount === 1 ? "1 item" : `${shop.itemsCount} items`;
-    const items = channelItemsFor(shop.address);
+    const loading = state.catalogLoading && state.catalogQuery !== catalogItemsUrl(0);
+    const items = loading ? [] : channelItemsFor(shop.address);
+    const more = !loading && state.catalogReady && !state.catalogNeedsApproval && items.length < shop.itemsCount
+      ? catalogMoreMarkup() : "";
     const categories = shop.categories
       .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
       .join("");
@@ -2992,9 +2997,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           </div>
           ${shopActionMarkup(shop, formatMoney)}
         </div>
-        ${items.length
-          ? `<div class="grid videos">${items.map(renderMediaCard).join("")}</div>`
-          : emptyState("No items loaded for this channel yet", "Open the Feed tab to browse newly published items.", icons.media)}
+        ${loading || items.length
+          ? `<div class="grid videos">${loading ? skeletonCards("wide", 3) : items.map(renderMediaCard).join("")}</div>`
+          : more ? "" : emptyState("No items loaded for this channel yet", "Open the Feed tab to browse newly published items.", icons.media)}
+        ${more}
       </section>
     `;
     bindAppActions(els.storeSections);
@@ -3380,7 +3386,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="store-catalog-approval" aria-labelledby="catalog-approval-title">
           <h2 id="catalog-approval-title" class="store-catalog-approval-title">Allow Elacity Marketplace catalog access</h2>
           <p class="store-catalog-approval-copy">
-            Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
+            To see listings from other Homes, review “Marketplace requests the channel list” in Inbox.
           </p>
           <div class="store-empty-actions">
             <button type="button" class="btn btn-primary" data-action="open-inbox" data-inbox-request="catalog">Open Inbox</button>
@@ -3861,10 +3867,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // The last copy can sell while its purchase is still settling. Keep the
   // controls for that purchase. A decline supersedes an older shelf read.
   function cardActions(listing, state, size = "", overflow = false) {
-    // A catalog card's controls come from the catalog and this page's own
-    // clicks alone: sold out or unpriced, the Buy workflow says so on click.
+    // A sold-out card can still open Details to check for new offers.
     if (listing.catalogOnly) {
-      return `${catalogCardMenu(listing, size)}${catalogActionButton(listing, size)}`;
+      const soldOut = state === "soldout";
+      return `${catalogCardMenu(listing, size, soldOut)}${catalogActionButton(listing, size, soldOut)}`;
     }
     if (listing.accessState === "available") {
       const pending = pendingMediaBuys.get(listing.mintId);
@@ -3915,10 +3921,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // A catalog card's "More actions": what this person may do besides its
   // main control. Left out when there is nothing to offer.
-  function catalogCardMenu(listing, size) {
+  function catalogCardMenu(listing, size, soldOut) {
     const override = cardOverrides.get(listing);
     const item = `data-ledger="${escapeAttr(listing.ledger)}" data-token="${escapeAttr(listing.tokenId)}"`;
     const actions = catalogSecondaryActions({
+      soldOut,
       action: effectiveCardAction(listing, override),
       override,
       compatibility: listing.playbackCompatibility,
@@ -4288,10 +4295,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // A catalog item's main control: the chain's own key, never a mint, and
   // never an account. Its state is the catalog's answer, unless a click on
   // this card learned otherwise; every check runs after the click.
-  function catalogActionButton(listing, size) {
+  function catalogActionButton(listing, size, soldOut = false) {
     const key = catalogLedgerKey(listing);
     const override = cardOverrides.get(listing);
     return catalogCardControl(listing, {
+      soldOut,
       size,
       override,
       action: effectiveCardAction(listing, override),
@@ -6910,6 +6918,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "open-channel") {
           state.selectedShop = String(target.dataset.shop || "");
+          refreshCatalogForView();
           renderSections();
         }
         if (action === "all-channels") {

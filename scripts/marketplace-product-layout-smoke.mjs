@@ -2794,6 +2794,8 @@ async function runCatalogApprovalInboxScenario(browser, port) {
     await frame.locator(".store-catalog-approval").waitFor({ timeout: 15000 });
     const text = (await frame.locator("#store-sections").innerText()).replace(/\s+/g, " ");
     assert(reads > 0, "Catalog approval scenario must read the catalog");
+    assert(text.includes("listings from other Homes") && text.includes("“Marketplace requests the channel list”"),
+      "The Feed should name the exact Inbox request that enables discovery", text);
     assert(!/No items in the catalog yet/i.test(text),
       "Feed must not claim the catalog is empty while approval is pending", text);
     const before = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
@@ -2855,6 +2857,52 @@ async function runUnsellableCatalogCardScenario(browser, port) {
   }
 }
 
+async function runChannelStockScenario(browser, port, state, requestLog) {
+  const token = "marketplace-channel-stock-token";
+  const start = requestLog.length;
+  const [owned, available] = state[marketCardOpenToken].catalogItems;
+  const sold = { ...available, tokenId: "0x6", item: { ...available.item, token_id: "0x6" }, quantity: 0, offers: [] };
+  state[token] = {
+    mediaListings: [],
+    refreshedListing: marketListingFixture({ item: { ...sold.item, operative: marketListingOperative } }),
+    catalogPageSize: 2,
+    catalogItems: [{ ...owned, quantity: 0, offers: [] }, sold, available],
+    channels: [{ address: owned.ledger, name: "Studio", itemsCount: 3, state: "none", categories: ["video"], plans: [] }],
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    const cards = frame.locator("article.pc2-card");
+    const soldCard = frame.locator(`[data-id="${sold.ledger}:${sold.tokenId}"]`);
+    await soldCard.getByText("Sold out", { exact: true }).first().waitFor();
+    assert(await soldCard.locator('[data-action="buy-listing"]').count() === 0
+      && await soldCard.locator('[data-action="view-offers"]').count() === 2,
+      "A sold-out card and its menu should offer Details without promising a purchase");
+    await frame.locator(`[data-id="${firstLoadMarketItemId}"] .card-actions > [data-action="open-catalog-item"]`).waitFor();
+    await frame.locator('.chip[data-filter="images"]').click();
+    await cards.first().waitFor({ state: "detached" });
+    await frame.locator('[data-media-tab="shops"]').click();
+    await frame.locator('[data-action="open-channel"]').first().click();
+    await frame.locator(".channel-detail").waitFor();
+    await cards.nth(1).waitFor({ timeout: 5000 });
+    await frame.locator('.channel-detail [data-action="explore-load-more"]').click();
+    await cards.nth(2).waitFor({ timeout: 5000 });
+    assert(await cards.count() === 3 && await cards.locator('.card-actions > [data-action="buy-listing"]').count() === 1,
+      "A channel should show its own items across pages regardless of the last Feed filter");
+    await soldCard.locator('.card-actions > [data-action="view-offers"]').click();
+    await frame.locator('#detail-modal [data-action="buy-offer"]').first().waitFor({ timeout: 5000 });
+    const requests = requestLog.slice(start).filter((entry) => entry.token === token);
+    assert(requests.filter((entry) => entry.path === "/api/apps/marketplace/listing").length === 1
+      && !requests.some((entry) => entry.path === "/api/provider/object/buy_offer"),
+      "Details should show newly available offers without starting a purchase");
+  } finally {
+    await page.close();
+    delete state[token];
+  }
+}
+
 async function run() {
   const { notFoundPaths, requestLog, server, state } = startServer();
   const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
@@ -2883,6 +2931,7 @@ async function run() {
     await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCatalogCardScenario(browser, port, state, requestLog);
+    await runChannelStockScenario(browser, port, state, requestLog);
     await runUnknownCompatibilityScenario(browser, port, state, requestLog);
     await runCatalogApprovalInboxScenario(browser, port);
     await runUnsellableCatalogCardScenario(browser, port);
