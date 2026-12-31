@@ -351,7 +351,8 @@ async function handleApi(req, res, url) {
     });
     return true;
   }
-  if (connectReturn && url.pathname === '/api/provider/chain/balance') {
+  if (req.method === "POST" && url.pathname === "/api/provider/chain/balance") {
+    if (!requireToken(req, walletToken, res)) return true;
     const input = await readBody(req);
     state.balanceReads.push({address:input.address,network:input.network});
     const value = {status:'ok',data:{balance_hex:state.balanceHex}};
@@ -1306,6 +1307,11 @@ try {
         const frames = await Promise.all([page.mainFrame(),homeGui,wallet].map(frame=>frame.evaluate(()=>({hints:window.fixtureAccountHints,label:document.querySelector("#wallet-account-state")?.textContent,status:document.querySelector("#wallet-status")?.textContent}))));
         throw new Error("Account refresh failed: "+JSON.stringify({readsBefore:readsBeforeSibling,readsAfter:state.walletSummaryReads,frames}),{cause});
       }
+      // The account label appears before the balance response. Finish that
+      // refresh before removing the only linked account.
+      await wallet.locator("#wallet-assets .wallet-asset-values b")
+        .filter({ hasText: /^0 ETH$/ })
+        .waitFor({ state: "attached", timeout: 4000 });
       state.walletAccounts = [];
       await notify();
       await wallet.waitForFunction(() => document.querySelector("#wallet-account-state")?.textContent.trim() === "0 addresses", null, {timeout:4000});
