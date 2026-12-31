@@ -3088,7 +3088,7 @@ class InstalledJourneyTests(unittest.TestCase):
                     "capacity_bytes": 100 * 1024 ** 3, "available_bytes": available},
                     "process_rows": lambda: {},
                     "cleanup_runtime": cleanup or (lambda *_, **__: {"status": "passed", "before": {}, "after": {}}),
-                    "start_holder": self.holder, "FiniteRuntime": self.finite}):
+                    "start_holder": self.holder, "FiniteRuntime": self.finite, "run_home_browser": node}):
             try:
                 with journey["message_termination"]():
                     journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
@@ -3311,7 +3311,7 @@ class InstalledJourneyTests(unittest.TestCase):
                         mock.patch("urllib.request.urlopen", return_value=response), \
                         mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
                             "capacity_bytes": 100 * 1024 ** 3, "available_bytes": 20 * 1024 ** 3},
-                            "process_rows": lambda: {},
+                            "process_rows": lambda: {}, "run_home_browser": node_journey,
                             "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {"llama_server": 1 if appeared == "engine_process" else 0}, "after": {"llama_server": 0}}}):
                     if appeared:
                         with self.assertRaises((AssertionError, RuntimeError, subprocess.CalledProcessError)):

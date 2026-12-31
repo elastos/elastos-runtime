@@ -1560,6 +1560,32 @@ class RepairRuntime:
                 "admitted_weights_sha256": expected_sha, "retained_prefix_matches_admitted": True}
 
 
+def run_home_browser(command, env, finite=None):
+    # Only this owner stops the browser driver. An outer group cancellation
+    # must leave the driver's asynchronous browser.close() time to finish.
+    owner = None
+    try:
+        with message_termination(defer=True):
+            owner = subprocess.Popen(command, env=env, start_new_session=True)
+            if finite:
+                finite.outside.append(owner.pid)
+        if finite:
+            deadline = time.monotonic() + 1500
+            while owner.poll() is None and time.monotonic() < deadline and not finite.error:
+                time.sleep(.1)
+            if owner.poll() != 0 or finite.error:
+                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure))
+        elif owner.wait():
+            raise subprocess.CalledProcessError(owner.returncode, command)
+    finally:
+        with message_termination(defer=True):
+            if owner is not None:
+                if owner.poll() is None:
+                    stop_journey_groups([owner], 5)
+                if finite:
+                    finite.outside.remove(owner.pid)
+
+
 def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=False):
     if (evidence / "home-journey.json").exists() or (evidence / "home-journey.json").is_symlink():
         raise RuntimeError("installed journey requires fresh UI evidence")
@@ -1665,30 +1691,11 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             observer = TIMING["ModelTimingObserver"](child, data, started)
             try:
                 with observer:
-                    if finite:
-                        browser_owner = subprocess.Popen(command, env=environment)
-                        finite.outside.append(browser_owner.pid)
-                        try:
-                            deadline = time.monotonic() + 1500
-                            while browser_owner.poll() is None and time.monotonic() < deadline and not finite.error:
-                                time.sleep(.1)
-                            if browser_owner.poll() != 0 or finite.error:
-                                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure))
-                        finally:
-                            if browser_owner.poll() is None:
-                                browser_owner.terminate()
-                                try:
-                                    browser_owner.wait(timeout=5)
-                                except subprocess.TimeoutExpired:
-                                    browser_owner.kill()
-                                    browser_owner.wait(timeout=5)
-                            finite.outside.remove(browser_owner.pid)
-                    else:
-                        subprocess.run(command, env=environment, check=True)
+                    run_home_browser(command, env=environment, finite=finite)
             finally:
                 record["model_timing"] = observer.receipt()
         else:
-            subprocess.run([*command, "--home-only"], env=environment, check=True)
+            run_home_browser([*command, "--home-only"], env=environment)
         ui = json.loads((evidence / "home-journey.json").read_text())
         record["results"].update(ui["results"])
         if repair:
@@ -2451,12 +2458,13 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         record["failure"] = observer_failure("two_home_messages", error, [str(root), str(home_build.home), str(node_build.home)])
         raise
     finally:
-        record["process_cleanup"] = cleanup
-        try:
-            finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)
-        finally:
-            if topology:
-                topology.close()
+        with message_termination(defer=True):
+            record["process_cleanup"] = cleanup
+            try:
+                finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)
+            finally:
+                if topology:
+                    topology.close()
 
 
 def repeat(home, data, evidence, count):
@@ -2652,7 +2660,8 @@ def two_home_message_matrix(arguments, platform=sys.platform):
             (args.evidence_dir / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
     finally:
         # The shared removal guard checks parent links and live fixture processes.
-        journey["remove_message_fixture"](work)
+        with message_termination(defer=True):
+            journey["remove_message_fixture"](work)
 
 
 @message_termination()

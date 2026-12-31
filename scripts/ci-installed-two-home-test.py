@@ -21,6 +21,72 @@ JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
 class TwoHomeReceiptTests(unittest.TestCase):
+    def test_browser_failure_and_memory_limit_remain_decisive(self):
+        run = JOURNEY['run_home_browser']
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            run([sys.executable, '-c', 'raise SystemExit(7)'], env=None)
+        self.assertEqual(failure.exception.returncode, 7)
+        finite = mock.Mock(outside=[], error=True, failure=None)
+        with self.assertRaisesRegex(RuntimeError, 'finite installed UI journey failed'):
+            run([sys.executable, '-c', 'import time; time.sleep(10)'], env=None, finite=finite)
+        self.assertEqual(finite.outside, [])
+
+    def test_group_cancellation_allows_one_browser_shutdown(self):
+        # Like the UI driver, this owner needs time to close its browser
+        # and listens for TERM only once. A second TERM loses the receipt.
+        owner = """import os, signal, time
+from pathlib import Path
+def stop(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    time.sleep(.15)
+    Path('closed').touch()
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, stop)
+Path('ready').write_text(str(os.getpid()))
+time.sleep(8)
+"""
+        driver = """import runpy, sys
+from types import SimpleNamespace
+journey = runpy.run_path(sys.argv[1])
+finite = SimpleNamespace(outside=[], error=None) if sys.argv[2] == 'finite' else None
+with journey['message_termination']():
+    journey['run_home_browser']([sys.executable, 'owner.py'], env=None, finite=finite)
+"""
+        for mode in ('repair', 'finite'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root/'owner.py').write_text(owner)
+                with subprocess.Popen([sys.executable, '-c', driver, str(ROOT/'scripts/ci-installed-journeys.py'), mode],
+                                      cwd=root, start_new_session=True, stderr=subprocess.PIPE) as parent:
+                    until = time.monotonic() + 5
+                    while not (root/'ready').exists() and parent.poll() is None and time.monotonic() < until:
+                        time.sleep(.02)
+                    if parent.poll() is None:
+                        os.killpg(parent.pid, signal.SIGTERM)
+                    _, error = parent.communicate(timeout=5)
+                    self.assertNotEqual(parent.returncode, 0)
+                    self.assertIn(b'MessageTermination', error)
+                    self.assertTrue((root/'closed').is_file())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int((root/'ready').read_text()), 0)
+
+    def test_message_cleanup_finishes_before_propagating_cancellation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, root, evidence = (Path(temporary).resolve()/name for name in ('home', 'fixture', 'evidence'))
+            (home/'data').mkdir(parents=True)
+            build = JOURNEY['InstalledBuild']('home', home, home/'data', home, self.identity())
+            finish = JOURNEY['finish_message_fixture']
+            def cancel_during_cleanup(*args):
+                signal.raise_signal(signal.SIGTERM)
+                finish(*args)
+            with mock.patch.dict(finish.__globals__, {
+                    'fresh_fixture':mock.Mock(side_effect=RuntimeError('staging failed')),
+                    'require_disk_space':lambda *_: {}, 'finish_message_fixture':cancel_during_cleanup}):
+                with self.assertRaises(JOURNEY['MessageTermination']):
+                    JOURNEY['two_home_messages'](build, evidence, fixture_root=root)
+            self.assertFalse(root.exists())
+            self.assertTrue(json.loads((evidence/'installed-journeys.json').read_text())['fixture_removed'])
+
     def test_cleanup_reserves_time_for_both_owners_and_the_outer_matrix(self):
         workers = [mock.Mock(pid=pid) for pid in (31, 32)]
         for child in workers:
