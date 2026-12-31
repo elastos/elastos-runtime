@@ -467,7 +467,7 @@ class FiniteRuntime:
 
     def command(self, *args):
         result = subprocess.run(["sudo", "-n", *args], check=True, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40, start_new_session=True)
         if len(result.stdout) > 65536:
             raise RuntimeError("finite journey service observation exceeds its bound")
         return result.stdout
@@ -1157,7 +1157,10 @@ def engine_receipt(data):
 
 
 def process_rows():
-    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+    # The owner defers group TERM during cleanup. Its bounded census and
+    # service commands also need to survive that signal to verify ownership.
+    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True,
+                                     timeout=5, start_new_session=True)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)

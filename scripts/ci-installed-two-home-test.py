@@ -21,6 +21,50 @@ JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
 class TwoHomeReceiptTests(unittest.TestCase):
+    def test_group_cancellation_during_census_still_stops_the_detached_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root/'bin').mkdir()
+            (root/'bin/elastos').symlink_to('/bin/sleep')
+            # Hold the first census open until its owner's group gets TERM.
+            ps = root/'ps'
+            ps.write_text('''#!/bin/sh
+if [ ! -f ready ]; then
+    touch ready
+    while [ ! -f resume ]; do sleep .02; done
+fi
+exec /bin/ps "$@"
+''')
+            ps.chmod(0o700)
+            driver = """import os, runpy, signal, subprocess, sys
+from pathlib import Path
+j = runpy.run_path(sys.argv[1])
+data = Path.cwd()
+child = subprocess.Popen([str(data/'bin/elastos'), '4'], start_new_session=True)
+try:
+    with j['message_termination'](defer=True):
+        result = j['cleanup_runtime'](child, data)
+except j['MessageTermination']:
+    assert result['status'] == 'passed' and child.returncode == -signal.SIGTERM
+else:
+    raise AssertionError('cancellation lost')
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+"""
+            with subprocess.Popen([sys.executable, '-c', driver, str(ROOT/'scripts/ci-installed-journeys.py')],
+                                  cwd=root, env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ['PATH']),
+                                  start_new_session=True, stderr=subprocess.PIPE) as parent:
+                until = time.monotonic() + 5
+                while not (root/'ready').exists() and parent.poll() is None and time.monotonic() < until:
+                    time.sleep(.02)
+                self.assertTrue((root/'ready').exists())
+                os.killpg(parent.pid, signal.SIGTERM)
+                (root/'resume').touch()
+                _, error = parent.communicate(timeout=8)
+                self.assertEqual(parent.returncode, 0, error)
+
     def test_browser_failure_and_memory_limit_remain_decisive(self):
         run = JOURNEY['run_home_browser']
         with self.assertRaises(subprocess.CalledProcessError) as failure:
