@@ -103,6 +103,21 @@ class RuntimeCustodyBoundaryTest(unittest.TestCase):
             )
             self.assertEqual(checker.scan(root), [])
 
+    def test_rejects_policy_downgrade_and_ungated_public_cat_in_prod(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pub = root / "elastos/crates/elastos-server/src/publish.rs"
+            pub.parent.mkdir(parents=True)
+            pub.write_text("pub fn bad() { let _ = sign_pool_mint_share_with_policy(); }\n")
+            folder = root / "elastos/crates/elastos-server/src/folder.rs"
+            folder.write_text("pub fn bad() { let _ = PublicIpfsOp::Cat { }; }\n")
+            allowed = root / "elastos/crates/elastos-server/src/public_ipfs_store.rs"
+            allowed.write_text("pub fn ok() { let _ = PublicIpfsOp::Cat { }; }\n")
+            hits = checker.scan(root)
+            self.assertEqual(len(hits), 2, hits)
+            self.assertIn("folder.rs:1:", hits[0])
+            self.assertIn("publish.rs:1:", hits[1])
+
 
 if __name__ == "__main__":
     unittest.main()

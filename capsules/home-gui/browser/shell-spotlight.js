@@ -4,7 +4,7 @@ import {
   allVisibleTargets,
   desktopObjects,
 } from "./shell-core.js?v=home-20261101d";
-import { openFileObject } from "./shell-surface.js?v=home-20261101d";
+import { openFileObject } from "./shell-surface.js?v=home-20261226a";
 import {
   openTarget,
   focusWindow,

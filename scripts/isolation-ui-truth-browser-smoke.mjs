@@ -108,7 +108,7 @@ const server = createServer(async (req, res) => {
       if (url.pathname === "/api/apps/marketplace/pay-tokens") { json({ payTokens: [] }); return; }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [], remote_services: [] }); return; }
       if (url.pathname === "/api/provider/object/list_runtime_custody") {
-        json({ schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false }); return;
+        json({ status: "ok", data: { schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false } }); return;
       }
       misses.push(url.pathname); json({ error: "Fixture route unavailable" }, 404); return;
     }

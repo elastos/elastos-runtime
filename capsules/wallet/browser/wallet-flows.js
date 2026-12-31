@@ -1,4 +1,4 @@
-import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20260720k";
+import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261230b";
 
 export function createWalletFlows({
   modalNode,
@@ -465,10 +465,10 @@ export function createWalletFlows({
     return row;
   }
 
-  function flowStaticRow(title, value) {
+  function flowStaticRow(title, value, valueClass = "") {
     const row = document.createElement("div");
     row.className = "wallet-flow-row";
-    row.append(textNode("strong", title), textNode("span", value));
+    row.append(textNode("strong", title), textNode("span", value, valueClass));
     return row;
   }
 

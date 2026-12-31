@@ -32,10 +32,104 @@ function json(response, value, status = 200, headers = {}) {
 
 let hostedRouteStatus = null;
 const hostedRouteActions = [];
+let fixtureMode = "default";
 
 function inboxSummary() {
   const now = Math.floor(Date.now() / 1000);
+  if (fixtureMode === "single-pending") {
+    return {
+      approval_history: [],
+      hosted_routes: [],
+      notifications: {
+        attention_count: 1,
+        unread_count: 1,
+        entries: [
+          {
+            id: "request-single-wallet",
+            kind: "wallet_approval_request",
+            title: "Spending limit",
+            body: "Marketplace asks to approve an 8.00 USDC spending limit on Base for Sample Film so checkout can complete cleanly.",
+            severity: "attention",
+            read: false,
+            created_at: now - 30,
+            source_app: "marketplace",
+            action_ref: { action_id: "wallet-review-request:single-wallet-1" },
+          },
+        ],
+      },
+    };
+  }
+  if (fixtureMode === "single-history") {
+    return {
+      approval_history: [
+        {
+          id: "history-single-pending-tx",
+          kind: "wallet_approval_history",
+          title: "Purchase payment · Sample Film",
+          body: "Paid 0.15 USDC on Base for Sample Film. Approved — awaiting network confirmation.",
+          outcome: "Approved — awaiting network confirmation",
+          decision_status: "approved",
+          severity: "info",
+          read: true,
+          created_at: now - 60,
+          source_app: "marketplace",
+        },
+      ],
+      hosted_routes: [],
+      notifications: { attention_count: 0, unread_count: 0, entries: [] },
+    };
+  }
   return {
+    approval_history: [
+      {
+        id: "history-approved",
+        kind: "wallet_approval_history",
+        title: "Purchase payment · Sample Film",
+        body: "Paid 0.15 USDC on Base for Sample Film. Confirmed on Base.",
+        outcome: "Confirmed on Base",
+        decision_status: "approved",
+        severity: "info",
+        read: true,
+        created_at: now - 300,
+        source_app: "marketplace",
+      },
+      {
+        id: "history-pending-tx",
+        kind: "wallet_approval_history",
+        title: "Purchase payment · Alpine Route",
+        body: "Paid 0.15 USDC on Base for Alpine Route. Approved — awaiting network confirmation.",
+        outcome: "Approved — awaiting network confirmation",
+        decision_status: "approved",
+        severity: "info",
+        read: true,
+        created_at: now - 450,
+        source_app: "marketplace",
+      },
+      {
+        id: "history-declined",
+        kind: "wallet_approval_history",
+        title: "Spending limit · Sample Book",
+        body: "Request to approve 8.00 USDC spending limit on Base. Declined by user.",
+        outcome: "Declined by user",
+        decision_status: "declined",
+        severity: "info",
+        read: true,
+        created_at: now - 600,
+        source_app: "marketplace",
+      },
+      {
+        id: "history-failed",
+        kind: "wallet_approval_history",
+        title: "Purchase payment · Field Notes",
+        body: "Attempted to pay 0.15 USDC on Base for Field Notes. Transaction reverted on Base.",
+        outcome: "Transaction reverted on Base",
+        decision_status: "failed",
+        severity: "attention",
+        read: true,
+        created_at: now - 900,
+        source_app: "marketplace",
+      },
+    ],
     hosted_routes: hostedRouteStatus ? [{
       id: "model-egress-fixture", provider: "Venice", offer_id: "validation:venice",
       method: "GET", origin: "https://api.venice.ai", path: "/api/v1/models",
@@ -181,15 +275,15 @@ async function run() {
     assert(desktop.detailHidden === false, "desktop detail must stay visible in window mode", desktop);
     await noHorizontalOverflow(page, "desktop");
 
-    await page.getByRole("button", { name: "Needs Review" }).click();
+    await page.locator('[data-filter="review"]').click();
     const reviewFilter = await page.evaluate(() => ({
       listTitle: document.getElementById("list-title")?.textContent?.trim() || "",
       rowCount: document.querySelectorAll("#entry-rows .entry-row").length,
       detailTitle: document.querySelector("#entry-detail .entry-title")?.textContent?.trim() || "",
     }));
-    assert(reviewFilter.listTitle === "Needs Review", "review filter must update the list title", reviewFilter);
-    assert(reviewFilter.rowCount === 1, "review filter must use only current attention entries", reviewFilter);
-    assert(reviewFilter.detailTitle === "Contact request", "review filter must keep the matching detail entry", reviewFilter);
+    assert(reviewFilter.listTitle === "Pending", "pending filter must update the list title", reviewFilter);
+    assert(reviewFilter.rowCount === 2, "pending filter must include both pending requests", reviewFilter);
+    assert(reviewFilter.detailTitle === "Contact request", "pending filter must keep the matching detail entry", reviewFilter);
 
     await page.getByRole("button", { name: "All, 2 pending requests", exact: true }).click();
     await page.getByRole("option").nth(1).click();
@@ -254,20 +348,26 @@ async function run() {
     assert(phoneActions.length >= 2 && phoneActions.every((height) => height >= 44), "phone Refresh and request actions must be 44 px targets", phoneActions);
     const [allSegment, reviewSegment] = phone.segments;
     assert(
-      phone.segments.length === 2 &&
+      phone.segments.length === 4 &&
         phone.segments.every((segment) => segment.height >= 44) &&
         allSegment.top === reviewSegment.top &&
         reviewSegment.left >= allSegment.right &&
-        reviewSegment.bottom <= phone.rows.top,
-      "phone filters must be one row of two 44 px segments above the list",
+        phone.segments[2].bottom <= phone.rows.top,
+      "phone filters must be 44 px segments above the list",
       phone,
     );
-    await page.getByRole("button", { name: "Needs Review" }).click();
+    await page.locator('[data-filter="review"]').click();
     const phoneReview = await page.evaluate(() => ({
       listTitle: document.getElementById("list-title")?.textContent?.trim() || "",
       rowCount: document.querySelectorAll("#entry-rows .entry-row").length,
     }));
-    assert(phoneReview.listTitle === "Needs Review" && phoneReview.rowCount === 1, "phone review filter must narrow the list", phoneReview);
+    assert(phoneReview.listTitle === "Pending" && phoneReview.rowCount === 2, "phone pending filter must show both pending requests", phoneReview);
+    await page.locator('[data-filter="permissions"]').click();
+    const phonePermissions = await page.evaluate(() => document.getElementById("list-title")?.textContent?.trim() || "");
+    assert(phonePermissions === "Permissions", "phone permissions filter must open Permissions", phonePermissions);
+    await page.locator('[data-filter="history"]').click();
+    const phoneHistory = await page.evaluate(() => document.getElementById("list-title")?.textContent?.trim() || "");
+    assert(phoneHistory === "History", "phone history filter must open History", phoneHistory);
     await page.getByRole("button", { name: /^All, \d+ pending requests?$/ }).click();
     await noHorizontalOverflow(page, "phone");
     await page.screenshot({ path: "/tmp/inbox-phone-390x844.png" });
@@ -305,6 +405,117 @@ async function run() {
     assert(await routeDetail.getByRole("button", { name: "End", exact: true }).count() === 0,
       "ended route must have no End action");
     await noHorizontalOverflow(page, "hosted route history");
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.locator('[data-filter="history"]').click();
+    const readOutcome = async (optionName) => {
+      await page.getByRole("option", { name: optionName }).click();
+      return page.evaluate(() => {
+        const detail = document.getElementById("entry-detail");
+        const outcome = detail?.querySelector(".entry-outcome");
+        const probe = document.createElement("span");
+        probe.style.color = "var(--outcome-approved)";
+        const dangerProbe = document.createElement("span");
+        dangerProbe.style.color = "var(--danger)";
+        const mutedProbe = document.createElement("span");
+        mutedProbe.style.color = "var(--muted)";
+        document.body.append(probe, dangerProbe, mutedProbe);
+        const approvedColor = getComputedStyle(probe).color;
+        const dangerColor = getComputedStyle(dangerProbe).color;
+        const mutedColor = getComputedStyle(mutedProbe).color;
+        probe.remove();
+        dangerProbe.remove();
+        mutedProbe.remove();
+        return {
+          classes: [...(detail?.classList || [])],
+          outcomeColor: outcome ? getComputedStyle(outcome).color : "",
+          approvedColor,
+          dangerColor,
+          mutedColor,
+        };
+      });
+    };
+    const approvedOutcome = await readOutcome(/Purchase payment · Sample Film/);
+    assert(approvedOutcome.classes.includes("is-approved") && approvedOutcome.outcomeColor === approvedOutcome.approvedColor,
+      "approved history outcome must use approved green color", approvedOutcome);
+    const pendingTxOutcome = await readOutcome(/Purchase payment · Alpine Route/);
+    assert(!pendingTxOutcome.classes.includes("is-approved")
+      && !pendingTxOutcome.classes.includes("is-failed")
+      && pendingTxOutcome.outcomeColor === pendingTxOutcome.mutedColor
+      && pendingTxOutcome.outcomeColor !== pendingTxOutcome.approvedColor
+      && pendingTxOutcome.outcomeColor !== pendingTxOutcome.dangerColor,
+      "pending-confirmation history outcome must stay neutral until mined confirmation", pendingTxOutcome);
+    const declinedOutcome = await readOutcome(/Spending limit · Sample Book/);
+    assert(declinedOutcome.classes.includes("is-declined")
+      && !declinedOutcome.classes.includes("is-approved")
+      && !declinedOutcome.classes.includes("is-failed")
+      && declinedOutcome.outcomeColor === declinedOutcome.mutedColor
+      && declinedOutcome.outcomeColor !== declinedOutcome.approvedColor
+      && declinedOutcome.outcomeColor !== declinedOutcome.dangerColor,
+      "declined history outcome must use muted color, not approved green or failed red", declinedOutcome);
+    const failedOutcome = await readOutcome(/Purchase payment · Field Notes/);
+    assert(failedOutcome.classes.includes("is-failed") && failedOutcome.outcomeColor === failedOutcome.dangerColor,
+      "failed history outcome must use danger color", failedOutcome);
+
+    // Single-entry 390px verification (both phone form-factor and plain narrow viewport).
+    for (const mode of ["single-pending", "single-history"]) {
+      fixtureMode = mode;
+      for (const phoneMode of [true, false]) {
+        const singlePage = await browser.newPage({
+          viewport: !phoneMode && mode === "single-history" ? { width: 1280, height: 900 } : PHONE_VIEWPORT,
+        });
+        await launchPage(singlePage, baseUrl);
+        if (phoneMode) {
+          await setPhoneFormFactor(singlePage);
+        }
+        if (mode === "single-history") {
+          await singlePage.locator('[data-filter="history"]').click();
+          if (!phoneMode) {
+            await singlePage.setViewportSize(PHONE_VIEWPORT);
+          }
+        }
+        const singleState = await singlePage.evaluate(() => {
+          const rows = document.getElementById("entry-rows");
+          const row = rows?.querySelector(".entry-row");
+          const snippet = row?.querySelector(".entry-row-snippet");
+          const detail = document.getElementById("entry-detail");
+          const buttons = [...(detail?.querySelectorAll(".entry-action") || [])];
+          const rowRect = row?.getBoundingClientRect();
+          const rowsRect = rows?.getBoundingClientRect();
+          const detailRect = detail?.getBoundingClientRect();
+          return {
+            rowsVisible: rows ? getComputedStyle(rows).display !== "none" : false,
+            rowCount: rows?.querySelectorAll(".entry-row").length || 0,
+            detailVisible: detail ? getComputedStyle(detail).display !== "none" : false,
+            detailClasses: [...(detail?.classList || [])],
+            detailTop: detailRect ? Math.round(detailRect.top) : 0,
+            rowsBottom: rowsRect ? Math.round(rowsRect.bottom) : 0,
+            rowsGap: rowsRect && rowRect ? Math.round(rowsRect.bottom - rowRect.bottom) : 0,
+            snippetClipped: snippet ? getComputedStyle(snippet).webkitLineClamp !== "none" : false,
+            overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            buttonHeights: buttons.map((b) => Math.round(b.getBoundingClientRect().height)),
+            buttonBottomsInViewport: buttons.every((b) => b.getBoundingClientRect().bottom <= window.innerHeight + 1),
+          };
+        });
+        assert(singleState.rowsVisible && singleState.rowCount === 1, `${mode} (phone=${phoneMode}) must show its single row`, singleState);
+        assert(singleState.detailVisible && singleState.detailTop >= singleState.rowsBottom - 1, `${mode} (phone=${phoneMode}) must show detail below row`, singleState);
+        assert(!singleState.snippetClipped, `${mode} (phone=${phoneMode}) must not clamp single-entry snippet`, singleState);
+        assert(!singleState.overflowX, `${mode} (phone=${phoneMode}) must not overflow horizontally at 390px`, singleState);
+        if (phoneMode) {
+          assert(singleState.rowsGap <= 16, `${mode} phone list must hug single row without dead gap`, singleState);
+          assert(singleState.buttonHeights.every((h) => h >= 44), `${mode} phone buttons must be >=44px`, singleState);
+        }
+        assert(singleState.buttonBottomsInViewport, `${mode} (phone=${phoneMode}) action buttons must sit in viewport`, singleState);
+        if (mode === "single-history") {
+          assert(!singleState.detailClasses.includes("is-approved"), `single-history pending tx (phone=${phoneMode}) must stay neutral`, singleState);
+        }
+        await singlePage.screenshot({
+          path: `/tmp/inbox-${mode}-${phoneMode ? "phone" : "narrow"}-390x844.png`,
+        });
+        await singlePage.close();
+      }
+    }
+    fixtureMode = "default";
   } finally {
     server.close();
     await browser.close();

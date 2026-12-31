@@ -6,7 +6,7 @@
 <title>Wallet · ElastOS</title>
 <script src="./elastos-theme.js"></script>
 <link rel="stylesheet" href="./elastos-ui.css">
-<link rel="stylesheet" href="./style.css?v=wallet-restore-2">
+<link rel="stylesheet" href="./style.css?v=wallet-20261230b">
 </head>
 <body>
   <main class="wallet-shell" aria-label="Wallet">
@@ -48,7 +48,7 @@
                     <p class="eyebrow">Total balance</p>
                   </div>
                   <div class="wallet-hero-balance-top">
-                    <div id="wallet-total-balance" class="wallet-total-value" aria-live="polite">$—,———</div>
+                    <div id="wallet-total-balance" class="wallet-total-value" aria-live="polite">—</div>
                     <div id="wallet-delta" class="wallet-delta" hidden>
                       <span id="wallet-delta-value">+0.00% · 24h</span>
                     </div>
@@ -94,7 +94,10 @@
                   </button>
                 </div>
               </div>
-              <p id="wallet-balance-state" class="wallet-state">Loading balances</p>
+              <div class="wallet-balance-notice">
+                <span id="wallet-balance-state" class="wallet-state" role="status">Loading balances</span>
+                <button type="button" id="wallet-balance-retry" hidden>Try again</button>
+              </div>
             </div>
             <div
               id="wallet-hero-back"
@@ -104,6 +107,13 @@
             ></div>
           </div>
         </div>
+      </section>
+
+      <section id="wallet-assets-section" class="wallet-section wallet-assets-section" aria-label="Assets" hidden>
+        <div class="wallet-section-heading">
+          <h2>Assets</h2>
+        </div>
+        <div id="wallet-assets" class="wallet-assets-list" aria-live="polite"></div>
       </section>
 
       <section class="wallet-section wallet-accounts-section" aria-label="Addresses" data-face="front">
@@ -191,6 +201,6 @@
     <div id="wallet-modal-backdrop" class="wallet-modal-backdrop" hidden></div>
     <section id="wallet-modal" class="wallet-modal" hidden aria-live="polite"></section>
   </main>
-  <script type="module" src="./wallet.js?v=wallet-restore-2"></script>
+  <script type="module" src="./wallet.js?v=wallet-20261230b"></script>
 </body>
 </html>

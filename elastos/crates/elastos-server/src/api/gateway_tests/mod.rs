@@ -1275,6 +1275,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
 include!("support_providers.rs");
 include!("support_runtime.rs");
 
+mod approval_state_machine;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
@@ -1283,12 +1284,14 @@ mod buy_offer_fork;
 mod collaboration_presence;
 mod content_sandbox;
 mod creator_channels;
+mod creator_drafts;
 #[cfg(unix)]
 mod creator_pending_terms;
 pub(in crate::api) mod cs_child_saves;
 #[cfg(unix)]
 mod custody;
 mod documents;
+mod earnings_resale;
 mod esp;
 mod fee_replacement_route;
 mod frontdoor;
@@ -1300,7 +1303,9 @@ mod home_system;
 mod inspect;
 mod library;
 mod listing_object;
+mod market_catalog_first;
 mod market_directory;
+mod market_shops_first;
 mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]

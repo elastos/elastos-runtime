@@ -161,6 +161,7 @@ struct CachedCheck {
     completed_at: std::time::Instant,
     check: Option<crate::operator_control::OperatorUpdateCheck>,
     unavailable: bool,
+    channel_mismatch: Option<(String, String)>,
     observed_at: u64,
 }
 
@@ -177,6 +178,7 @@ pub(super) enum UpdateCheckSnapshot {
 
 pub(super) enum CheckOutcome {
     Confirmed(Box<crate::operator_control::OperatorUpdateCheck>),
+    ChannelMismatch { subscribed: String, offered: String },
     Unavailable,
     Rejected,
 }
@@ -212,12 +214,12 @@ impl UpdateCheckCache {
 
     /// A request only joins a task which has already finished. Policy changes
     /// keep the current worker until it drains, then admit one new worker.
-    pub(super) async fn read<F, O>(
+    pub(super) async fn read_with_mismatch<F, O>(
         &mut self,
         key: UpdateCheckKey,
         now: std::time::Instant,
         work: impl FnOnce() -> F,
-    ) -> UpdateCheckSnapshot
+    ) -> (UpdateCheckSnapshot, Option<(String, String)>)
     where
         F: std::future::Future<Output = O> + Send + 'static,
         O: Into<CheckOutcome> + Send + 'static,
@@ -229,7 +231,10 @@ impl UpdateCheckCache {
                 && now.saturating_duration_since(completed.completed_at)
                     < std::time::Duration::from_secs(CHECK_CACHE_SECONDS)
         }) {
-            return UpdateCheckSnapshot::Completed(completed.check.clone().map(Box::new));
+            return (
+                UpdateCheckSnapshot::Completed(completed.check.clone().map(Box::new)),
+                completed.channel_mismatch.clone(),
+            );
         }
         if self.running.is_none() {
             let task_key = key.clone();
@@ -243,21 +248,40 @@ impl UpdateCheckCache {
                     let _completion = completion;
                     let outcome = check.await.into();
                     let unavailable = matches!(outcome, CheckOutcome::Unavailable);
-                    let check = match outcome {
-                        CheckOutcome::Confirmed(check) => Some(*check),
-                        _ => None,
+                    let (check, channel_mismatch) = match outcome {
+                        CheckOutcome::Confirmed(check) => (Some(*check), None),
+                        CheckOutcome::ChannelMismatch {
+                            subscribed,
+                            offered,
+                        } => (None, Some((subscribed, offered))),
+                        _ => (None, None),
                     };
                     CachedCheck {
                         key: task_key,
                         completed_at: std::time::Instant::now(),
                         check,
                         unavailable,
+                        channel_mismatch,
                         observed_at: gateway_update_notice::now_secs(),
                     }
                 }),
             });
         }
-        UpdateCheckSnapshot::Checking
+        (UpdateCheckSnapshot::Checking, None)
+    }
+
+    #[allow(dead_code)]
+    pub(super) async fn read<F, O>(
+        &mut self,
+        key: UpdateCheckKey,
+        now: std::time::Instant,
+        work: impl FnOnce() -> F,
+    ) -> UpdateCheckSnapshot
+    where
+        F: std::future::Future<Output = O> + Send + 'static,
+        O: Into<CheckOutcome> + Send + 'static,
+    {
+        self.read_with_mismatch(key, now, work).await.0
     }
 
     pub(super) async fn cancel_for_home(
@@ -292,6 +316,7 @@ impl UpdateCheckCache {
                 completed_at: now,
                 check: None,
                 unavailable: false,
+                channel_mismatch: None,
                 observed_at: gateway_update_notice::now_secs(),
             });
             if let Some(check) = &completed.check {
@@ -446,6 +471,13 @@ pub(super) fn checked_outcome(
         Ok(check) if check_matches_source(source, &check) => {
             CheckOutcome::Confirmed(Box::new(check))
         }
+        Err(error) if crate::update::find_channel_mismatch(&error).is_some() => {
+            let mismatch = crate::update::find_channel_mismatch(&error).expect("checked");
+            CheckOutcome::ChannelMismatch {
+                subscribed: mismatch.subscribed.clone(),
+                offered: mismatch.offered.clone(),
+            }
+        }
         Err(error) if error.is::<crate::update::UpdateSourceUnavailable>() => {
             CheckOutcome::Unavailable
         }
@@ -496,10 +528,10 @@ where
     }
     let worker_key = key.clone();
     let worker_source = source.clone();
-    let snapshot = cache
+    let (snapshot, channel_mismatch) = cache
         .lock()
         .await
-        .read(key, std::time::Instant::now(), || {
+        .read_with_mismatch(key, std::time::Instant::now(), || {
             work(
                 worker_key.data_dir,
                 worker_key.source_policy_sha256,
@@ -512,7 +544,15 @@ where
         UpdateCheckSnapshot::Checking => None,
         UpdateCheckSnapshot::Completed(check) => check.as_deref(),
     };
-    update_account_view(data_dir, context, &controller, &source, check, checking)
+    update_account_view_with_mismatch(
+        data_dir,
+        context,
+        &controller,
+        &source,
+        check,
+        checking,
+        channel_mismatch.as_ref(),
+    )
 }
 
 pub(super) fn update_inputs(
@@ -542,6 +582,18 @@ pub(super) fn update_account_view(
     source: &crate::sources::TrustedSource,
     check: Option<&crate::operator_control::OperatorUpdateCheck>,
     checking: bool,
+) -> Option<serde_json::Value> {
+    update_account_view_with_mismatch(data_dir, context, controller, source, check, checking, None)
+}
+
+pub(super) fn update_account_view_with_mismatch(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    controller: &crate::update_controller::UpdateStatus,
+    source: &crate::sources::TrustedSource,
+    check: Option<&crate::operator_control::OperatorUpdateCheck>,
+    checking: bool,
+    channel_mismatch: Option<&(String, String)>,
 ) -> Option<serde_json::Value> {
     if require_admin_signin_principal(data_dir, context).is_err() {
         return None;
@@ -591,6 +643,13 @@ pub(super) fn update_account_view(
             Some(check) if check.version_status == crate::operator_control::UpdateVersionStatus::InstalledNewer
                 => "Home has a newer version than the latest release on this channel. The next newer release will be offered.",
             Some(_) => "Home is up to date.",
+            None if channel_mismatch.is_some() => {
+                if channel_mismatch.is_some_and(|(sub, _)| sub == "stable") {
+                    "You are up to date on Stable."
+                } else {
+                    "Home is up to date on this channel."
+                }
+            }
             None => "Could not check for updates. Check again when Carrier is connected.",
         },
         "controller":{

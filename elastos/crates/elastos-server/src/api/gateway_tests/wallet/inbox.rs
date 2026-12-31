@@ -10,6 +10,12 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
         |request_id: &str, capsule_id: &str, proof_type: &str, connector_id: Option<&str>| {
             SystemWalletApprovalSummary {
                 wallet_outcome: None,
+                effect_outcome: None,
+                approval_decision: None,
+                decision_status: None,
+                history_outcome: None,
+                product_operation: None,
+                playback_item_title: None,
                 requesting_app_name: None,
                 requesting_origin: None,
                 request_id: request_id.to_string(),
@@ -29,6 +35,11 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
                 completed_at: None,
                 approved_at: None,
                 transaction_hash: None,
+                client_intent_id: None,
+                send_to: None,
+                send_value_hex: None,
+                send_network: None,
+                resume_send_available: None,
             }
         };
     let mut notifications = HomeNotificationsSummary::default();
@@ -1106,5 +1117,883 @@ fn test_wallet_activity_summary_preserves_approval_and_late_receipt() {
     assert_eq!(
         summary["transaction_hash"],
         request["signed_result"]["transaction_hash"]
+    );
+}
+
+#[tokio::test]
+async fn test_external_walletconnect_unmined_tx_stays_pending_in_wallet_and_inbox_http_until_mined()
+{
+    for (mined_status, expected_wallet, expected_inbox_status, expected_inbox_outcome) in [
+        ("0x1", "confirmed", "completed", "Transaction confirmed"),
+        ("0x0", "reverted", "failed", "Transaction reverted"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = passkey_authority(dir.path());
+        let wallet_token = projection_launch_token_for_authority_context(
+            dir.path(),
+            WALLET_CAPSULE_ID,
+            &authority,
+        );
+        let inbox_token =
+            projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+        let now = crate::auth::now_ts();
+        let hash = format!("0x{}", "ab".repeat(32));
+        let request_id = "wallet-approval:wc-unmined-http";
+        let from_addr = "0x1111111111111111111111111111111111111111";
+        let to_addr = "0x2222222222222222222222222222222222222222";
+        let effect_id = format!("transaction-effect:sha256:{}", "a".repeat(64));
+        let principal_id = authority.principal_id.clone();
+
+        let provider = MockWalletProvider {
+            challenges: TokioMutex::default(),
+            bitcoin_challenges: TokioMutex::default(),
+            accounts: TokioMutex::default(),
+            approvals: TokioMutex::new(vec![json!({
+                "request_id": request_id,
+                "status": "completed",
+                "intent": "transaction_intent",
+                "capsule_id": CREATOR_CAPSULE_ID,
+                "requested_by_actor": CREATOR_CAPSULE_ID,
+                "resource": "elastos://chain/base-mainnet/broadcast_transaction",
+                "reason": "Creator mint approval",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "chain_namespace": "eip155:8453",
+                "address": from_addr,
+                "proof_type": "walletconnect",
+                "connector_id": "wallet-walletconnect",
+                "payload_hash": format!("sha256:{}", "b".repeat(64)),
+                "principal_id": principal_id,
+                "session_id": authority.session_id,
+                "created_at": now,
+                "approved_at": now,
+                "completed_at": now,
+                "expires_at": now.saturating_add(600),
+                "signed_result": {
+                    "schema": "elastos.wallet.external-transaction-result/v1",
+                    "connector_id": "wallet-walletconnect",
+                    "transaction_hash": hash,
+                },
+            })]),
+            defaults: TokioMutex::default(),
+            ..MockWalletProvider::default()
+        };
+        let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+        let app = gateway_router(state.clone());
+
+        let write_effect = |receipt: serde_json::Value| {
+            let store = json!({
+                "schema": "elastos.runtime.transaction-effect-store/v2",
+                "principal_id": principal_id,
+                "effects": [{
+                    "schema": "elastos.runtime.transaction-effect/v1",
+                    "effect_id": effect_id,
+                    "source": "native_wallet",
+                    "authority": {
+                        "principal_id": principal_id,
+                        "session_id": authority.session_id,
+                        "grant_id": authority.grant_id,
+                        "actor": CREATOR_CAPSULE_ID,
+                        "launch_id": "launch:wc-http",
+                    },
+                    "request_sha256": "b".repeat(64),
+                    "request_binding": {
+                        "method": "wallet_send",
+                        "metadata": { "product_operation": "protected_content_creator_mint" }
+                    },
+                    "approval_request_id": request_id,
+                    "wallet_request_sha256": format!("request:sha256:{}", "c".repeat(64)),
+                    "approval_expires_at": now.saturating_add(600),
+                    "approval_reason": "Creator mint approval",
+                    "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                    "address": from_addr,
+                    "chain_namespace": "eip155:8453",
+                    "network": "base-mainnet",
+                    "intent": { "to": to_addr, "value": "0x0", "data": "0x1234" },
+                    "state": "complete",
+                    "wallet_binding": {
+                        "kind": "external_connector",
+                        "connector_id": "wallet-walletconnect",
+                        "originating_address": from_addr,
+                    },
+                    "wallet_transaction_hash": hash,
+                    "receipt": receipt,
+                    "requested_audit_completed": true,
+                    "projection_completed": true,
+                    "completion_audit_completed": true,
+                    "created_at": now,
+                    "updated_at": now,
+                }]
+            });
+            let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+            let uri =
+                format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+            let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                dir.path(),
+                &principal_id,
+                &localhost_root,
+                &uri,
+                &path,
+                &serde_json::to_vec_pretty(&store).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. Mempool-only observation: visible on chain, no mined receipt yet.
+        write_effect(json!({
+            "network": "base-mainnet",
+            "hash": hash,
+            "transaction": {
+                "hash": hash,
+                "from": from_addr,
+                "to": to_addr,
+                "value": "0x0",
+                "input": "0x1234",
+                "chainId": "0x2105",
+                "type": "0x2",
+                "v": "0x1",
+            }
+        }));
+
+        let wallet_res = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/wallet/wallet/summary")
+                    .header("x-elastos-home-token", wallet_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wallet_res.status(), StatusCode::OK, "{mined_status}");
+        let wallet_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(wallet_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let wallet_entry = wallet_json["wallet_approvals"]["approval_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["request_id"] == request_id)
+            .expect("WalletConnect tx present in wallet summary");
+        assert_eq!(
+            wallet_entry["effect_outcome"], "submitted",
+            "{wallet_entry}"
+        );
+
+        let inbox_res = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/inbox/summary")
+                    .header("x-elastos-home-token", inbox_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox_res.status(), StatusCode::OK, "{mined_status}");
+        let inbox_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(inbox_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            inbox_json["notifications"]["pending_count"], 0,
+            "{inbox_json}"
+        );
+        let history_id = format!("wallet-approval-history:{request_id}");
+        let inbox_entry = inbox_json["approval_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == history_id)
+            .expect("WalletConnect tx present in inbox approval_history");
+        assert_eq!(inbox_entry["decision_status"], "approved", "{inbox_entry}");
+        assert_eq!(
+            inbox_entry["outcome"], "Approved — awaiting network confirmation",
+            "{inbox_entry}"
+        );
+
+        // 2. Mined receipt arrives ("0x1" confirmed or "0x0" reverted).
+        write_effect(json!({
+            "network": "base-mainnet",
+            "hash": hash,
+            "transaction": {
+                "hash": hash,
+                "from": from_addr,
+                "to": to_addr,
+                "value": "0x0",
+                "input": "0x1234",
+                "chainId": "0x2105",
+                "type": "0x2",
+                "v": "0x1",
+            },
+            "receipt": {
+                "transactionHash": hash,
+                "blockNumber": "0x21",
+                "status": mined_status,
+            }
+        }));
+
+        let wallet_res = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/wallet/wallet/summary")
+                    .header("x-elastos-home-token", wallet_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wallet_res.status(), StatusCode::OK, "{mined_status}");
+        let wallet_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(wallet_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let wallet_entry = wallet_json["wallet_approvals"]["approval_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["request_id"] == request_id)
+            .expect("WalletConnect tx present in wallet summary after mining");
+        assert_eq!(
+            wallet_entry["effect_outcome"], expected_wallet,
+            "{wallet_entry}"
+        );
+
+        let inbox_res = app
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/inbox/summary")
+                    .header("x-elastos-home-token", inbox_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox_res.status(), StatusCode::OK, "{mined_status}");
+        let inbox_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(inbox_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let inbox_entry = inbox_json["approval_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == history_id)
+            .expect("WalletConnect tx present in inbox approval_history after mining");
+        assert_eq!(
+            inbox_entry["decision_status"], expected_inbox_status,
+            "{inbox_entry}"
+        );
+        assert_eq!(
+            inbox_entry["outcome"], expected_inbox_outcome,
+            "{inbox_entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_wallet_and_inbox_history_unify_decisions_and_require_confirmation_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let now = crate::auth::now_ts();
+    let principal_id = authority.principal_id.clone();
+    let from_addr = "0x1111111111111111111111111111111111111111";
+    let to_addr = "0x2222222222222222222222222222222222222222";
+    let hash_late = format!("0x{}", "11".repeat(32));
+    let hash_only = format!("0x{}", "22".repeat(32));
+    let late_effect_id = format!("transaction-effect:sha256:{}", "d".repeat(64));
+
+    let make_approval = |id: &str,
+                         status: &str,
+                         approved_at: Option<u64>,
+                         tx_hash: Option<&str>,
+                         wallet_outcome: Option<&str>| {
+        let mut rec = json!({
+            "request_id": id,
+            "status": status,
+            "intent": "transaction_intent",
+            "capsule_id": CREATOR_CAPSULE_ID,
+            "requested_by_actor": CREATOR_CAPSULE_ID,
+            "resource": "elastos://chain/base-mainnet/broadcast_transaction",
+            "reason": format!("Test {id}"),
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "chain_namespace": "eip155:8453",
+            "address": from_addr,
+            "proof_type": "walletconnect",
+            "connector_id": "wallet-walletconnect",
+            "payload_hash": format!("sha256:{}", "b".repeat(64)),
+            "principal_id": principal_id,
+            "session_id": authority.session_id,
+            "created_at": now,
+            "completed_at": now,
+            "expires_at": now.saturating_add(600),
+        });
+        if let Some(ts) = approved_at {
+            rec["approved_at"] = json!(ts);
+        }
+        if let Some(h) = tx_hash {
+            rec["signed_result"] = json!({
+                "schema": "elastos.wallet.external-transaction-result/v1",
+                "connector_id": "wallet-walletconnect",
+                "transaction_hash": h,
+            });
+        }
+        if let Some(wo) = wallet_outcome {
+            rec["wallet_outcome"] = json!(wo);
+        }
+        rec
+    };
+
+    let provider = MockWalletProvider {
+        challenges: TokioMutex::default(),
+        bitcoin_challenges: TokioMutex::default(),
+        accounts: TokioMutex::default(),
+        approvals: TokioMutex::new(vec![
+            make_approval("req-refused", "rejected", None, None, None),
+            make_approval("req-dismissed-no-hash", "rejected", Some(now), None, None),
+            make_approval(
+                "req-dismissed-late",
+                "rejected",
+                Some(now),
+                Some(&hash_late),
+                None,
+            ),
+            make_approval("req-expired-before", "expired", None, None, None),
+            make_approval("req-expired-after", "expired", Some(now), None, None),
+            make_approval(
+                "req-hash-only",
+                "completed",
+                Some(now),
+                Some(&hash_only),
+                None,
+            ),
+        ]),
+        defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
+    };
+    let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let app = gateway_router(state.clone());
+
+    let fetch_pair = |app: Router| async {
+        let w = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/wallet/wallet/summary")
+                    .header("x-elastos-home-token", wallet_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w.status(), StatusCode::OK);
+        let w_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(w.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let i = app
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .uri("/api/apps/inbox/summary")
+                    .header("x-elastos-home-token", inbox_token.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(i.status(), StatusCode::OK);
+        let i_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(i.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        (w_json, i_json)
+    };
+
+    let assert_unified = |w_json: &serde_json::Value,
+                          i_json: &serde_json::Value,
+                          id: &str,
+                          expected_approval_decision: &str,
+                          expected_decision_status: &str,
+                          expected_outcome: &str,
+                          expected_effect_outcome: Option<&str>| {
+        let w_entry = w_json["wallet_approvals"]["approval_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["request_id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in wallet"));
+        let hist_id = format!("wallet-approval-history:{id}");
+        let i_entry = i_json["approval_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == hist_id)
+            .unwrap_or_else(|| panic!("missing {hist_id} in inbox"));
+        assert_eq!(
+            w_entry["approval_decision"], expected_approval_decision,
+            "{w_entry}"
+        );
+        assert_eq!(
+            i_entry["approval_decision"], expected_approval_decision,
+            "{i_entry}"
+        );
+        assert_eq!(
+            w_entry["decision_status"], expected_decision_status,
+            "{w_entry}"
+        );
+        assert_eq!(
+            i_entry["decision_status"], expected_decision_status,
+            "{i_entry}"
+        );
+        assert_eq!(w_entry["history_outcome"], expected_outcome, "{w_entry}");
+        assert_eq!(i_entry["outcome"], expected_outcome, "{i_entry}");
+        assert_eq!(
+            w_entry.get("effect_outcome").and_then(Value::as_str),
+            expected_effect_outcome,
+            "{w_entry}"
+        );
+    };
+
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-refused",
+        "declined",
+        "declined",
+        "Declined — no transaction sent",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "dismissed",
+        "Dismissed — check your wallet before retrying",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "dismissed",
+        "Dismissed, but your wallet reported it as sent — awaiting confirmation",
+        Some("submitted"),
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-expired-before",
+        "expired",
+        "expired",
+        "Expired before approval — no transaction sent",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-expired-after",
+        "expired",
+        "expired",
+        "Expired after handoff — check your wallet before retrying",
+        None,
+    );
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-hash-only",
+        "approved",
+        "approved",
+        "Submitted — awaiting confirmation",
+        Some("submitted"),
+    );
+
+    // Transition the dismissed late-hash request through mined 0x1 (confirmed) and 0x0 (reverted),
+    // preserving `approval_decision == "dismissed"` independently.
+    let write_late_effect = |receipt_status: &str| {
+        let store = json!({
+            "schema": "elastos.runtime.transaction-effect-store/v2",
+            "principal_id": principal_id,
+            "effects": [{
+                "schema": "elastos.runtime.transaction-effect/v1",
+                "effect_id": late_effect_id,
+                "source": "native_wallet",
+                "authority": {
+                    "principal_id": principal_id,
+                    "session_id": authority.session_id,
+                    "grant_id": authority.grant_id,
+                    "actor": CREATOR_CAPSULE_ID,
+                    "launch_id": "launch:dismissed-late",
+                },
+                "request_sha256": "e".repeat(64),
+                "request_binding": { "method": "wallet_send", "metadata": {} },
+                "approval_request_id": "req-dismissed-late",
+                "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+                "approval_expires_at": now.saturating_add(600),
+                "approval_reason": "Test req-dismissed-late",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "address": from_addr,
+                "chain_namespace": "eip155:8453",
+                "network": "base-mainnet",
+                "intent": { "to": to_addr, "value": "0x0", "data": "0x1234" },
+                "state": "complete",
+                "wallet_binding": {
+                    "kind": "external_connector",
+                    "connector_id": "wallet-walletconnect",
+                    "originating_address": from_addr,
+                },
+                "wallet_transaction_hash": hash_late,
+                "receipt": {
+                    "network": "base-mainnet",
+                    "hash": hash_late,
+                    "receipt": {
+                        "transactionHash": hash_late,
+                        "blockNumber": "0x2a",
+                        "status": receipt_status,
+                    },
+                },
+                "requested_audit_completed": true,
+                "projection_completed": true,
+                "completion_audit_completed": true,
+                "created_at": now,
+                "updated_at": now,
+            }]
+        });
+        let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+        let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            &principal_id,
+            &localhost_root,
+            &uri,
+            &path,
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_late_effect("0x1");
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "completed",
+        "Transaction confirmed (request was dismissed)",
+        Some("confirmed"),
+    );
+
+    write_late_effect("0x0");
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-late",
+        "dismissed",
+        "failed",
+        "Transaction reverted (request was dismissed)",
+        Some("reverted"),
+    );
+
+    // Also prove verified effect overrides dismissal when `signed_result.transaction_hash`
+    // is absent from the Wallet approval record (backfilled from persisted effect).
+    let write_no_hash_effect = |receipt_status: &str| {
+        let store = json!({
+            "schema": "elastos.runtime.transaction-effect-store/v2",
+            "principal_id": principal_id,
+            "effects": [{
+                "schema": "elastos.runtime.transaction-effect/v1",
+                "effect_id": late_effect_id,
+                "source": "native_wallet",
+                "authority": {
+                    "principal_id": principal_id,
+                    "session_id": authority.session_id,
+                    "grant_id": authority.grant_id,
+                    "actor": CREATOR_CAPSULE_ID,
+                    "launch_id": "launch:dismissed-no-hash",
+                },
+                "request_sha256": "e".repeat(64),
+                "request_binding": { "method": "wallet_send", "metadata": {} },
+                "approval_request_id": "req-dismissed-no-hash",
+                "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+                "approval_expires_at": now.saturating_add(600),
+                "approval_reason": "Test req-dismissed-no-hash",
+                "account_id": format!("wallet:eip155:8453:{from_addr}"),
+                "address": from_addr,
+                "chain_namespace": "eip155:8453",
+                "network": "base-mainnet",
+                "intent": { "to": to_addr, "value": "0x0", "data": "0x1234" },
+                "state": "complete",
+                "wallet_binding": {
+                    "kind": "external_connector",
+                    "connector_id": "wallet-walletconnect",
+                    "originating_address": from_addr,
+                },
+                "wallet_transaction_hash": hash_late,
+                "receipt": {
+                    "network": "base-mainnet",
+                    "hash": hash_late,
+                    "receipt": {
+                        "transactionHash": hash_late,
+                        "blockNumber": "0x2a",
+                        "status": receipt_status,
+                    },
+                },
+                "requested_audit_completed": true,
+                "projection_completed": true,
+                "completion_audit_completed": true,
+                "created_at": now,
+                "updated_at": now,
+            }]
+        });
+        let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+        let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            &principal_id,
+            &localhost_root,
+            &uri,
+            &path,
+            &serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+    };
+    write_no_hash_effect("0x1");
+    let (w_json, i_json) = fetch_pair(app.clone()).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "completed",
+        "Transaction confirmed (request was dismissed)",
+        Some("confirmed"),
+    );
+    let backfilled = w_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["request_id"] == "req-dismissed-no-hash")
+        .unwrap();
+    assert_eq!(backfilled["transaction_hash"], hash_late);
+
+    write_no_hash_effect("0x0");
+    let (w_json, i_json) = fetch_pair(app).await;
+    assert_unified(
+        &w_json,
+        &i_json,
+        "req-dismissed-no-hash",
+        "dismissed",
+        "failed",
+        "Transaction reverted (request was dismissed)",
+        Some("reverted"),
+    );
+}
+
+#[tokio::test]
+async fn test_retired_stale_nonce_renders_expired_terminal_and_hides_recovery_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let wallet_token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let inbox_token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let now = crate::auth::now_ts();
+    let request_id = "req-retired-stale-nonce";
+    let from_addr = "0x1111111111111111111111111111111111111111";
+    let to_addr = "0x2222222222222222222222222222222222222222";
+    let effect_id = format!("transaction-effect:sha256:{}", "d".repeat(64));
+    let principal_id = authority.principal_id.clone();
+
+    let provider = MockWalletProvider {
+        challenges: TokioMutex::default(),
+        bitcoin_challenges: TokioMutex::default(),
+        accounts: TokioMutex::default(),
+        approvals: TokioMutex::new(vec![json!({
+            "request_id": request_id,
+            "status": "completed",
+            "intent": "transaction_intent",
+            "capsule_id": WALLET_CAPSULE_ID,
+            "requested_by_actor": WALLET_CAPSULE_ID,
+            "resource": "elastos://chain/base-mainnet/broadcast_transaction",
+            "reason": "Send 0.01 ETH",
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "chain_namespace": "eip155:8453",
+            "address": from_addr,
+            "proof_type": "passkey",
+            "payload_hash": format!("sha256:{}", "b".repeat(64)),
+            "principal_id": principal_id,
+            "session_id": authority.session_id,
+            "created_at": now,
+            "approved_at": now,
+            "completed_at": now,
+            "expires_at": now.saturating_add(600),
+        })]),
+        defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
+    };
+    let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let app = gateway_router(state.clone());
+
+    let store = json!({
+        "schema": "elastos.runtime.transaction-effect-store/v2",
+        "principal_id": principal_id,
+        "effects": [{
+            "schema": "elastos.runtime.transaction-effect/v1",
+            "effect_id": effect_id,
+            "source": "native_wallet",
+            "authority": {
+                "principal_id": principal_id,
+                "session_id": authority.session_id,
+                "grant_id": authority.grant_id,
+                "actor": WALLET_CAPSULE_ID,
+                "launch_id": "launch:retired-stale-nonce",
+            },
+            "request_sha256": "e".repeat(64),
+            "request_binding": {
+                "method": "wallet_send",
+                "metadata": { "client_intent_id": "intent-retired-1" },
+            },
+            "approval_request_id": request_id,
+            "wallet_request_sha256": format!("request:sha256:{}", "f".repeat(64)),
+            "approval_expires_at": now.saturating_add(600),
+            "approval_reason": "Send 0.01 ETH",
+            "account_id": format!("wallet:eip155:8453:{from_addr}"),
+            "address": from_addr,
+            "chain_namespace": "eip155:8453",
+            "network": "base-mainnet",
+            "intent": { "to": to_addr, "value": "0x2386f26fc10000", "data": "0x" },
+            "state": "indeterminate",
+            "wallet_binding": {
+                "kind": "managed_signed",
+                "signed_transaction_sha256": format!("sha256:{}", "c".repeat(64)),
+            },
+            "wallet_transaction_hash": format!("0x{}", "a".repeat(64)),
+            "stale_nonce_retired": true,
+            "requested_audit_completed": true,
+            "projection_completed": false,
+            "completion_audit_completed": false,
+            "created_at": now,
+            "updated_at": now,
+        }]
+    });
+    let localhost_root = crate::auth::principal_localhost_root(&principal_id);
+    let uri = format!("{localhost_root}/.AppData/ElastOS/Runtime/transaction-effects-v2.json");
+    let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir.path(),
+        &principal_id,
+        &localhost_root,
+        &uri,
+        &path,
+        &serde_json::to_vec_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gateway_transaction_effects::approval_effect_outcomes(&state, &principal_id)
+            .get(request_id)
+            .copied(),
+        Some(("expired", "Superseded — no transaction executed")),
+        "retired effect fixture must validate and load from disk"
+    );
+
+    let w = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/wallet/wallet/summary")
+                .header("x-elastos-home-token", wallet_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.status(), StatusCode::OK);
+    let w_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(w.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let w_entry = w_json["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["request_id"] == request_id)
+        .unwrap();
+    assert_eq!(w_entry["effect_outcome"], "expired", "{w_entry}");
+    assert_eq!(w_entry["decision_status"], "expired", "{w_entry}");
+    assert_eq!(
+        w_entry["history_outcome"], "Superseded — no transaction executed",
+        "{w_entry}"
+    );
+    assert!(
+        w_entry.get("client_intent_id").is_none_or(Value::is_null),
+        "retired stale nonce must not expose client_intent_id: {w_entry}"
+    );
+    assert!(
+        w_entry
+            .get("resume_send_available")
+            .is_none_or(Value::is_null),
+        "retired stale nonce must not expose resume_send_available: {w_entry}"
+    );
+
+    let i = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", inbox_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(i.status(), StatusCode::OK);
+    let i_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(i.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let hist_id = format!("wallet-approval-history:{request_id}");
+    let i_entry = i_json["approval_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == hist_id)
+        .unwrap();
+    assert_eq!(i_entry["decision_status"], "expired", "{i_entry}");
+    assert_eq!(
+        i_entry["outcome"], "Superseded — no transaction executed",
+        "{i_entry}"
     );
 }

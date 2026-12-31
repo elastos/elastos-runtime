@@ -446,3 +446,28 @@ fn audit_j2_f10_the_catalog_join_keeps_a_creators_item_past_the_shelf_bound() {
     let shelf = list_runtime_custody_listings(&data_dir, creator).unwrap();
     assert_eq!(shelf["truncated"], true);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_expired_local_pool_viewer_answers_renewal_required() {
+    let viewer = dash_viewer(
+        media_dash_components(&[DASH_VIDEO, DASH_AUDIO], &[2, 2]),
+        "local-expired-renewal",
+    )
+    .await;
+    let mut record = viewer.record();
+    record.pool = None;
+    record.expires_at = crate::auth::now_ts().saturating_sub(1);
+    persist_runtime_custody_viewer_record(
+        viewer.data_dir(),
+        &viewer.principal_id,
+        viewer.mint_id(),
+        &record,
+    )
+    .unwrap();
+    let error = viewer.read(None, None).await.unwrap_err();
+    assert!(
+        RuntimeCustodyPoolSessionRenewalRequired::is(&error),
+        "expired active LocalProviderV1 viewer must answer pool_session_renewal_required; got: {error:#}"
+    );
+}

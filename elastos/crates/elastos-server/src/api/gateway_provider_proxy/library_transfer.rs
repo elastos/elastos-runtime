@@ -205,13 +205,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
         );
     }
     if let Some(size) = body.size_bytes {
-        if size as usize > MAX_GATEWAY_FILE_SIZE {
+        if size as usize > LIBRARY_CHUNKED_UPLOAD_MAX_BYTES {
             return library_upload_json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "object_too_large",
                 format!(
-                    "Library upload exceeds Runtime object upload limit of {} bytes",
-                    MAX_GATEWAY_FILE_SIZE
+                    "Library upload exceeds Runtime chunked upload limit of {} bytes",
+                    LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
                 ),
             );
         }
@@ -351,13 +351,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
         );
     }
     let projected = session.received_bytes.saturating_add(body.len() as u64);
-    if projected as usize > MAX_GATEWAY_FILE_SIZE {
+    if projected as usize > LIBRARY_CHUNKED_UPLOAD_MAX_BYTES {
         return library_upload_json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "object_too_large",
             format!(
-                "Library upload exceeds Runtime object upload limit of {} bytes",
-                MAX_GATEWAY_FILE_SIZE
+                "Library upload exceeds Runtime chunked upload limit of {} bytes",
+                LIBRARY_CHUNKED_UPLOAD_MAX_BYTES
             ),
         );
     }
@@ -599,6 +599,39 @@ pub(in crate::api::gateway) async fn gateway_library_upload_cancel(
     .into_response()
 }
 
+pub(in crate::api::gateway) async fn gateway_library_preview_stream(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<LibraryUploadQuery>,
+) -> Response {
+    let uri = body.uri.trim();
+    if uri.is_empty() {
+        return (StatusCode::BAD_REQUEST, "library preview uri is required").into_response();
+    }
+    let context = match require_home_launch_token_for_any_context(
+        &state.data_dir,
+        &headers,
+        &[LIBRARY_CAPSULE_ID],
+    ) {
+        Ok(context) => context,
+        Err(err) => return gateway_provider_error_response("object", err),
+    };
+    let ticket = super::library_preview_ticket::mint_library_preview_ticket(&context, uri);
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("uri", uri)
+        .append_pair("preview_ticket", &ticket)
+        .append_pair("disposition", "inline")
+        .finish();
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "data": {
+            "url": format!("/api/provider/object/download/raw?{query}"),
+            "expires_in_secs": super::library_preview_ticket::LIBRARY_PREVIEW_TICKET_TTL_SECS,
+        }
+    }))
+    .into_response()
+}
+
 pub(in crate::api::gateway) async fn gateway_library_download(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -606,6 +639,9 @@ pub(in crate::api::gateway) async fn gateway_library_download(
 ) -> Response {
     let mut uris = Vec::new();
     let mut archive_format_value = None;
+    let mut preview_ticket = None;
+    let mut inline_disposition = false;
+    let mut has_forbidden_query_token = false;
     for (key, value) in form_urlencoded::parse(raw_query.as_deref().unwrap_or_default().as_bytes())
     {
         match key.as_ref() {
@@ -616,24 +652,60 @@ pub(in crate::api::gateway) async fn gateway_library_download(
                 }
             }
             "archive" => archive_format_value = Some(value.into_owned()),
+            "preview_ticket" => {
+                if preview_ticket.is_some() {
+                    return (StatusCode::BAD_REQUEST, "duplicate preview_ticket").into_response();
+                }
+                preview_ticket = Some(value.trim().to_string());
+            }
+            "disposition" if value.as_ref() == "inline" => inline_disposition = true,
+            "home_token" | "x-elastos-home-token" | "token" => has_forbidden_query_token = true,
             _ => {}
         }
+    }
+    if has_forbidden_query_token {
+        return (
+            StatusCode::BAD_REQUEST,
+            "home tokens are not permitted in query strings",
+        )
+            .into_response();
     }
     if uris.is_empty() {
         return (StatusCode::BAD_REQUEST, "library download uri is required").into_response();
     }
+    let has_explicit_archive = archive_format_value
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
     let archive_format =
         match crate::library::LibraryArchiveFormat::parse(archive_format_value.as_deref()) {
             Ok(format) => format,
             Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
         };
-    let context = match require_home_launch_token_for_any_context(
-        &state.data_dir,
-        &headers,
-        &[LIBRARY_CAPSULE_ID],
-    ) {
-        Ok(context) => context,
-        Err(err) => return gateway_provider_error_response("object", err),
+    let context = if let Some(ticket) = preview_ticket.as_deref() {
+        if uris.len() != 1 || has_explicit_archive {
+            return (
+                StatusCode::BAD_REQUEST,
+                "preview_ticket requires a single non-archive uri",
+            )
+                .into_response();
+        }
+        match super::library_preview_ticket::resolve_library_preview_ticket(
+            &state.data_dir,
+            ticket,
+            &uris[0],
+        ) {
+            Ok(context) => context,
+            Err(err) => return gateway_provider_error_response("object", err),
+        }
+    } else {
+        match require_home_launch_token_for_any_context(
+            &state.data_dir,
+            &headers,
+            &[LIBRARY_CAPSULE_ID],
+        ) {
+            Ok(context) => context,
+            Err(err) => return gateway_provider_error_response("object", err),
+        }
     };
     let registry = match state.provider_registry.as_ref().cloned() {
         Some(registry) => registry,
@@ -716,8 +788,13 @@ pub(in crate::api::gateway) async fn gateway_library_download(
         }
     };
 
-    let (response, range_ok) =
-        library_download_response(download, headers.get(RANGE), &request_id, &receipt_uri);
+    let (response, range_ok) = library_download_response(
+        download,
+        headers.get(RANGE),
+        inline_disposition && uris.len() == 1 && !has_explicit_archive,
+        &request_id,
+        &receipt_uri,
+    );
     if !range_ok {
         let _ = append_provider_effect_audit(
             &state.data_dir,
@@ -758,6 +835,7 @@ pub(in crate::api::gateway) async fn gateway_library_download(
 fn library_download_response(
     download: crate::library::LibraryDownloadBytes,
     range_header: Option<&HeaderValue>,
+    inline_disposition: bool,
     request_id: &str,
     uri: &str,
 ) -> (Response, bool) {
@@ -813,9 +891,26 @@ fn library_download_response(
     );
     headers.insert(
         CONTENT_DISPOSITION,
-        HeaderValue::from_str(&library_download_content_disposition(&download.filename))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\"")),
+        HeaderValue::from_str(&library_download_content_disposition(
+            &download.filename,
+            inline_disposition,
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\"")),
     );
+    if inline_disposition {
+        // Sandboxed Library frames run under `Cross-Origin-Embedder-Policy: require-corp`
+        // in an opaque `"null"` origin, so inline `<video>`/`<audio>` preview streams need
+        // `Cross-Origin-Resource-Policy: cross-origin` to be embedded. Access remains gated
+        // by the Library launch token or URI-bound preview ticket verified above.
+        headers.insert(
+            axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+        headers.insert(
+            axum::http::HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     let served_bytes = byte_range
         .map(|(start, end)| end - start + 1)
         .unwrap_or(total_bytes);
@@ -1096,6 +1191,7 @@ fn library_upload_session_status(session: &LibraryUploadSession) -> serde_json::
         "total_bytes": session.total_bytes,
         "chunk_count": session.chunk_count,
         "chunk_size": LIBRARY_UPLOAD_CHUNK_MAX_BYTES,
+        "max_bytes": LIBRARY_CHUNKED_UPLOAD_MAX_BYTES,
         "transport": "http-chunk-session",
         "backpressure": "client_waits_for_chunk_ack",
         "cancel": "DELETE /api/provider/object/upload/:upload_id",
@@ -1178,7 +1274,7 @@ fn library_download_byte_range(
     Ok((start, end))
 }
 
-fn library_download_content_disposition(filename: &str) -> String {
+fn library_download_content_disposition(filename: &str, inline: bool) -> String {
     let clean = filename
         .chars()
         .map(|ch| {
@@ -1190,10 +1286,11 @@ fn library_download_content_disposition(filename: &str) -> String {
         })
         .collect::<String>();
     let clean = clean.trim();
+    let kind = if inline { "inline" } else { "attachment" };
     if clean.is_empty() {
-        "attachment; filename=\"download\"".to_string()
+        format!("{kind}; filename=\"download\"")
     } else {
-        format!("attachment; filename=\"{clean}\"")
+        format!("{kind}; filename=\"{clean}\"")
     }
 }
 

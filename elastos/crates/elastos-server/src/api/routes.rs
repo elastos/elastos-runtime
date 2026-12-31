@@ -42,6 +42,12 @@ pub(crate) fn community_status_router(
             axum::routing::get(move || community_status(registry.clone())),
         )
         .route(
+            "/api/protected-content/telemetry",
+            axum::routing::get(|| async {
+                Json(crate::protected_content_runtime::playback_telemetry::snapshot_json())
+            }),
+        )
+        .route(
             "/api/auth/detach",
             axum::routing::post(
                 move |Extension(session): Extension<elastos_runtime::session::Session>| {

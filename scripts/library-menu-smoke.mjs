@@ -2152,13 +2152,17 @@ async function run() {
     assert(await page.locator(".rename-input").count() === 0, "List-view double-clicking a selected file name must open it without later starting rename");
     await page.locator("[data-dialog-close]").click();
     await listFileItem.click();
-    const readsBeforeEditorDoubleClick = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length;
+    const isPreviewRead = (entry, suffix) => (
+      (entry.op === "read" || entry.op === "download_raw") &&
+      entry.payload.uri.endsWith(suffix)
+    );
+    const readsBeforeEditorDoubleClick = ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length;
     await page.keyboard.press("F2");
     await page.locator(".rename-input").waitFor();
     await page.locator(".rename-input").dblclick();
     await page.waitForTimeout(250);
     assert(
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length === readsBeforeEditorDoubleClick,
+      ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length === readsBeforeEditorDoubleClick,
       "List-view double-clicking the active rename editor must not also open/read the file",
     );
     await page.keyboard.press("Escape");
@@ -2167,11 +2171,12 @@ async function run() {
     await page.locator(".item").nth(2).click({ modifiers: ["Shift"] });
     assert(await page.locator(".item[data-selected='true']").count() === 3, "Shift-click must select a visible range in list view");
     await listFileItem.click();
-    const readsBeforeEnterOpen = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length;
+    const readsBeforeEnterOpen = ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length;
     await page.keyboard.press("Enter");
     await page.locator(".dialog-card").filter({ hasText: "Readme.md" }).first().waitFor();
+    await page.locator(".dialog-card .preview-text").first().waitFor();
     assert(
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length === readsBeforeEnterOpen + 1,
+      ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length === readsBeforeEnterOpen + 1,
       "Enter on a selected file must open/read it",
     );
     await page.locator("[data-dialog-close]").click();
@@ -2182,13 +2187,14 @@ async function run() {
     await page.locator(".item").filter({ hasText: "Readme.md" }).first().click();
     await page.locator(".item").filter({ hasText: "Published.md" }).first().click({ modifiers: [multiSelectModifier] });
     assert(await page.locator(".item[data-selected='true']").count() === 2, "Two files must stay selected before multi-Enter open");
-    const readsBeforeMultiEnterReadme = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length;
-    const readsBeforeMultiEnterPublished = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Published.md")).length;
+    const readsBeforeMultiEnterReadme = ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length;
+    const readsBeforeMultiEnterPublished = ops.filter((entry) => isPreviewRead(entry, "/Published.md")).length;
     await page.keyboard.press("Enter");
     await page.locator(".dialog-card").filter({ hasText: "Published.md" }).first().waitFor();
+    await page.locator(".dialog-card .preview-text").first().waitFor();
     assert(
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Readme.md")).length === readsBeforeMultiEnterReadme + 1 &&
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Published.md")).length === readsBeforeMultiEnterPublished + 1,
+      ops.filter((entry) => isPreviewRead(entry, "/Readme.md")).length === readsBeforeMultiEnterReadme + 1 &&
+      ops.filter((entry) => isPreviewRead(entry, "/Published.md")).length === readsBeforeMultiEnterPublished + 1,
       "Enter on multiple selected files must open every selected item",
     );
     await page.locator("[data-dialog-close]").click();
@@ -2719,7 +2725,7 @@ async function run() {
       mimeType: "text/plain",
       buffer: Buffer.from("edge proxy should reject this synthetic upload"),
     });
-    await page.locator("#status-text").filter({ hasText: "too large for the current upload service" }).first().waitFor();
+    await page.locator("#status-text").filter({ hasText: "exceeds the 200 MiB upload limit" }).first().waitFor();
     assert(
       !ops.some((entry) => entry.op === "upload" && entry.payload.uri.endsWith("/TooLarge.txt")),
       "413 uploads must fail before object-provider commit",
@@ -2750,7 +2756,8 @@ async function run() {
 
     await page.locator(".item").filter({ hasText: "Guide.md" }).first().dblclick();
     await page.locator(".dialog-card").filter({ hasText: "Guide.md" }).first().waitFor();
-    assert(ops.some((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Guide.md")), "Double-click preview without an installed viewer must call read");
+    await page.locator(".dialog-card .preview-text").first().waitFor();
+    assert(ops.some((entry) => isPreviewRead(entry, "/Guide.md")), "Double-click preview without an installed viewer must call read");
     await page.locator("[data-dialog-close]").click();
 
     const downloadPromise = page.waitForEvent("download");
@@ -2915,7 +2922,7 @@ async function run() {
     await waitForOp((entry) => entry.op === "move" && entry.payload.target_parent_uri === publicUri, "Paste Into Folder must move the file into Public");
     await page.locator('.place[data-root-id="public"]').waitFor();
 
-    const readsBeforeViewerOpen = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Viewer.md")).length;
+    const readsBeforeViewerOpen = ops.filter((entry) => isPreviewRead(entry, "/Viewer.md")).length;
     await page.goto(`http://127.0.0.1:${port}/host.html`);
     const libraryFrameHandle = await page.locator("#library-frame").elementHandle();
     const libraryFrame = await libraryFrameHandle?.contentFrame();
@@ -2962,7 +2969,7 @@ async function run() {
         message?.query?.uri === uri),
       `${documentsUri}/Projects`,
     );
-    const readsBeforeArchiveViewerOpen = ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Legacy.7z")).length;
+    const readsBeforeArchiveViewerOpen = ops.filter((entry) => isPreviewRead(entry, "/Legacy.7z")).length;
     const archiveViewerItem = libraryFrame.locator(".item").filter({ hasText: "Legacy.7z" }).first();
     await archiveViewerItem.click();
     await archiveViewerItem.locator(".item-name").dblclick();
@@ -2974,7 +2981,7 @@ async function run() {
         message?.query?.archiveSupport?.includes("policy_gated_unsupported_archive_family")),
     );
     assert(
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Legacy.7z")).length === readsBeforeArchiveViewerOpen,
+      ops.filter((entry) => isPreviewRead(entry, "/Legacy.7z")).length === readsBeforeArchiveViewerOpen,
       "Double-click with Archive must not fall back to preview/read or unsafe extraction",
     );
     const looseZipItem = libraryFrame.locator(".item").filter({ hasText: "Loose.zip" }).first();
@@ -2997,7 +3004,7 @@ async function run() {
     );
     assert(await libraryFrame.locator(".rename-input").count() === 0, "Double-clicking a selected file name must open it instead of starting rename");
     assert(
-      ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Viewer.md")).length === readsBeforeViewerOpen,
+      ops.filter((entry) => isPreviewRead(entry, "/Viewer.md")).length === readsBeforeViewerOpen,
       "Double-click with an installed viewer must not fall back to preview/read",
     );
     const gbaItem = libraryFrame.locator(".item").filter({ hasText: "Game.gba" }).first();

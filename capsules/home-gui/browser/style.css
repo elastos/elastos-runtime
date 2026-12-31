@@ -1977,6 +1977,25 @@ body[data-home-link="reconnecting"] .notification-center-link {
   display: none;
 }
 
+/* Keep any toast clear of an open Wallet or Inbox rail header. */
+@media (min-width: 781px) {
+  body:has(#wallet-rail:not([hidden]), #inbox-rail:not([hidden])) .home-notification-toast {
+    right: calc(min(392px, calc(100vw - 16px)) + 16px);
+  }
+}
+
+@media (max-width: 780px) {
+  body:has(#wallet-rail:not([hidden]), #inbox-rail:not([hidden])) .home-notification-toast {
+    top: auto;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+:root[data-el-form-factor="phone"] body:has(#wallet-rail:not([hidden]), #inbox-rail:not([hidden])) .home-notification-toast {
+  top: auto;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+
 .home-notification-copy {
   min-width: 0;
   display: grid;

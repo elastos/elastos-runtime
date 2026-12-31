@@ -299,6 +299,7 @@ pub(super) async fn notification_with_cache(
         action_ref: None,
         passkey_approval: false,
         step_up_request: None,
+        ..Default::default()
     })
 }
 

@@ -729,7 +729,7 @@ where
             || operation.descriptor_sequence() < descriptor.sequence()
             || descriptor.epoch_for(prepare.binding.key_envelope())
                 != Some(operation.epoch_bundle())
-            || open.delivery_public_key.identity() != operation.delivery_key()
+            || Some(open.delivery_public_key.identity()) != operation.delivery_key()
             || !operation.recipients().iter().any(|recipient| {
                 recipient.public_key() == recipient_public_key
                     && recipient.attestation().server_node_public_key() == own_node
@@ -766,8 +766,8 @@ where
             .map_err(|_| PoolSessionRefusal::BindingMismatch)?;
 
         let session_id = open.session_id;
-        let kid = operation.statement().policy_body().content_access_id();
-        let audit = operation.statement().audit_request_id();
+        let kid = operation.policy_body().content_access_id();
+        let audit = operation.audit_request_id();
         self.sweep_for(session_id, source, now).await?;
         self.reserve_stateless_open(
             session_id,

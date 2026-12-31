@@ -141,11 +141,15 @@ pub(super) async fn creator_public_ipfs_read(
             (true, Some(MARKER_UNREADABLE.to_string()))
         }
     };
+    let gate_open = consent::public_metadata_offered(&state.data_dir);
+    if admin && gate_open {
+        let _ = consent::mark_offer_requested(&state.data_dir);
+    }
     // This read also refreshes the slot's last-known reading (A45-F3).
     let store = public_ipfs_store_view(state.provider_registry.as_ref()).await;
     Json(PublicIpfsView {
         admin,
-        gate_open: consent::public_metadata_offered(&state.data_dir),
+        gate_open,
         consent_enabled,
         withdrawing,
         stop_pending,
@@ -214,7 +218,7 @@ pub(super) async fn public_metadata_enable(
         record if record.as_ref().map(|record| &record.generation) == seen.as_ref() => {}
         // Another Enable won the race: the consent this one asks for stands.
         Some(record) if record.is_current_enabled() => {
-            return Ok("Metadata sharing is on.".to_string());
+            return Ok("Listing sharing is on.".to_string());
         }
         _ => return Err(CustodyRefusal::new("withdrawal_in_progress").into()),
     }
@@ -234,7 +238,7 @@ pub(super) async fn public_metadata_enable(
         );
     }
     drop(guard);
-    Ok("Metadata sharing is on. Your Home is starting its public IPFS node.".to_string())
+    Ok("Listing sharing is on. Connecting to public IPFS…".to_string())
 }
 
 const STOPPING: &str = "Stopping metadata sharing. Your Home keeps trying until it is off.";
@@ -297,7 +301,7 @@ pub(super) async fn public_metadata_stop(
         }
     });
     match acknowledgement.await {
-        Ok(Ok(MarkerRepair::AlreadyRemoved)) => Ok("Metadata sharing is off.".to_string()),
+        Ok(Ok(MarkerRepair::AlreadyRemoved)) => Ok("Listing sharing is off.".to_string()),
         Ok(Ok(_)) => Ok(STOPPING.to_string()),
         Ok(Err(error)) => Err(error.context("the withdrawal could not be recorded")),
         Err(_) => Err(anyhow::anyhow!("the withdrawal could not be recorded")),
@@ -349,15 +353,25 @@ fn public_metadata_card_state(state: &GatewayState) -> PublicMetadataCardState {
     let enabled = record
         .as_ref()
         .is_some_and(ConsentRecord::is_current_enabled);
+    // With the marker gone, Disabled records a completed Stop. An Enabled
+    // record with outdated wording still needs a fresh decision.
+    let stopped = record
+        .as_ref()
+        .is_some_and(|record| record.state == ConsentState::Disabled);
     let card = match (enabled, consent::public_metadata_not_offered(data_dir)) {
         (true, None) => PublicMetadataCard::Sharing,
         (true, Some(reason)) => PublicMetadataCard::Paused {
             reason: reason.to_string(),
         },
-        (false, None) => PublicMetadataCard::Offer {
+        (false, None) if stopped => PublicMetadataCard::Off {
             step_up_request: consent::enable_step_up_request(),
         },
-        (false, Some(_)) => PublicMetadataCard::Hidden,
+        (false, None) if record.is_some() || consent::offer_requested(data_dir) => {
+            PublicMetadataCard::Offer {
+                step_up_request: consent::enable_step_up_request(),
+            }
+        }
+        (false, _) => PublicMetadataCard::Hidden,
     };
     with(card, since)
 }

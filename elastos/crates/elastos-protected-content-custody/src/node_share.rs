@@ -3,7 +3,7 @@ use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV2, CanonicalContract, ContentAccessIdV1,
     CustodyEnvelopeManifestV1, CustodyNodeIdentityV1, CustodyNodeProvisioningRecordV1,
     KeyEnvelopeIdentityV1, NodePublicKey, NodeSetV1, PqHybridSealedShareV1,
-    RuntimeReleaseOperationError,
+    ProtectionExecutionPolicyV1, RuntimeReleaseOperationError,
 };
 
 use crate::{secrets::NodeCustodySecretKeyV1, CustodyError};
@@ -28,6 +28,9 @@ pub struct NodeLocalStoredShareV1 {
     /// The immutable rights origin carried by a V2 pool-mint share. V1 and
     /// remote pool shares have no stored origin binding.
     bound_rights_origin: Option<(u64, [u8; 20])>,
+    /// Execution policy floor bound to this stored share. Historical shares
+    /// decode as `PoolServedV2` and refuse `LocalProviderV1` fail-closed.
+    execution_policy: ProtectionExecutionPolicyV1,
 }
 
 impl std::fmt::Debug for NodeLocalStoredShareV1 {
@@ -40,6 +43,7 @@ impl std::fmt::Debug for NodeLocalStoredShareV1 {
             .field("stored_share", &"[redacted]")
             .field("bound_content_access_id", &self.bound_content_access_id)
             .field("bound_rights_origin", &self.bound_rights_origin)
+            .field("execution_policy", &self.execution_policy)
             .finish()
     }
 }
@@ -63,6 +67,7 @@ impl NodeLocalStoredShareV1 {
             stored_share,
             bound_content_access_id: None,
             bound_rights_origin: None,
+            execution_policy: ProtectionExecutionPolicyV1::PoolServedV2,
         };
         value.validate()?;
         Ok(value)
@@ -99,6 +104,7 @@ impl NodeLocalStoredShareV1 {
             stored_share: record.sealed_share().clone(),
             bound_content_access_id: None,
             bound_rights_origin: None,
+            execution_policy: ProtectionExecutionPolicyV1::PoolServedV2,
         };
         value.validate()?;
         Ok(value)
@@ -113,6 +119,18 @@ impl NodeLocalStoredShareV1 {
         self.bound_content_access_id = Some(content_access_id);
         self.bound_rights_origin = rights_origin;
         self
+    }
+
+    pub(crate) fn with_execution_policy(
+        mut self,
+        execution_policy: ProtectionExecutionPolicyV1,
+    ) -> Self {
+        self.execution_policy = execution_policy;
+        self
+    }
+
+    pub const fn execution_policy(&self) -> ProtectionExecutionPolicyV1 {
+        self.execution_policy
     }
 
     /// The KID a pool-provisioned share is bound to; `None` for V1.
@@ -190,11 +208,13 @@ impl NodeLocalStoredShareV1 {
         selected_node_public_key: NodePublicKey,
         now: u64,
     ) -> Result<(), CustodyError> {
-        validate_active_window(
-            operation.statement().issued_at(),
-            operation.statement().expires_at(),
-            now,
-        )?;
+        validate_active_window(operation.issued_at(), operation.expires_at(), now)?;
+        if !self
+            .execution_policy
+            .admits_operation_policy(operation.execution_policy())
+        {
+            return Err(CustodyError::BindingMismatch("execution_policy"));
+        }
         if selected_node_public_key != self.node_public_key {
             return Err(CustodyError::BindingMismatch("custody_node"));
         }
@@ -206,12 +226,12 @@ impl NodeLocalStoredShareV1 {
         }
         // ADV-02: a pool-provisioned share releases only for its bound KID.
         if let Some(bound) = self.bound_content_access_id {
-            if operation.statement().policy_body().content_access_id() != bound {
+            if operation.policy_body().content_access_id() != bound {
                 return Err(CustodyError::BindingMismatch("content_access_id"));
             }
         }
         if let Some((chain_id, contract)) = self.bound_rights_origin {
-            let policy = operation.statement().policy_body();
+            let policy = operation.policy_body();
             if policy.chain_id() != chain_id {
                 return Err(CustodyError::BindingMismatch("origin_chain_id"));
             }

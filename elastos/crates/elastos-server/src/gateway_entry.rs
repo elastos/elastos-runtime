@@ -59,7 +59,9 @@ fn report_browser_home_ready(url: &str, no_open: bool) {
     // This is the marker's only production reader. It suppresses the opener
     // and these notices for restarts OR quiet initial starts; it must never
     // select restart-only work. Keep this invariant with LaunchPlan::command.
-    if std::env::var("ELASTOS_UPDATE_RESTART").as_deref() == Ok("1") {
+    if std::env::var("ELASTOS_UPDATE_RESTART").as_deref() == Ok("1")
+        || elastos_server::home_service::service_mode()
+    {
         return;
     }
     eprintln!("Home: {url}");
@@ -67,6 +69,23 @@ fn report_browser_home_ready(url: &str, no_open: bool) {
     if !no_open {
         open_browser(url);
     }
+}
+
+/// A second `elastos home --browser` opens the Home that already runs, or starts
+/// Home's background service. Returns false when Home should start here as before.
+pub async fn reopen_running_home(no_open: bool) -> anyhow::Result<bool> {
+    if elastos_server::home_service::is_controller_host() {
+        return Ok(false);
+    }
+    let data_dir = crate::sources::default_data_dir();
+    let Some(url) = elastos_server::home_service::running_home_url(&data_dir).await? else {
+        return Ok(false);
+    };
+    println!("Home: {url}");
+    if !no_open {
+        crate::open_browser(&url);
+    }
+    Ok(true)
 }
 
 async fn setup_control_plane() -> anyhow::Result<elastos_server::gateway_cmd::GatewayControlPlane> {
@@ -123,8 +142,14 @@ mod tests {
                         .unwrap();
                     assert!(output.status.success(), "{output:?}");
                     let stderr = String::from_utf8(output.stderr).unwrap();
-                    assert_eq!(stderr.contains("Home: http://localhost/home/"), !restarting);
-                    assert_eq!(stderr.contains("Keep this terminal open."), !restarting);
+                    assert_eq!(
+                        stderr.contains("Home: http://localhost/home/"),
+                        !restarting && service != "1"
+                    );
+                    assert_eq!(
+                        stderr.contains("Keep this terminal open."),
+                        !restarting && service != "1"
+                    );
                 }
             }
         }
@@ -135,9 +160,10 @@ mod tests {
     fn home_browser_ready_fixture() {
         let no_open = std::env::var("QUIET_START_TEST_NO_OPEN").unwrap() == "1";
         let restarting = std::env::var("ELASTOS_UPDATE_RESTART").unwrap() == "1";
+        let service = std::env::var("ELASTOS_SERVICE").as_deref() == Ok("1");
         super::browser_home_ready_callback(no_open)("http://localhost/home/");
         OPENED.with_borrow(|opened| {
-            let expected = if no_open || restarting {
+            let expected = if no_open || restarting || service {
                 vec![]
             } else {
                 vec!["http://localhost/home/".to_string()]

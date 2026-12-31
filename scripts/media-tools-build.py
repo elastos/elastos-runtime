@@ -227,6 +227,11 @@ def main():
             shutil.copy2(ffmpeg / name, binary)
             binary.chmod(0o755)
             check_linkage(binary, system, env)
+            if system == "Darwin" and (
+                    os.environ.get("ELASTOS_MACOS_SIGN_IDENTITY")
+                    or os.environ.get("ELASTOS_MACOS_SIGN_REQUIRED") == "1"):
+                signer = Path(__file__).resolve().with_name("macos-codesign.sh")
+                run([str(signer), str(binary)], package, env)
             run([str(binary), "-version"], package, {"PATH": "/usr/bin:/bin"}, True)
         for src, name in ((ffmpeg / "COPYING.GPLv2", "FFmpeg-COPYING.GPLv2"), (x264 / "COPYING", "x264-COPYING")):
             shutil.copyfile(src, package / "licenses" / name)

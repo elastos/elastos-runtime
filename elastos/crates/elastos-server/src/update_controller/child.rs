@@ -14,7 +14,7 @@ use elastos_common::process_lifetime::{parent_pipe, pipe_identity, set_cloexec, 
 // process (the public IPFS store) prove ownership the same way.
 use elastos_common::process_identity::valid_pid;
 pub(crate) use elastos_common::process_identity::{
-    generation_gone, group_descendants, observe_exit, process_identity,
+    generation_gone, group_descendants, is_foreign_owned_live_pid, observe_exit, process_identity,
 };
 #[cfg(test)]
 use elastos_common::process_identity::{linux_stat_group, linux_stat_start};

@@ -358,6 +358,10 @@ def run(args):
             assert play['presented_frames'] > 2 and play['successful_reads'] > 0
             checkpoint('initial_playback', dict(creator_online=creator in homes.gateways,
                        presented_frames=play['presented_frames'], reads=play['successful_reads'],
+                       audio_decoded_bytes=play.get('audio_decoded_bytes', 0),
+                       audio_peak=play.get('audio_max_peak', play.get('audio_peak', 0)),
+                       audio_rms=play.get('audio_rms', 0),
+                       audio_context_state=play.get('audio_context_state'),
                        viewer_sha256=play['viewer_handle_sha256']))
             if full_pool:
                 video = assets['video']
@@ -372,6 +376,9 @@ def run(args):
                 checkpoint('active_buyer_failover', dict(
                     viewer_sha256=scope['handle'], mint=scope['mint'], old_buffer_end=before['old_buffer_end'],
                     playback_time=after['after']['time'], presented_frames=after['after']['presented_frames'],
+                    audio_decoded_bytes=after['after'].get('audio_decoded_bytes', 0),
+                    audio_peak=after['after'].get('audio_max_peak', after['after'].get('audio_peak', 0)),
+                    audio_rms=after['after'].get('audio_rms', 0),
                     prior_max_segment=before['prior_max_segment'], new_segment=read['segment_index'],
                     stopped_at=stopped_ms, read_requested_at=read['requested_at'], read_bytes=read['read_bytes']))
             call('closeViewer', 'buyer')

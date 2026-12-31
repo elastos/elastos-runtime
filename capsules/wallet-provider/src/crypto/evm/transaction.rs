@@ -67,9 +67,7 @@ pub(crate) fn sign_eip155_legacy_transaction(
     ];
     let signing_payload = rlp_list(&signing_items);
     let signing_hash = Keccak256::digest(&signing_payload);
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&signing_hash)
-        .map_err(|err| err.to_string())?;
+    let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
     let signature_bytes = signature.to_bytes();
     let v = chain_id
         .checked_mul(2)

@@ -637,7 +637,7 @@ pub(super) fn content_access_id(seed: u8) -> ContentAccessIdV1 {
 
 pub(super) fn wallet(seed: u8) -> WalletAddress {
     let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-    let encoded = key.verifying_key().to_encoded_point(false);
+    let encoded = key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
     WalletAddress::new(digest[12..].try_into().unwrap())
 }
@@ -2118,9 +2118,8 @@ pub(super) fn release_operation_assembly_input(
         )
         .unwrap();
         let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            key.sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -2204,9 +2203,8 @@ pub(super) fn make_signed_runtime_release_operation_for_envelope_and_epoch_and_r
         )
         .unwrap();
         let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            key.sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()
@@ -2410,17 +2408,20 @@ pub(super) fn chain_evidence_for_request_at(
         ),
         elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationAnyV1::V2(
             operation,
-        ) => (
-            operation.statement().policy_body(),
-            operation.statement().evidence_request(),
-        ),
+        ) => {
+            let stmt = operation
+                .pool_statement()
+                .expect("test mock rights fixture uses PoolServed operation");
+            (stmt.policy_body(), stmt.evidence_request())
+        }
     };
     // A pool can prepare and release in the same second. Its evidence window
     // starts at or after the release, even when the clock has yet to tick.
     let evidence_issued_at = evidence_now.saturating_sub(1).max(
         authenticated
             .as_v2()
-            .map_or(0, |operation| operation.statement().issued_at()),
+            .and_then(|operation| operation.pool_statement())
+            .map_or(0, |stmt| stmt.issued_at()),
     );
     let evidence = RightsEvaluationEvidenceV1::new(
         authenticated.operation_hash(),
@@ -3386,7 +3387,7 @@ impl ProtectedStartupProvider {
                 register_custody_provider(registry, binary, data_dir).await
             }
             Self::Decrypt => {
-                register_protected_content_decrypt_provider(
+                register_unconfined_mock_decrypt_provider_for_tests(
                     registry,
                     binary,
                     runtime_operation_issuer_for_seed(0x41),
@@ -3571,6 +3572,9 @@ pub(super) fn protected_content_decrypt_provider_status() -> Value {
             "supported_operations": PROTECTED_CONTENT_DECRYPT_PROVIDER_OPERATIONS,
             "request_schema": DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
             "response_schema": DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
+            "isolation_tier": elastos_protected_content_contracts::PlaybackIsolationTierV1::NativeSandboxed.as_str(),
+            "max_attestation_bytes": elastos_protected_content_contracts::MAX_TRUST_ATTESTATION_BYTES_V1,
+            "attestation_supported": false,
         }
     })
 }
@@ -4204,6 +4208,7 @@ pub(super) fn media_preparation_source_input(
     principal_id: &str,
 ) -> RuntimeCustodyLibrarySourceInput {
     RuntimeCustodyLibrarySourceInput {
+        expected_revision: None,
         listing: None,
         object_uri: format!(
             "{}/Documents/source.mp4",
@@ -5250,13 +5255,11 @@ impl Provider for LibraryReleaseWalletProvider {
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
         let key = WalletSigningKey::from_slice(&[7; 32])
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(
-                &rights_request
-                    .signing_hash()
-                    .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
-            )
-            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        let (signature, recovery_id) = key.sign_prehash_recoverable(
+            &rights_request
+                .signing_hash()
+                .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
+        );
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         let signed = WalletSignedRightsRequestV1::new(rights_request, signature_bytes)
@@ -5398,13 +5401,11 @@ impl Provider for ManagedReleaseWalletProvider {
                 .map_err(|error| ProviderError::Provider(error.to_string()))?;
             let key = WalletSigningKey::from_slice(&[7; 32])
                 .map_err(|error| ProviderError::Provider(error.to_string()))?;
-            let (signature, recovery_id) = key
-                .sign_prehash_recoverable(
-                    &rights_request
-                        .signing_hash()
-                        .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
-                )
-                .map_err(|error| ProviderError::Provider(error.to_string()))?;
+            let (signature, recovery_id) = key.sign_prehash_recoverable(
+                &rights_request
+                    .signing_hash()
+                    .map_err(|error| ProviderError::Provider(format!("{error:?}")))?,
+            );
             let mut signature_bytes = signature.to_bytes().to_vec();
             signature_bytes.push(recovery_id.to_byte());
             let signed = WalletSignedRightsRequestV1::new(rights_request, signature_bytes)

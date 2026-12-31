@@ -559,6 +559,7 @@ pub(crate) const ROUTE_PUBLIC_IPFS: &str = "/api/apps/creator/public-ipfs";
 // A4: the public metadata card in Inbox, one kind per state (amendment
 // §1.3), and its two actions.
 pub(crate) const INBOX_KIND_PUBLIC_METADATA_CONSENT: &str = "public_metadata_consent";
+pub(crate) const INBOX_KIND_PUBLIC_METADATA_OFF: &str = "public_metadata_off";
 pub(crate) const INBOX_KIND_PUBLIC_METADATA_SHARING: &str = "public_metadata_sharing";
 pub(crate) const INBOX_KIND_PUBLIC_METADATA_PAUSED: &str = "public_metadata_paused";
 pub(crate) const INBOX_KIND_PUBLIC_METADATA_STOPPING: &str = "public_metadata_stopping";
@@ -583,6 +584,11 @@ pub(crate) const PUBLIC_STORE_SURFACE: &[SurfaceItem] = &[
     ),
     pending(
         INBOX_KIND_PUBLIC_METADATA_CONSENT,
+        INBOX_KIND,
+        STAGE_META_PUBLIC,
+    ),
+    pending(
+        INBOX_KIND_PUBLIC_METADATA_OFF,
         INBOX_KIND,
         STAGE_META_PUBLIC,
     ),

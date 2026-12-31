@@ -29,7 +29,7 @@ async function fixture() {
       html(`<link rel="stylesheet" href="/apps/home-gui/elastos-ui.css"><link rel="stylesheet" href="/apps/home-gui/style.css">${template}<script src="/apps/home-gui/elastos-theme.js"></script><script type="module">
         import * as core from '/apps/home-gui/shell-core.js?v=home-20261101d';
         import * as windows from '/apps/home-gui/shell-windows.js?v=home-20261101d';
-        import * as surface from '/apps/home-gui/shell-surface.js?v=home-20261101d';
+        import * as surface from '/apps/home-gui/shell-surface.js?v=home-20261226a';
         let serial=0;
         for(const node of document.querySelectorAll('[data-home-gui-hidden-by-host]')) {node.hidden=false;node.inert=false;}
         import * as control from '/apps/home-gui/shell-control-centre.js';
@@ -132,7 +132,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       assert.deepEqual(await inbox.locator("#entry-detail button").allTextContents(), ["Open System", "Dismiss"]);
       assert.equal(await inbox.locator("#pending-count").textContent(),"0");
       assert.equal(await inbox.locator("#review-count").textContent(),"0");
-      await inbox.getByRole("button",{name:"Needs Review"}).click();
+      await inbox.locator('[data-filter="review"]').click();
       assert.equal(await inbox.getByRole("button",{name:"Open System",exact:true}).count(),0);
       await inbox.getByRole("button",{name:/^All/}).click();
       assert.equal(await inbox.locator(".entry-row-unread").count(),1);

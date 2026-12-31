@@ -48,6 +48,10 @@ pub(crate) enum RuntimeMarketBuyRefusal {
     InsufficientAllowance,
     /// The buyer's wallet holds no native coin to pay network fees.
     InsufficientGas,
+    /// Fresh purchase blocked because metadata declares an unsupported protection format.
+    UnsupportedProtection,
+    /// Fresh purchase blocked because protection compatibility could not be verified.
+    CompatibilityUnverified,
 }
 
 impl RuntimeMarketBuyRefusal {
@@ -67,6 +71,8 @@ impl RuntimeMarketBuyRefusal {
             Self::InsufficientBalance => "insufficient_balance",
             Self::InsufficientAllowance => "insufficient_allowance",
             Self::InsufficientGas => "insufficient_gas",
+            Self::UnsupportedProtection => "unsupported_protection",
+            Self::CompatibilityUnverified => "compatibility_unverified",
         }
     }
 
@@ -200,7 +206,9 @@ async fn market_purchase_adoption_state(
     registry: &Arc<ProviderRegistry>,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> &'static str {
-    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase).await {
+    match adopt_runtime_market_purchase(state, registry, &purchase.principal_id, purchase, true)
+        .await
+    {
         Ok(outcome) => {
             if let crate::protected_content_market::AdoptionOutcome::NotYet(reason) = &outcome {
                 tracing::debug!(%reason, "market purchase complete; adoption is not possible yet");
@@ -243,6 +251,7 @@ pub(crate) async fn adopt_runtime_market_purchase(
     registry: &Arc<ProviderRegistry>,
     principal_id: &str,
     record: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+    discover: bool,
 ) -> anyhow::Result<crate::protected_content_market::AdoptionOutcome> {
     use crate::protected_content_market::AdoptionOutcome;
     if record.principal_id != principal_id {
@@ -352,11 +361,17 @@ pub(crate) async fn adopt_runtime_market_purchase(
         &profile_did,
         record,
         &dataset,
+        discover,
     )
     .await
     {
         Ok(listing) => listing,
-        Err(error) if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error) => {
+        Err(error)
+            if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(&error)
+                || error
+                    .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyUnresolved>()
+                    .is_some() =>
+        {
             return Ok(AdoptionOutcome::CustodyElsewhere)
         }
         Err(error) => return Ok(AdoptionOutcome::NotYet(format!("{error:#}"))),
@@ -714,132 +729,18 @@ async fn runtime_market_item_already_owned(
         entry.chain_namespace == item.chain_namespace
             && entry.ledger.eq_ignore_ascii_case(&item.ledger)
             && entry.token_id.eq_ignore_ascii_case(&item.token_id)
-            && matches!(entry.access_state.as_str(), "creator" | "purchased")
+            && entry.access_state == "creator"
     }) {
         return Ok(true);
     }
     let request_id = format!("market-purchase-owned:{}:{}", item.ledger, item.token_id);
-    let access = match item.kid.as_deref() {
-        Some(kid) => {
-            resolve_runtime_custody_item_access(
-                state,
-                &item.chain_namespace,
-                &item.network,
-                kid,
-                buyer_account,
-                &request_id,
-            )
-            .await
-        }
-        // R50: no KID, so the chain is asked by the item itself. An item
-        // owned through another Home or ela.city is refused here, before
-        // anything is raised.
-        None => resolve_runtime_market_item_access(state, item, buyer_account, &request_id).await,
-    }
-    .map_err(purchase_unavailable!())?;
-    Ok(access.is_some())
-}
-
-/// Fallback signal only: an error whose chain names a revert (the node keeps
-/// its own verdict in the message). The mined receipt's `status` is the
-/// authoritative signal; a revert known only from these words proves nothing
-/// is spent, so its attempt is kept and the answer is the plain failure (M1).
-fn runtime_market_buy_error_is_revert(error: &anyhow::Error) -> bool {
-    format!("{error:#}").to_ascii_lowercase().contains("revert")
-}
-
-/// A receipt -- as a completion carries it, or as the `receipt` op answers --
-/// whose `status` says the transaction was mined and reverted.
-pub(super) fn runtime_market_receipt_reverted(receipt: Option<&serde_json::Value>) -> bool {
-    receipt
-        .and_then(|receipt| receipt.pointer("/receipt/status"))
-        .and_then(serde_json::Value::as_str)
-        == Some("0x0")
-}
-
-/// What the chain's receipt says about a confirmed buy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeMarketBuyReceipt {
-    /// Mined, `status` 0x1: the buy landed.
-    Succeeded,
-    /// Mined, `status` 0x0: the buy reverted.
-    Reverted,
-    /// Absent, unreadable, or not this transaction's.
-    Unknown,
-}
-
-/// `receipt`'s verdict on transaction `hash` on `network`, when it is a
-/// receipt of that transaction; `Unknown` otherwise.
-fn runtime_market_receipt_verdict(
-    receipt: &serde_json::Value,
-    network: &str,
-    hash: &str,
-) -> RuntimeMarketBuyReceipt {
-    let about_this_buy = receipt.get("network").and_then(serde_json::Value::as_str)
-        == Some(network)
-        && receipt
-            .pointer("/receipt/transactionHash")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|observed| observed.eq_ignore_ascii_case(hash));
-    match receipt
-        .pointer("/receipt/status")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("0x1") if about_this_buy => RuntimeMarketBuyReceipt::Succeeded,
-        Some("0x0") if about_this_buy => RuntimeMarketBuyReceipt::Reverted,
-        _ => RuntimeMarketBuyReceipt::Unknown,
-    }
-}
-
-/// The confirmed buy `hash`'s receipt: the one the Wallet observed when the
-/// buy confirmed (`observed`), or else the chain's own answer now. Anything
-/// the chain cannot answer, or a receipt that is absent or not for this
-/// transaction, is `Unknown`: the attempt keeps waiting, never decided on a
-/// guess.
-async fn runtime_market_buy_receipt(
-    state: &GatewayState,
-    network: &str,
-    hash: &str,
-    observed: Option<&serde_json::Value>,
-) -> RuntimeMarketBuyReceipt {
-    if let Some(verdict) = observed
-        .map(|receipt| runtime_market_receipt_verdict(receipt, network, hash))
-        .filter(|verdict| *verdict != RuntimeMarketBuyReceipt::Unknown)
-    {
-        return verdict;
-    }
-    // Reads the latest block, not a finalized one. Acceptable: a reorg that
-    // un-reverts this buy leaves the item owned, and the next attempt's
-    // already_owned check refuses to buy it again.
-    match wallet_chain_provider_data(
+    super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
         state,
-        serde_json::json!({ "op": "receipt", "network": network, "hash": hash }),
+        item,
+        buyer_account,
+        &request_id,
     )
     .await
-    {
-        Ok(answer) => runtime_market_receipt_verdict(&answer, network, hash),
-        Err((status, message)) => {
-            tracing::debug!(
-                status = status.as_u16(),
-                error = %message,
-                "market purchase: the buy receipt could not be read"
-            );
-            RuntimeMarketBuyReceipt::Unknown
-        }
-    }
-}
-
-/// Whether the confirmed buy transaction `hash` was mined and reverted, as
-/// the chain's own receipt says. Anything the chain cannot answer, or a
-/// receipt that is absent or not for this transaction, is "not known to have
-/// reverted": the attempt keeps waiting, never retired on a guess.
-pub(super) async fn runtime_market_buy_mined_reverted(
-    state: &GatewayState,
-    network: &str,
-    hash: &str,
-) -> bool {
-    runtime_market_buy_receipt(state, network, hash, None).await
-        == RuntimeMarketBuyReceipt::Reverted
 }
 
 /// A driver whose attempt is no longer the recorded one -- retired, or
@@ -960,12 +861,10 @@ async fn resume_runtime_market_attempt(
 
 /// `buy_offer`: buy one copy of any live offer, on the terms the buyer saw.
 ///
-/// D1 -- buy and read are separate workflows. This function deliberately
-/// never calls `verify_fresh_runtime_custody_availability`, and runs no
-/// availability receipt, content verification, draft rebuild or
-/// `manifest.json` read. Those answer "can I open it", which is the open
-/// path's question; the access token this buys exists on chain whether or
-/// not any file is retrievable, so nothing about the content decides a buy.
+/// Fresh and unraised purchases verify protection compatibility and hosting
+/// pool custody availability BEFORE raising any Wallet allowance or payment
+/// approval (no rights-only purchases in RC5). Already-raised or completed
+/// purchases are never blocked here and reconcile without charging again.
 pub(crate) async fn runtime_custody_buy_offer_via_gateway(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -989,14 +888,67 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         &item,
     )?;
     if let Some(attempt) = existing.as_ref() {
-        if preflight_existing_market_attempt(state, authority, attempt, &item, &asset_uri, &agreed)
-            .await?
+        if matches!(
+            attempt.progress,
+            crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+        ) {
+            let same_account = attempt.account_id == resolved_buyer.account_id
+                && attempt
+                    .address
+                    .eq_ignore_ascii_case(&resolved_buyer.address);
+            let recorded_buyer = if same_account {
+                resolved_buyer.clone()
+            } else {
+                RuntimeCustodyCreatorAccount {
+                    account_id: attempt.account_id.clone(),
+                    address: attempt.address.clone(),
+                    external_signer: false,
+                    connector_id: None,
+                }
+            };
+            let check_id = format!("market-purchase-recheck:{}", attempt.attempt_id);
+            let still_owned =
+                super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
+                    state,
+                    &attempt.item,
+                    &recorded_buyer,
+                    &check_id,
+                )
+                .await?;
+            if still_owned {
+                if same_account {
+                    return Ok(runtime_market_completed_answer(state, &registry, attempt).await);
+                }
+                return Err(runtime_market_buy_refused(
+                    RuntimeMarketBuyRefusal::AlreadyOwned,
+                    line!(),
+                ));
+            }
+            let _ = crate::protected_content_market::archive_completed_runtime_market_purchase(
+                &state.data_dir,
+                &input.principal_id,
+                &item,
+                &attempt.attempt_id,
+            )
+            .map_err(purchase_unavailable!())?;
+            super::gateway_marketplace_buy_reconcile::archive_terminal_listing_purchase_for_item(
+                &state.data_dir,
+                &input.principal_id,
+                &item,
+                &recorded_buyer,
+            )
+            .map_err(purchase_unavailable!())?;
+            existing = None;
+        } else if preflight_existing_market_attempt(
+            state, authority, attempt, &item, &asset_uri, &agreed,
+        )
+        .await?
         {
             existing = None;
         }
     }
     let mut resuming = existing.is_some();
-    let (purchase, buyer_account) = match existing {
+    let (purchase, buyer_account, item_title) = match existing {
         Some(existing) => match resume_runtime_market_attempt(
             state,
             &registry,
@@ -1009,7 +961,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         .await?
         {
             std::ops::ControlFlow::Break(answer) => return Ok(answer),
-            std::ops::ControlFlow::Continue(resumed) => resumed,
+            std::ops::ControlFlow::Continue((purchase, buyer_account)) => {
+                (purchase, buyer_account, None)
+            }
         },
         None => {
             let buyer_account = resolved_buyer.clone();
@@ -1025,10 +979,47 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 )
                 .map_err(purchase_unavailable!())?
             {
-                return Err(runtime_market_listing_purchase_refusal(
-                    &listing_purchase,
-                    line!(),
-                ));
+                let is_terminal = matches!(
+                    listing_purchase.progress,
+                    crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
+                        | crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Granted { .. }
+                );
+                if !is_terminal {
+                    return Err(runtime_market_listing_purchase_refusal(
+                        &listing_purchase,
+                        line!(),
+                    ));
+                }
+                let listing_buyer = RuntimeCustodyCreatorAccount {
+                    account_id: listing_purchase.account_id.clone(),
+                    address: listing_purchase.address.clone(),
+                    external_signer: false,
+                    connector_id: None,
+                };
+                let check_id = format!(
+                    "market-purchase-listing-recheck:{}:{}",
+                    item.ledger, item.token_id
+                );
+                let still_owned =
+                    super::gateway_marketplace_buy_reconcile::buyer_currently_has_chain_access(
+                        state,
+                        &item,
+                        &listing_buyer,
+                        &check_id,
+                    )
+                    .await?;
+                if still_owned {
+                    return Err(runtime_market_listing_purchase_refusal(
+                        &listing_purchase,
+                        line!(),
+                    ));
+                }
+                let _ =
+                    crate::protected_content_runtime::archive_completed_runtime_custody_purchase(
+                        &state.data_dir,
+                        &listing_purchase,
+                    )
+                    .map_err(purchase_unavailable!())?;
             }
             if runtime_market_item_already_owned(state, &input.principal_id, &item, &buyer_account)
                 .await?
@@ -1038,9 +1029,6 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
-            // Before anything is asked of the Wallet: an item whose pool this
-            // Home cannot reach could not be opened here (Plan B T4.7).
-            runtime_market_buy_custody_guard(state, &item, &asset_uri).await?;
             let plan = read_runtime_custody_purchase_plan(state, &item, &agreed.seller).await?;
             if let Some(refusal) = runtime_market_terms_changed(&agreed, plan.as_ref()) {
                 return Err(runtime_market_buy_refused(refusal, line!()));
@@ -1056,6 +1044,58 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
+            // Enforce one purchase eligibility rule for fresh purchases before
+            // raising any Wallet request. Existing and interrupted attempts
+            // resumed above are never blocked.
+            let folder_cid = asset_uri.strip_prefix("elastos://").unwrap_or(&asset_uri);
+            let (item_title, metadata) =
+                match super::gateway_marketplace_listing::fetch_market_shared_metadata(
+                    state, folder_cid,
+                )
+                .await
+                {
+                    Ok(metadata) => {
+                        let compatibility =
+                            super::gateway_marketplace_listing::classify_metadata_playback_compatibility(
+                                &metadata,
+                            );
+                        let readability =
+                            super::gateway_marketplace_listing::market_listing_readability(
+                                &metadata,
+                            );
+                        match (compatibility, readability) {
+                            ("elastos", "verified") => (
+                                sanitize_purchase_display_title(
+                                    metadata.get("name").and_then(serde_json::Value::as_str),
+                                ),
+                                metadata,
+                            ),
+                            ("elastos_legacy" | "incompatible_lit" | "incompatible", _) => {
+                                return Err(runtime_market_buy_refused(
+                                    RuntimeMarketBuyRefusal::UnsupportedProtection,
+                                    line!(),
+                                ));
+                            }
+                            _ => {
+                                return Err(runtime_market_buy_refused(
+                                    RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                                    line!(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        return Err(runtime_market_buy_refused(
+                            RuntimeMarketBuyRefusal::CompatibilityUnverified,
+                            line!(),
+                        ));
+                    }
+                };
+            // Verify hosting pool custody availability before checking funds
+            // or raising any Wallet allowance/payment request. Already-raised
+            // and settled purchases resumed above are never blocked.
+            runtime_market_buy_custody_guard_with_metadata(state, &item, folder_cid, &metadata)
+                .await?;
             // The agreed terms, as the chain spells them: equal to what the
             // buyer agreed to (checked just above), canonical, and carrying
             // the processor an ERC-20 offer pays through.
@@ -1070,32 +1110,17 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                 asset_uri: &asset_uri,
                 attempt_id: &attempt_id,
             };
-            let approval_request = match plan.steps.as_slice() {
-                [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
-                    Some(runtime_custody_purchase_transaction_request(
-                        &input.principal_id,
-                        &buyer_account,
-                        &item,
-                        &offer,
-                        &binding,
-                        approval,
-                    )?)
-                }
-                [buy] if buy.stage == "buy" => None,
-                _ => return Err(purchase_unavailable_missing!()()),
-            };
-            let buy_step = plan
-                .steps
-                .last()
-                .ok_or_else(purchase_unavailable_missing!())?;
-            let buy_request = runtime_custody_purchase_transaction_request(
+            let (approval_request, buy_request) = build_purchase_stage_requests(
+                state,
                 &input.principal_id,
                 &buyer_account,
                 &item,
                 &offer,
                 &binding,
-                buy_step,
-            )?;
+                &plan.steps,
+                item_title.as_deref(),
+            )
+            .await?;
             let now = crate::auth::now_ts();
             let purchase = crate::protected_content_market::RuntimeMarketPurchaseRecord {
                 schema: crate::protected_content_market::RUNTIME_MARKET_PURCHASE_SCHEMA_V1
@@ -1132,7 +1157,7 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
             .map_err(purchase_unavailable!())?
             {
                 crate::protected_content_market::RuntimeMarketCreateOutcome::Created => {
-                    (purchase, buyer_account)
+                    (purchase, buyer_account, item_title)
                 }
                 crate::protected_content_market::RuntimeMarketCreateOutcome::Existing(winner) => {
                     resuming = true;
@@ -1149,7 +1174,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     .await?
                     {
                         std::ops::ControlFlow::Break(answer) => return Ok(answer),
-                        std::ops::ControlFlow::Continue(resumed) => resumed,
+                        std::ops::ControlFlow::Continue((purchase, buyer_account)) => {
+                            (purchase, buyer_account, None)
+                        }
                     }
                 }
                 crate::protected_content_market::RuntimeMarketCreateOutcome::ListingPurchase(
@@ -1170,65 +1197,9 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
         purchase,
         buyer_account,
         resuming,
+        item_title,
     )
     .await
-}
-
-/// Refuse a buy, before any Wallet request, unless this Home can reach the
-/// pool that keeps the item's keys (Plan B T4.7: its own, one it serves or
-/// one it added) -- or the item is not one this Home would hold at all. It
-/// fails closed: a document, KID binding or custody state that cannot be
-/// read now is `unavailable`, and the same Buy tries again; a pool this Home
-/// cannot reach is `custody_elsewhere`.
-pub(super) async fn runtime_market_buy_custody_guard(
-    state: &GatewayState,
-    item: &crate::protected_content_market::RuntimeMarketItem,
-    asset_uri: &str,
-) -> anyhow::Result<()> {
-    let folder_cid = asset_uri
-        .strip_prefix("elastos://")
-        .ok_or_else(purchase_unavailable_missing!())?;
-    runtime_market_buy_custody_verdict(
-        runtime_market_buy_item_custody(state, item, folder_cid).await,
-    )
-}
-
-/// The guard's answer for one [`MarketItemCustody`]: only `Unresolved` is
-/// `custody_elsewhere`; `Unknown` is `unavailable` and the same Buy retries.
-pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> anyhow::Result<()> {
-    match custody {
-        MarketItemCustody::Pool | MarketItemCustody::NotHeldHere => Ok(()),
-        MarketItemCustody::Unresolved => Err(runtime_market_buy_refused(
-            RuntimeMarketBuyRefusal::CustodyElsewhere,
-            line!(),
-        )),
-        MarketItemCustody::Unknown => {
-            tracing::debug!(
-                "market purchase: custody cannot be compared now; refused before payment"
-            );
-            Err(purchase_unavailable_missing!()())
-        }
-    }
-}
-
-/// Whether `attempt` has asked the Wallet for nothing yet: no stage
-/// confirmed, and the first stage's approval never raised.
-pub(super) fn runtime_market_attempt_unraised(
-    state: &GatewayState,
-    attempt: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
-) -> bool {
-    let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
-        confirmed_approval: None,
-        confirmed_buy: None,
-    } = &attempt.progress
-    else {
-        return false;
-    };
-    let first = attempt
-        .approval_stage
-        .as_ref()
-        .unwrap_or(&attempt.acquisition_stage);
-    !runtime_transaction_approval_raised(state, &attempt.principal_id, &first.approval_request_id)
 }
 
 /// Access evidence: from `hasAccessByContentId` asked with the item's proven
@@ -1289,6 +1260,7 @@ async fn drive_runtime_market_purchase(
     mut purchase: crate::protected_content_market::RuntimeMarketPurchaseRecord,
     buyer_account: RuntimeCustodyCreatorAccount,
     resuming: bool,
+    item_title: Option<String>,
 ) -> anyhow::Result<serde_json::Value> {
     // Every write is conditional on this attempt still being the recorded
     // one (R26): `Ok(false)` means it was retired or superseded, and the
@@ -1303,30 +1275,23 @@ async fn drive_runtime_market_purchase(
         asset_uri: &asset_uri,
         attempt_id: &attempt_id,
     };
-    let approval_request = purchase
-        .approval_stage
-        .as_ref()
-        .map(|stage| {
-            validate_runtime_custody_purchase_stage_request(
-                &purchase.principal_id,
-                &buyer_account,
-                &purchase.item,
-                &purchase.offer,
-                &binding,
-                stage,
-                "approval",
-            )
-        })
-        .transpose()?;
-    let buy_request = validate_runtime_custody_purchase_stage_request(
+    let resolved_item_title = if resuming {
+        resolve_recorded_market_purchase_title(state, &purchase).await
+    } else {
+        item_title
+    };
+    let (approval_request, buy_request) = validate_purchase_stage_requests(
+        state,
         &purchase.principal_id,
         &buyer_account,
         &purchase.item,
         &purchase.offer,
         &binding,
+        purchase.approval_stage.as_ref(),
         &purchase.acquisition_stage,
-        "buy",
-    )?;
+        resolved_item_title.as_deref(),
+    )
+    .await?;
 
     if let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. } =
         purchase.progress
@@ -1367,6 +1332,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;
@@ -1427,6 +1393,21 @@ async fn drive_runtime_market_purchase(
         if (resuming || approval_request.is_some()) && buy_unraised() {
             check_unraised_market_offer(state, &purchase).await?;
         }
+        if !approval_unconfirmed
+            && buy_unraised()
+            && runtime_transaction_approval_confirmed_unraised(
+                state,
+                authority,
+                &purchase.acquisition_stage.approval_request_id,
+            )
+            .await
+        {
+            // Allowance confirmed, buy payment not yet raised in Runtime or
+            // Wallet: verify hosting custody before raising the first payment
+            // request without retiring the attempt so the confirmed allowance is
+            // preserved for resumption when custody returns.
+            runtime_market_buy_custody_guard(state, &purchase.item, &purchase.asset_uri).await?;
+        }
         let buy_completion =
             match complete_runtime_custody_purchase_stage(state, authority, &buy_request).await {
                 Ok(outcome) => outcome,
@@ -1453,6 +1434,7 @@ async fn drive_runtime_market_purchase(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire_runtime_market_attempt(state, &purchase)?;

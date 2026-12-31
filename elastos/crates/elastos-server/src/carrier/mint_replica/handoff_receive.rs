@@ -8,7 +8,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use elastos_protected_content_contracts::{
-    CanonicalContract, SignedPoolMintHandoffV1, SignedPoolMintShareAnyV1,
+    CanonicalContract, SignedPoolMintHandoffAnyV1, SignedPoolMintShareAnyV1,
 };
 use elastos_protected_content_custody::NodeLocalShareStoreV1;
 use elastos_runtime::provider::{ProviderError, ProviderRegistry};
@@ -41,7 +41,7 @@ pub(crate) async fn receive_wire(
         ciphertext_cid,
     } = serde_json::from_value(request)?;
     ensure!(mint_handoff.len() <= super::handoff::MAX_ENCODED_HANDOFF_BYTES);
-    let signed = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(mint_handoff)?)?;
+    let signed = SignedPoolMintHandoffAnyV1::from_canonical_bytes(&STANDARD.decode(mint_handoff)?)?;
     receive(
         registry,
         data_dir,
@@ -58,7 +58,7 @@ pub(crate) async fn receive_wire(
 fn authorize(
     data_dir: &Path,
     holder_did: &str,
-    handoff: &SignedPoolMintHandoffV1,
+    handoff: &SignedPoolMintHandoffAnyV1,
     now: u64,
 ) -> Result<(
     PathBuf,
@@ -73,9 +73,9 @@ fn authorize(
             <= elastos_protected_content_contracts::MAX_REMOTE_SHARE_ADMISSION_BYTES_V1
     );
     let descriptor = super::handoff::verify_holder(data_dir, holder_did, handoff, now)?;
-    let statement = handoff.verify_at(now)?;
+    handoff.verify_at(now)?;
     let verified = descriptor.verify(now)?;
-    let recipient = statement.record().selected_node_public_key();
+    let recipient = handoff.record().selected_node_public_key();
     let receiver_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .context("custody handoff receiver identity is absent")?;
     ensure!(verified
@@ -91,7 +91,7 @@ async fn receive(
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
     authenticated_holder_did: &str,
-    handoff: &SignedPoolMintHandoffV1,
+    handoff: &SignedPoolMintHandoffAnyV1,
     listing_cid: &str,
     ciphertext_cid: &str,
 ) -> Result<Value> {
@@ -135,13 +135,11 @@ async fn receive(
     );
     ensure!(
         crate::protected_content_runtime::listing_pool_mint_share(&package)?
-            == Some(SignedPoolMintShareAnyV1::from(
-                handoff.statement().mint_share().clone()
-            )),
+            == Some(handoff.mint_share_any()),
         "listing names a different signed mint"
     );
     crate::protected_content_runtime::verify_mint_handoff_listing(registry, &package).await?;
-    let share = SignedPoolMintShareAnyV1::from(handoff.statement().mint_share().clone());
+    let share = handoff.mint_share_any();
     let ciphertext = super::super::stage_member_copy(
         registry,
         data_dir,
@@ -176,25 +174,20 @@ async fn receive(
     let holder = authenticated_holder_did.to_owned();
     let handoff = handoff.clone();
     let minter = crate::carrier::public_key_to_did(&iroh::PublicKey::from_bytes(
-        handoff
-            .statement()
-            .mint_share()
-            .statement()
-            .minter_runtime_issuer()
-            .as_bytes(),
+        handoff.mint_share_any().minter_runtime_issuer().as_bytes(),
     )?)?;
-    let statement = handoff.statement().mint_share().clone();
+    let share: SignedPoolMintShareAnyV1 = handoff.mint_share_any();
     let listing_cid = listing_cid.to_owned();
     let ciphertext_cid = ciphertext_cid.to_owned();
-    let incoming = NodeLocalShareStoreV1::handoff_storage_bytes(&handoff)?;
+    let incoming = NodeLocalShareStoreV1::handoff_any_storage_bytes(&handoff)?;
     let write = async move {
         let custody_guard = crate::custody_consent::lock_custody_writes().await;
         let (root, _) = authorize(&data_dir, &holder, &handoff, super::now_secs())
             .map_err(|_| ProviderError::Provider("custody handoff authority changed".into()))?;
-        let statement = handoff.statement();
-        let node = statement.record().selected_node_public_key();
-        let minter = statement.mint_share().statement().minter_runtime_issuer();
-        let access_id = statement.mint_share().statement().content_access_id();
+        let node = handoff.record().selected_node_public_key();
+        let mint_share = handoff.mint_share_any();
+        let minter = mint_share.minter_runtime_issuer();
+        let access_id = mint_share.content_access_id();
         let store = NodeLocalShareStoreV1::new(node, custody_provider::node_share_store_dir(&root));
         let held = store.clone();
         let admission_dir = data_dir.clone();
@@ -208,13 +201,7 @@ async fn receive(
                 if current_root != root {
                     return Err(ProviderError::Provider("custody handoff root changed".into()));
                 }
-                let pool_authority = *handoff
-                    .statement()
-                    .mint_share()
-                    .statement()
-                    .pool()
-                    .issuer()
-                    .as_bytes();
+                let pool_authority = *mint_share.pool().issuer().as_bytes();
                 let mint_handoff = STANDARD.encode(
                     handoff
                         .canonical_bytes()
@@ -259,12 +246,12 @@ async fn receive(
     if response["status"] != "ok" {
         return Ok(response);
     }
-    let share = SignedPoolMintShareAnyV1::from(statement);
+    let response_share = share;
     super::super::keep_handoff_member_copies(
         registry,
         &copy_data_dir,
         &minter,
-        &share,
+        &response_share,
         [(&listing_cid, staged), (&ciphertext_cid, ciphertext)],
     )
     .await

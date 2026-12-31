@@ -16,6 +16,16 @@ export const BALANCE_NETWORKS = Object.freeze({
   "bip122:000000000019d6689c085ae165831e93": { network: "btc-mainnet", symbol: "BTC", decimals: 8 },
 });
 
+export const ERC20_BALANCE_TOKENS = Object.freeze([
+  Object.freeze({
+    chainNamespace: "eip155:8453",
+    network: "base-mainnet",
+    tokenAddress: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    symbol: "USDC",
+    decimals: 6,
+  }),
+]);
+
 export const CHAIN_LABELS = Object.freeze({
   "eip155:1": "Ethereum",
   "eip155:20": "Elastos Smart Chain",
@@ -132,38 +142,60 @@ export function isEvmChainNamespace(namespace) {
   return value === "eip155" || value.startsWith("eip155:");
 }
 
+function validPrice(prices, symbol) {
+  const price = prices?.[symbol]?.usd;
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+// The hero and the account cards must agree on what constitutes a complete total.
+export function balanceSummary(assets, prices, currency) {
+  const failed = new Set(assets
+    .filter(asset => asset.unavailable || (asset.available && !Number.isFinite(asset.amount)))
+    .map(asset => asset.symbol));
+  if (failed.size) {
+    const label = failed.size === 1 ? [...failed][0] : "balances";
+    return { text: "—", hint: `Couldn’t load ${label}.`, retry: true };
+  }
+  if (!assets.length || assets.some(asset => !asset.available)) {
+    return { text: "—", hint: "Loading balances" };
+  }
+  const funded = assets.filter(asset => asset.amount > 0);
+  const symbol = currency.toUpperCase();
+  // A confirmed zero or a sum in the requested unit needs no exchange rate.
+  if (funded.every(asset => asset.symbol === symbol)) {
+    const amount = funded.reduce((sum, asset) => sum + asset.amount, 0);
+    return { text: formatCurrency(amount, currency) };
+  }
+  let usd = 0;
+  for (const asset of funded) {
+    const price = validPrice(prices, asset.symbol);
+    if (!price) return { text: "—", hint: "Prices unavailable.", retry: true };
+    usd += asset.amount * price;
+  }
+  if (currency !== "usd" && !validPrice(prices, symbol)) {
+    return { text: "—", hint: `${symbol} price unavailable.`, retry: true };
+  }
+  return { text: formatMoney(usd, currency, prices), converted: true };
+}
+
 export function accountDisplayBalance(account, prices, displayCurrency) {
-  if (!account.balanceAvailable) {
-    return "—";
-  }
-  if (account.amount > 0 && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
-    return account.symbol
-      ? `${formatAmount(account.amount)} ${account.symbol}`
-      : formatAmount(account.amount);
-  }
-  if (account.priceAvailable || Object.keys(prices).length > 0) {
-    return formatMoney(account.usd, displayCurrency, prices);
-  }
-  return `${formatAmount(account.amount)} ${account.symbol}`;
+  return balanceSummary(account.allAssets ?? account.assets ?? [], prices, displayCurrency).text;
 }
 
 export function formatMoney(usd, currency, prices) {
-  if (!Number.isFinite(usd)) {
-    return "—";
-  }
-  if (currency === "ela") {
-    const price = prices.ELA?.usd;
-    return price ? `${formatAmount(usd / price, 4)} ELA` : "—";
-  }
-  if (currency === "btc") {
-    const price = prices.BTC?.usd;
-    return price ? `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}` : "—";
-  }
+  const rate = currency === "usd" ? 1 : validPrice(prices, currency.toUpperCase());
+  return rate ? formatCurrency(usd / rate, currency) : "—";
+}
+
+function formatCurrency(amount, currency) {
+  if (!Number.isFinite(amount)) return "—";
+  if (currency === "ela") return `${formatAmount(amount, 4)} ELA`;
+  if (currency === "btc") return `₿ ${formatAmount(amount, amount < 0.001 ? 6 : 4)}`;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
-    maximumFractionDigits: usd > 1000 ? 0 : 2,
-  }).format(usd);
+    maximumFractionDigits: amount > 1000 ? 0 : 2,
+  }).format(amount);
 }
 
 export function formatAmount(value, maxFractionDigits = 6) {
@@ -179,10 +211,7 @@ export function delta24h(accounts, prices) {
   let nowTotal = 0;
   let prevTotal = 0;
   for (const account of accounts) {
-    const assets = Array.isArray(account.assets) && account.assets.length > 0
-      ? account.assets
-      : [{ symbol: account.symbol, amount: account.amount }];
-    for (const asset of assets) {
+    for (const asset of account.assets) {
       const price = prices[asset.symbol];
       if (!price || !asset.amount) {
         continue;
@@ -271,19 +300,64 @@ export function requestTiming(request) {
   return parts.join(" · ");
 }
 
+const REQUEST_INTENT_TITLES = {
+  auth_challenge: "Review sign-in request",
+  capability_grant: "Review access request",
+  credential: "Sign a credential",
+  publish_envelope: "Review publishing request",
+  transaction_intent: "Send transaction",
+  browser_account_access: "Share your wallet address with this site",
+  browser_personal_sign: "Sign a message",
+  browser_typed_data_sign: "Sign typed data",
+  bitcoin_bip322_proof: "Confirm this Bitcoin account is yours",
+  revocation: "Review request",
+};
+
+const TRANSACTION_OPERATION_TITLES = {
+  protected_content_purchase_approval: "Spending limit",
+  protected_content_purchase_buy: "Purchase payment",
+  protected_content_creator_mint: "Publish release",
+  protected_content_channel_create: "Create channel",
+  protected_content_earnings_withdraw: "Withdraw earnings",
+  protected_content_resale_approval: "Resale approval",
+  protected_content_resale_list: "List for resale",
+  protected_content_resale_cancel: "Cancel resale listing",
+  protected_content_resale_revoke: "Revoke resale approval",
+};
+
+export function hasKnownOperationTitle(request) {
+  const intent = request?.intent;
+  if (
+    intent === "protected_content_rights_signature"
+    || request?.resource === "elastos://protected-content/rights-signature"
+  ) {
+    return true;
+  }
+  return (
+    intent === "transaction_intent"
+    && typeof request?.product_operation === "string"
+    && Object.hasOwn(TRANSACTION_OPERATION_TITLES, request.product_operation)
+  );
+}
+
 export function requestTitle(request) {
-  return ({
-    auth_challenge: "Review sign-in request",
-    capability_grant: "Review access request",
-    credential: "Sign a credential",
-    publish_envelope: "Review publishing request",
-    transaction_intent: "Send transaction",
-    browser_account_access: "Share your wallet address with this site",
-    browser_personal_sign: "Sign a message",
-    browser_typed_data_sign: "Sign typed data",
-    bitcoin_bip322_proof: "Confirm this Bitcoin account is yours",
-    revocation: "Review request",
-  })[request.intent] || "Review request";
+  const intent = request?.intent;
+  if (
+    intent === "protected_content_rights_signature"
+    || request?.resource === "elastos://protected-content/rights-signature"
+  ) {
+    return "Playback access";
+  }
+  if (
+    intent === "transaction_intent"
+    && typeof request?.product_operation === "string"
+    && Object.hasOwn(TRANSACTION_OPERATION_TITLES, request.product_operation)
+  ) {
+    return TRANSACTION_OPERATION_TITLES[request.product_operation];
+  }
+  return typeof intent === "string" && Object.hasOwn(REQUEST_INTENT_TITLES, intent)
+    ? REQUEST_INTENT_TITLES[intent]
+    : "Review request";
 }
 
 export function requestingAppName(request) {

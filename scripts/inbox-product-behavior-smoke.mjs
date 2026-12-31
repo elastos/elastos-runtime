@@ -151,11 +151,12 @@ function inboxSummary() {
   };
 }
 
-// META-PUBLIC A4: consent and "Stop sharing metadata" cards. Agree asks the
+// META-PUBLIC A4: consent and "Stop sharing metadata" cards. Turning on sharing asks the
 // Home's passkey over exactly the shown request; Stop and Try again need none.
 function publicMetadataEntry(kind, overrides = {}) {
   const request = { wording_version: 1, wording_sha256: "a".repeat(64) };
-  const action = kind === "public_metadata_consent" ? "public-metadata-enable" : "public-metadata-stop";
+  const enable = kind === "public_metadata_consent" || kind === "public_metadata_off";
+  const action = enable ? "public-metadata-enable" : "public-metadata-stop";
   return {
     id: "public-metadata",
     source_app: "creator",
@@ -166,7 +167,7 @@ function publicMetadataEntry(kind, overrides = {}) {
     read: true,
     created_at: Math.floor(Date.now() / 1000) - 30,
     action_ref: { app: "inbox", action_id: action },
-    ...(kind === "public_metadata_consent" ? { passkey_approval: true, step_up_request: request } : {}),
+    ...(enable ? { passkey_approval: true, step_up_request: request } : {}),
     ...overrides,
   };
 }
@@ -177,7 +178,7 @@ async function runInboxPublicMetadataSmoke() {
   );
   let summary = { notifications: { entries: [] } };
   const actions = [];
-  let actionAnswer = () => jsonResponse({ message: "Metadata sharing is on." });
+  let actionAnswer = () => jsonResponse({ message: "Listing sharing is on." });
   const { context, nodes, topMessages, topFrame, dispatch } = inboxWindowContext(async (path, options = {}) => {
     if (path === "/api/apps/inbox/actions") {
       actions.push(JSON.parse(options.body));
@@ -194,16 +195,20 @@ async function runInboxPublicMetadataSmoke() {
     return row.children.map((node) => node.textContent);
   };
   // One action per card, no Open and no Dismiss: the card is the state.
-  assert.deepEqual(labels(publicMetadataEntry("public_metadata_consent")), ["Agree"]);
+  for (const kind of ["public_metadata_consent", "public_metadata_off"]) {
+    const entry = publicMetadataEntry(kind);
+    assert.deepEqual(labels(entry), ["Turn on sharing"], kind);
+    assert.equal(context.entrySection(entry), kind === "public_metadata_off" ? "permission" : "pending");
+    assert.deepEqual(labels({ ...entry, step_up_request: { ...entry.step_up_request, extra: 1 } }), []);
+    assert.deepEqual(labels({ ...entry, passkey_approval: false }), []);
+  }
   for (const kind of ["public_metadata_sharing", "public_metadata_paused", "public_metadata_unreadable"]) {
     assert.deepEqual(labels(publicMetadataEntry(kind)), ["Stop sharing"], kind);
   }
   assert.deepEqual(labels(publicMetadataEntry("public_metadata_stopping")), ["Try again"]);
-  // Agree only over a request with exactly its keys, bound to its action.
+  // The request is bound to its action.
   const consent = publicMetadataEntry("public_metadata_consent");
   for (const broken of [
-    { ...consent, passkey_approval: false },
-    { ...consent, step_up_request: { ...consent.step_up_request, extra: 1 } },
     { ...consent, step_up_request: { wording_version: "1", wording_sha256: "a".repeat(64) } },
     { ...consent, action_ref: { app: "inbox", action_id: "public-metadata-stop" } },
   ]) {
@@ -214,7 +219,7 @@ async function runInboxPublicMetadataSmoke() {
   dispatch({ origin: "null", source: topFrame, data: { type: "elastos:menu-command", cmd: "refresh" } });
   await settle();
   const agree = descendants(nodes.get("entry-detail"))
-    .find((node) => node.tagName === "BUTTON" && node.textContent === "Agree");
+    .find((node) => node.tagName === "BUTTON" && node.textContent === "Turn on sharing");
   for (const callback of agree.listeners.get("click") || []) callback();
   await settle();
   const prompt = topMessages.filter((sent) => sent.message.type === "elastos.home.passkey-step-up.request/v1").at(-1);
@@ -415,7 +420,7 @@ async function runInboxHomeChromeSmoke() {
     const actions = new FakeElement("div");
     context.fillEntryActions(actions, entry);
     const end = actions.children.find(node => node.dataset.actionId === "model-egress-end:model-egress-fixture");
-    assert.equal(Boolean(end), status === "pending" || status === "approved");
+    assert.equal(Boolean(end), status === "approved");
     if (end) assert.equal(end.type, "button");
   }
   // Community presence: four answers, no Dismiss; the Runtime keeps the card
@@ -463,7 +468,9 @@ async function runInboxHomeChromeSmoke() {
           title: "View",
           items: [
             { label: "All", cmd: "filter-all" },
-            { label: "Needs Review", cmd: "filter-review" },
+            { label: "Pending", cmd: "filter-review" },
+            { label: "Permissions", cmd: "filter-permissions" },
+            { label: "History", cmd: "filter-history" },
           ],
         },
       ],
@@ -476,7 +483,7 @@ async function runInboxHomeChromeSmoke() {
       {
         message: {
           type: "inbox:pending-count",
-          count: 0,
+          count: 2,
         },
         origin: "*",
       },
@@ -497,8 +504,8 @@ async function runInboxHomeChromeSmoke() {
     });
   }
   await settle();
-  assert.equal(nodes.get("list-title").textContent, "Needs Review");
-  assert.equal(nodes.get("entry-rows").children.length, 1);
+  assert.equal(nodes.get("list-title").textContent, "Pending");
+  assert.equal(nodes.get("entry-rows").children.length, 2);
 
   for (const callback of windowListeners.get("message") || []) {
     callback({
@@ -574,7 +581,7 @@ async function runInboxHomeChromeSmoke() {
     });
   }
   await settle();
-  assert.equal(nodes.get("empty-title").textContent, "No requests need review");
+  assert.equal(nodes.get("empty-title").textContent, "No pending requests");
   context.fetch = originalFetch;
 
   const serviceActions = [];
@@ -607,13 +614,15 @@ async function runInboxHomeChromeSmoke() {
   // Inbox can only sign with a built-in wallet after a passkey, so Approve
   // appears only on a request the server marks as passkey-approvable. An
   // external wallet (MetaMask) request goes to Wallet instead.
-  for (const [passkeyApproval, expected] of [
+  for (const [passkeyApproval, expected, body = "Open protected content."] of [
     [undefined, ["Review in Wallet", "Reject"]],
     [true, ["Approve", "Review in Wallet", "Reject"]],
+    [true, ["Review in Wallet", "Reject"], 'List 1 copy of "Projection 404" at 6 USDC.'],
+    [true, ["Review in Wallet", "Reject"], "Withdraw 500 USDC."],
   ]) {
     context.fetch = async () => jsonResponse({ notifications: { entries: [{
       id: "entry-wallet-approval", kind: "wallet_approval_request", title: "Wallet approval request",
-      body: "runtime requests wallet approval for Open protected content.", severity: "attention", read: false,
+      body: `Marketplace requests wallet approval for ${body}`, severity: "attention", read: false,
       action_ref: { action_id: "wallet-approve-request:wallet-request-2" },
       ...(passkeyApproval === undefined ? {} : { passkey_approval: passkeyApproval }),
     }] } });

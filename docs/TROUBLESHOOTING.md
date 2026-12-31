@@ -89,6 +89,23 @@ bootstrap Runtime without people, as the release does:
    accepted-head marker under `collaboration/config` then shows the new
    revision; a Home never returns to an earlier one.
 
+### Community is live but older posts are missing
+
+**Live** means your Home can exchange new posts. When you open Community,
+your Home checks for earlier posts with other online members. It also checks
+when another member comes online. If you want to take part in recovery, choose
+to show yourself in Community. Your Home uses your signed presence for this
+request. Direct messages stay separate.
+
+Each Home can share up to 30 days of signed Community posts. It keeps at most
+200 originals in 1 MiB, so a busy group can cover less time. Older Homes can
+share only the last 24 hours. The posts you see in Chat can go back further
+than the originals your Home can share.
+
+If Chat says some posts may be missing, you can keep chatting. Leave your
+Home online so it can try other members as they return. Recovery needs at
+least one member who still has the signed original.
+
 ### Community reconnects after a local link failure
 
 Runtime uses one local health observation for repair and the Community status

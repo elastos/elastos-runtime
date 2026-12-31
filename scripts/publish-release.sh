@@ -497,6 +497,9 @@ build_packaged_capsule_archive() {
             || die "Home CLI packaging requires a built native renderer"
         mkdir -p "${stage_root}/${capsule_name}/bin" || return
         install -m 755 "$native_renderer" "${stage_root}/${capsule_name}/bin/home-cli" || return
+        if [[ "$platform" == *-darwin || "$platform" == darwin-* ]]; then
+            scripts/macos-codesign.sh "${stage_root}/${capsule_name}/bin/home-cli" >&2 || return
+        fi
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
         node scripts/stage-walletconnect-release.mjs "${stage_root}/${capsule_name}" || return
@@ -834,6 +837,26 @@ build_packaged_media_tools_archive() {
     archive="${TMPDIR}/media-tools-${setup_platform}.tar.gz"
     mkdir -p "$stage_root" || return
     cp -R "$cache" "${stage_root}/media-tools" || return
+    if [[ "$setup_platform" == darwin-* ]] && [[ -n "${ELASTOS_MACOS_SIGN_IDENTITY:-}" || "${ELASTOS_MACOS_SIGN_REQUIRED:-0}" == "1" ]]; then
+        scripts/macos-codesign.sh \
+            "${stage_root}/media-tools/bin/ffmpeg" \
+            "${stage_root}/media-tools/bin/ffprobe" >&2 || return
+        python3 - "${stage_root}/media-tools" <<'PY_MEDIA_SIGN_INFO' || return
+import hashlib, json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+info_path = root / "build-info.json"
+info = json.loads(info_path.read_text(encoding="utf-8"))
+files = info.get("files")
+if isinstance(files, dict):
+    for rel in ("bin/ffmpeg", "bin/ffprobe"):
+        path = root / rel
+        if path.is_file():
+            data = path.read_bytes()
+            files[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+PY_MEDIA_SIGN_INFO
+    fi
     create_capsule_tar "$archive" "$stage_root" media-tools || return
     echo "$archive"
 }
@@ -860,6 +883,9 @@ build_supported_direct_assets() {
         release_path="${name}-${setup_platform}"
         staged="${stage_dir}/${release_path}"
         cp "$binary" "$staged" || return
+        if [[ "$setup_platform" == darwin-* ]]; then
+            scripts/macos-codesign.sh "$staged" >&2 || return
+        fi
         install_path="bin/${name}"
         updates_json=$(record_direct_asset "$updates_json" "$name" "$staged" "$install_path" "$release_path") || return
     done
@@ -1408,6 +1434,23 @@ check_release_publication_destinations() {
     for destination in install.sh release.json publish-state.json release-head.json; do
         reject_release_publication_collision "${publisher_root}/${destination}"
     done
+    local head_channel
+    head_channel=$(python3 - "$3" <<'PY' 2>/dev/null || true
+import json, sys
+print(json.load(open(sys.argv[1]))["payload"].get("channel", ""))
+PY
+)
+    if [[ "$head_channel" == "stable" || "$head_channel" == "canary" ]]; then
+        if [[ -L "${publisher_root}/channels" ]] || [[ -e "${publisher_root}/channels" && ! -d "${publisher_root}/channels" ]]; then
+            die "Publisher channels path must be a regular directory: ${publisher_root}/channels"
+        fi
+        if [[ -L "${publisher_root}/channels/${head_channel}" ]] || [[ -e "${publisher_root}/channels/${head_channel}" && ! -d "${publisher_root}/channels/${head_channel}" ]]; then
+            die "Publisher channel directory must be a regular directory: ${publisher_root}/channels/${head_channel}"
+        fi
+        for destination in install.sh release.json publish-state.json release-head.json; do
+            reject_release_publication_collision "${publisher_root}/channels/${head_channel}/${destination}"
+        done
+    fi
 }
 
 copy_release_publication_file() {
@@ -1421,9 +1464,13 @@ import shutil
 import sys
 from pathlib import Path
 
-root, head, release, install, artifacts, state = (Path(path) for path in sys.argv[1:])
+root_arg, head_arg, release_arg, install_arg, artifacts_arg, state_arg, channel_dir = sys.argv[1:8]
+root, head, release, install, artifacts, state = (
+    Path(path) for path in (root_arg, head_arg, release_arg, install_arg, artifacts_arg, state_arg)
+)
 required = sum(path.stat().st_size for path in artifacts.iterdir())
-required += sum(path.stat().st_size for path in (head, release, install, state))
+meta_size = sum(path.stat().st_size for path in (head, release, install, state))
+required += meta_size * (2 if channel_dir else 1)
 previous_head = root / "release-head.json"
 if previous_head.is_file():
     required += previous_head.stat().st_size
@@ -1437,7 +1484,7 @@ PY
 
 stage_release_publication() {
     local scratch="$1" head="$2" release="$3" install="$4" artifact_dir="$5" state="$6"
-    local publisher_root="$7"
+    local publisher_root="$7" channel_dir="${8:-}"
     local source
     mkdir -p "${scratch}/staged/artifacts" "${scratch}/previous/artifacts" || return
     for source in "${artifact_dir}"/*; do
@@ -1447,6 +1494,13 @@ stage_release_publication() {
     copy_release_publication_file "$release" "${scratch}/staged/release.json" || return
     copy_release_publication_file "$state" "${scratch}/staged/publish-state.json" || return
     copy_release_publication_file "$head" "${scratch}/staged/release-head.json" || return
+    if [[ -n "$channel_dir" ]]; then
+        mkdir -p "${scratch}/staged/${channel_dir}" "${scratch}/previous/${channel_dir}" || return
+        copy_release_publication_file "$install" "${scratch}/staged/${channel_dir}/install.sh" || return
+        copy_release_publication_file "$release" "${scratch}/staged/${channel_dir}/release.json" || return
+        copy_release_publication_file "$state" "${scratch}/staged/${channel_dir}/publish-state.json" || return
+        copy_release_publication_file "$head" "${scratch}/staged/${channel_dir}/release-head.json" || return
+    fi
     if [[ -f "${publisher_root}/release-head.json" ]]; then
         copy_release_publication_file "${publisher_root}/release-head.json" "${scratch}/recovered-head.json" || return
     fi
@@ -1466,11 +1520,19 @@ promote_release_publication_file() {
 }
 
 promote_release_publication() {
-    local scratch="$1" publisher_root="$2"
+    local scratch="$1" publisher_root="$2" channel_dir="${3:-}"
     local staged relative
     : > "${scratch}/promoted" || return
-    for staged in "${scratch}/staged/artifacts"/* "${scratch}/staged/install.sh" \
-        "${scratch}/staged/release.json" "${scratch}/staged/publish-state.json" "${scratch}/staged/release-head.json"; do
+    local list=("${scratch}/staged/artifacts"/* "${scratch}/staged/install.sh"
+        "${scratch}/staged/release.json" "${scratch}/staged/publish-state.json")
+    if [[ -n "$channel_dir" ]]; then
+        list+=("${scratch}/staged/${channel_dir}/install.sh"
+            "${scratch}/staged/${channel_dir}/release.json"
+            "${scratch}/staged/${channel_dir}/publish-state.json"
+            "${scratch}/staged/${channel_dir}/release-head.json")
+    fi
+    list+=("${scratch}/staged/release-head.json")
+    for staged in "${list[@]}"; do
         relative="${staged#"${scratch}/staged/"}"
         promote_release_publication_file "$scratch" "$relative" "${publisher_root}/${relative}" || return
     done
@@ -1504,23 +1566,37 @@ restore_release_publication() {
 
 export_release_publication() {
     local publisher_root="$1" head="$2" release="$3" install="$4" artifact_dir="$5" state="$6"
-    local scratch stale
+    local scratch stale channel channel_dir=""
     verify_release_publication_set "$head" "$release" "$install" "$artifact_dir" "$state" || return
-    check_release_publication_destinations "$publisher_root" "$artifact_dir" || return
-    verify_release_publication_space "$publisher_root" "$head" "$release" "$install" "$artifact_dir" "$state" || return
+    channel=$(python3 - "$head" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["payload"].get("channel", ""))
+PY
+) || return
+    if [[ "$channel" == "stable" || "$channel" == "canary" ]]; then
+        channel_dir="channels/${channel}"
+    fi
+    check_release_publication_destinations "$publisher_root" "$artifact_dir" "$head" || return
+    verify_release_publication_space "$publisher_root" "$head" "$release" "$install" "$artifact_dir" "$state" "$channel_dir" || return
     mkdir -p "${publisher_root}/artifacts" || return
+    if [[ -n "$channel_dir" ]]; then
+        mkdir -p "${publisher_root}/${channel_dir}" || return
+    fi
     for stale in "${publisher_root}"/.publish-release.*; do
         if [[ -e "$stale" ]]; then
             warn "Staging from an interrupted publication attempt remains: ${stale}"
         fi
     done
     scratch=$(mktemp -d "${publisher_root}/.publish-release.XXXXXX") || return
-    if ! stage_release_publication "$scratch" "$head" "$release" "$install" "$artifact_dir" "$state" "$publisher_root"; then
+    if ! stage_release_publication "$scratch" "$head" "$release" "$install" "$artifact_dir" "$state" "$publisher_root" "$channel_dir"; then
         rm -rf "$scratch"
         die "Failed to stage the release publication set; the current publication is unchanged"
     fi
-    if ! promote_release_publication "$scratch" "$publisher_root"; then
+    if ! promote_release_publication "$scratch" "$publisher_root" "$channel_dir"; then
         if restore_release_publication "$scratch" "$publisher_root" && rm -rf "$scratch"; then
+            if [[ -n "$channel_dir" ]]; then
+                rmdir "${publisher_root}/${channel_dir}" "${publisher_root}/channels" 2>/dev/null || true
+            fi
             die "Failed to promote the release publication set; the previous publication was restored"
         fi
         die "Failed to promote the release publication set and could not complete recovery; inspect ${scratch}"

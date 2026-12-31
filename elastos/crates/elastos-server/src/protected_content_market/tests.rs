@@ -5,11 +5,12 @@ use std::path::Path;
 
 use super::{
     create_runtime_listing_purchase_unless_market, create_runtime_market_purchase,
-    load_runtime_market_purchase, market_terms_from_package, persist_runtime_market_purchase,
-    retire_runtime_listing_purchase, runtime_market_purchase_lock_path,
-    runtime_market_purchase_lock_test_overlap_detected, runtime_market_purchase_path,
-    write_owner_only_bytes, RuntimeMarketCreateOutcome, RuntimeMarketItem, RuntimeMarketOffer,
-    RuntimeMarketPurchaseRecord, RUNTIME_MARKET_PURCHASE_SCHEMA_V1,
+    load_runtime_market_purchase, load_runtime_market_purchase_by_key, market_terms_from_package,
+    persist_runtime_market_purchase, retire_runtime_listing_purchase,
+    runtime_market_purchase_lock_path, runtime_market_purchase_lock_test_overlap_detected,
+    runtime_market_purchase_path, update_runtime_market_purchase, write_owner_only_bytes,
+    RuntimeMarketCreateOutcome, RuntimeMarketItem, RuntimeMarketOffer, RuntimeMarketPurchaseRecord,
+    RUNTIME_MARKET_PURCHASE_SCHEMA_V1,
 };
 use crate::protected_content_runtime::{
     RuntimeCustodyPurchaseProgress, RuntimeCustodyPurchaseStageRecord,
@@ -650,4 +651,67 @@ fn market_purchase_records_load_with_a_recorded_kid_and_without_one() {
         .get("kid")
         .cloned();
     assert!(kid.as_ref().is_none_or(|kid| kid.is_null()), "{kid:?}");
+}
+
+#[test]
+fn market_purchase_records_tolerate_legacy_item_title_and_strip_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    owner_only_dir(dir.path());
+    let (principal_id, item, mut record) = sample_market_purchase_record();
+    persist_runtime_market_purchase(dir.path(), &record).unwrap();
+    let path = runtime_market_purchase_path(dir.path(), &principal_id, &item).unwrap();
+
+    // Legacy string item_title loads through both lookup paths and is stripped on update.
+    let mut written = serde_json::to_value(&record).unwrap();
+    written["item_title"] = serde_json::json!("Legacy RC5 Film");
+    write_owner_only_bytes(&path, &serde_json::to_vec(&written).unwrap()).unwrap();
+    let loaded = load_runtime_market_purchase(dir.path(), &principal_id, &item)
+        .unwrap()
+        .expect("legacy string item_title loads");
+    assert_eq!(loaded, record);
+    let loaded_by_key = load_runtime_market_purchase_by_key(
+        dir.path(),
+        &principal_id,
+        &item.chain_namespace,
+        &item.ledger,
+        &item.token_id,
+    )
+    .unwrap()
+    .expect("legacy string item_title loads by key");
+    assert_eq!(loaded_by_key, record);
+
+    record.updated_at = 2;
+    assert!(update_runtime_market_purchase(dir.path(), &record).unwrap());
+    let rewritten: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        rewritten.get("item_title").is_none(),
+        "update must not re-serialize legacy item_title: {rewritten:?}"
+    );
+
+    // Legacy null item_title also loads.
+    written["item_title"] = serde_json::Value::Null;
+    write_owner_only_bytes(&path, &serde_json::to_vec(&written).unwrap()).unwrap();
+    assert!(
+        load_runtime_market_purchase(dir.path(), &principal_id, &item)
+            .unwrap()
+            .is_some()
+    );
+
+    // Non-string item_title and any other unknown field stay strictly rejected.
+    written["item_title"] = serde_json::json!(42);
+    write_owner_only_bytes(&path, &serde_json::to_vec(&written).unwrap()).unwrap();
+    assert!(load_runtime_market_purchase(dir.path(), &principal_id, &item).is_err());
+
+    let mut unknown = serde_json::to_value(&record).unwrap();
+    unknown["unexpected_field"] = serde_json::json!(1);
+    write_owner_only_bytes(&path, &serde_json::to_vec(&unknown).unwrap()).unwrap();
+    assert!(load_runtime_market_purchase(dir.path(), &principal_id, &item).is_err());
+    assert!(load_runtime_market_purchase_by_key(
+        dir.path(),
+        &principal_id,
+        &item.chain_namespace,
+        &item.ledger,
+        &item.token_id,
+    )
+    .is_err());
 }

@@ -2,6 +2,16 @@
 //! Its private receipt binds the signed controller and the retained launch settings.
 
 pub(crate) mod child;
+mod legacy_receipt;
+mod rescue;
+
+pub(crate) use legacy_receipt::{
+    acquire_controller_lease_if_present, prepare_legacy_receipt_migration,
+    MigratedControllerReceipt,
+};
+#[cfg(test)]
+pub(crate) use rescue::acquire_controller_lease_for_test;
+pub(crate) use rescue::try_lock_abandoned_pre_activation_request;
 
 pub fn watch_parent() -> anyhow::Result<()> {
     child::watch_parent()
@@ -88,6 +98,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_SESSION_ID",
+    "ELASTOS_SERVICE",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_GRANT_ID",
     "ELASTOS_HOME_CLI_GATEWAY_API_URL",
@@ -1288,7 +1299,9 @@ impl Controller {
         })?;
         self.publish_ready_result()?;
         println!("Home: http://localhost:{BROWSER_HOME_PORT}/home/");
-        println!("Keep this terminal open. Press Ctrl+C to stop Home.");
+        if !crate::home_service::service_mode() {
+            println!("Keep this terminal open. Press Ctrl+C to stop Home.");
+        }
         Ok(())
     }
 
@@ -1781,6 +1794,24 @@ impl crate::update::RestartOwner for Controller {
         Ok(())
     }
 
+    fn check_ready_to_stop(&self) -> Result<()> {
+        let Some(child) = self.child.as_ref() else {
+            return Ok(());
+        };
+        let data = &self.receipt.data_dir;
+        match crate::runtime_control::gateway_children::Owner::read_for_generation(
+            data,
+            child.pid(),
+            &self.generation,
+        )? {
+            Some(owner) => crate::runtime_control::gateway_children::reconcile_other_generations(
+                data,
+                owner.generation(),
+            ),
+            None => crate::runtime_control::gateway_children::refuse_unreconciled_groups(data),
+        }
+    }
+
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
     }
@@ -2198,7 +2229,7 @@ fn check_controller_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn acquire_lease(directory: &Path) -> Result<FileLock> {
+fn open_lease_file(directory: &Path) -> Result<File> {
     let path = directory.join("controller.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -2213,6 +2244,11 @@ fn acquire_lease(directory: &Path) -> Result<FileLock> {
         file.metadata()?.len() == 0,
         "controller lease file must be empty"
     );
+    Ok(file)
+}
+
+fn acquire_lease(directory: &Path) -> Result<FileLock> {
+    let file = open_lease_file(directory)?;
     FileLock::try_exclusive(file)
         .context("Home already has an update controller. Keep its terminal open.")
 }

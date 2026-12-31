@@ -424,6 +424,24 @@ export function marketListingStartFromInput(value) {
   return null;
 }
 
+// runtime_custody_buy_terminal_response echoes the paid mint and the protected
+// content in its ownership record. A success status alone proves neither.
+export function isCustodyPurchaseComplete(answer, mintId) {
+  const ownership = answer?.availability;
+  return typeof mintId === "string" && RUNTIME_CUSTODY_MINT_ID.test(mintId)
+    && answer?.schema === "elastos.library.runtime-custody-purchase/v1"
+    && Object.keys(answer).length === 5
+    && answer.mint_id === mintId
+    && typeof answer.content_id === "string" && /^content:[0-9a-f]{64}$/.test(answer.content_id)
+    && typeof answer.cid === "string" && CONTENT_CID.test(answer.cid)
+    && ownership?.schema === "elastos.library.runtime-custody-availability/v1"
+    && Object.keys(ownership).length === 5
+    && ownership.status === "buyer_owned"
+    && ownership.mint_id === mintId
+    && ownership.content_id === answer.content_id
+    && ownership.cid === answer.cid;
+}
+
 // The stages Runtime reports while a purchase settles, and what each one means
 // for the person in front of the screen. Spelled as Runtime spells them, from
 // `elastos.protected-content.buy-progress/v1`.
@@ -435,6 +453,7 @@ const BUY_STAGES = [
   "chain_settlement",
   "access_evidence",
   "declined",
+  "expired",
 ];
 
 export function feeReplacementEffectFrom(progress) {

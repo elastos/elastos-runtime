@@ -1184,7 +1184,7 @@ mod tests {
 
     fn wallet_for_tests(seed: u8) -> WalletAddress {
         let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-        let encoded = key.verifying_key().to_encoded_point(false);
+        let encoded = key.verifying_key().to_sec1_point(false);
         let digest = Keccak256::digest(&encoded.as_bytes()[1..]);
         WalletAddress::new(digest[12..].try_into().unwrap())
     }
@@ -1251,9 +1251,8 @@ mod tests {
         )
         .unwrap();
         let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
-        let (signature, recovery_id) = key
-            .sign_prehash_recoverable(&request.signing_hash().unwrap())
-            .unwrap();
+        let (signature, recovery_id) =
+            key.sign_prehash_recoverable(&request.signing_hash().unwrap());
         let mut signature_bytes = signature.to_bytes().to_vec();
         signature_bytes.push(recovery_id.to_byte());
         WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()

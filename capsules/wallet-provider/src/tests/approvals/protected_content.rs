@@ -1182,9 +1182,7 @@ fn stored_v2_result_revalidates_on_approval_replay() {
     // The stored result now holds the same V2 request signed by another
     // wallet. The replay re-validates it and refuses.
     let other_key = SigningKey::from_slice(&[0x47; 32]).unwrap();
-    let (signature, recovery_id) = other_key
-        .sign_prehash_recoverable(&v2.signing_hash().unwrap())
-        .unwrap();
+    let (signature, recovery_id) = other_key.sign_prehash_recoverable(&v2.signing_hash().unwrap());
     let mut signature_bytes = signature.to_bytes().to_vec();
     signature_bytes.push(recovery_id.to_byte());
     let forged = WalletSignedRightsRequestV2::new(v2.clone(), signature_bytes).unwrap();

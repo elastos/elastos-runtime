@@ -21,7 +21,10 @@ pub(in crate::api::gateway::gateway_transaction_effects) fn find_effect_index(
     lookup: &RuntimeTransactionLookup<'_>,
 ) -> Option<usize> {
     store.effects.iter().position(|effect| match lookup {
-        RuntimeTransactionLookup::EffectId(effect_id) => effect.effect_id == *effect_id,
+        RuntimeTransactionLookup::EffectId(effect_id)
+        | RuntimeTransactionLookup::NativeSendIntentEffectId(effect_id) => {
+            effect.effect_id == *effect_id
+        }
         RuntimeTransactionLookup::ApprovalId(request_id) => {
             effect.approval_request_id == *request_id
         }
@@ -325,7 +328,7 @@ pub(in crate::api::gateway::gateway_transaction_effects) fn canonical_unsigned_i
 pub(in crate::api::gateway::gateway_transaction_effects) fn validate_low_s_signature(
     signature: &k256::ecdsa::Signature,
 ) -> anyhow::Result<()> {
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != *signature {
         anyhow::bail!("signed transaction signature is not canonical low-s");
     }
     Ok(())
@@ -631,7 +634,14 @@ pub(in crate::api::gateway::gateway_transaction_effects) fn validate_signed_evm_
     let verifying_key =
         k256::ecdsa::VerifyingKey::recover_from_prehash(&signing_hash, &signature, recovery_id)
             .map_err(|_| anyhow::anyhow!("signed transaction signer recovery failed"))?;
-    let public_key = verifying_key.to_encoded_point(false);
+    // ecdsa 0.17 dropped internal verify_prehash from recover_from_prehash.
+    k256::ecdsa::signature::hazmat::PrehashVerifier::verify_prehash(
+        &verifying_key,
+        &signing_hash,
+        &signature,
+    )
+    .map_err(|_| anyhow::anyhow!("signed transaction signature verification failed"))?;
+    let public_key = verifying_key.to_sec1_point(false);
     let recovered = Keccak256::digest(&public_key.as_bytes()[1..]);
     let recovered_address = format!("0x{}", hex::encode(&recovered[12..]));
     if !recovered_address.eq_ignore_ascii_case(&effect.address) {

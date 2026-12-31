@@ -12,6 +12,65 @@ pub(super) struct DefaultPoolConnectRequest {
     step_up_token: String,
 }
 
+pub(super) async fn protected_content_default_pool_status(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = require_home_launch_token_binding(
+        &state.data_dir,
+        &headers,
+        &[
+            CREATOR_CAPSULE_ID,
+            MARKETPLACE_CAPSULE_ID,
+            SYSTEM_CAPSULE_ID,
+        ],
+    ) {
+        return system_error_response(error);
+    }
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
+    let Some(candidate) =
+        crate::protected_content_config::configured_or_default_custody_pool_address()
+    else {
+        return Json(serde_json::json!({
+            "configured": false,
+            "state": "unavailable",
+            "can_connect_default": false,
+            "startup_in_progress": false,
+        }))
+        .into_response();
+    };
+    let pool_state = match default_connection_state(&state.data_dir, &candidate) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(%error, "default custody pool state could not be read");
+            return super::gateway_custody::custody_refusal_response("pool_unreachable", None);
+        }
+    };
+    let (configured, state_label, can_connect_default) = match pool_state {
+        DefaultConnectionState::Empty => (false, "needs_connect", true),
+        DefaultConnectionState::DefaultPool => {
+            if crate::custody_pool_resolver::has_expired_known_pool(&state.data_dir, now_ts()) {
+                (false, "needs_connect", true)
+            } else {
+                (true, "ready", false)
+            }
+        }
+        DefaultConnectionState::OtherPool => (true, "custom_pool", false),
+    };
+    let startup_in_progress =
+        crate::custody_default_pool_startup::default_pool_startup_state(&state.data_dir)
+            == crate::custody_default_pool_startup::DefaultPoolStartupState::Connecting;
+    Json(serde_json::json!({
+        "configured": configured,
+        "state": state_label,
+        "can_connect_default": can_connect_default,
+        "startup_in_progress": startup_in_progress,
+    }))
+    .into_response()
+}
+
 pub(super) async fn protected_content_default_pool_connect(
     State(state): State<GatewayState>,
     headers: HeaderMap,

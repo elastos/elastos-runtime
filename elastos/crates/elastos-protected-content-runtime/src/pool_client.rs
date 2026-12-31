@@ -489,6 +489,19 @@ impl<T: PoolSessionTransport> PoolSessionClient<T> {
         route: &PoolMemberRouteV2,
         pool: &PoolDidV1,
     ) -> Result<SignedPoolDescriptorAnyV1, PoolTransportError> {
+        self.describe_with_capability(route, pool)
+            .await
+            .map(|(descriptor, _)| descriptor)
+    }
+
+    /// `describe`, plus whether the answering custody node advertises
+    /// `LocalProviderV1` (V3 mint share + direct local release) support.
+    /// Older RC4 nodes omit `supports_local_provider_v1`, yielding `false`.
+    pub async fn describe_with_capability(
+        &self,
+        route: &PoolMemberRouteV2,
+        pool: &PoolDidV1,
+    ) -> Result<(SignedPoolDescriptorAnyV1, bool), PoolTransportError> {
         let pool_did = pool.to_did_key().map_err(|_| invalid_request())?;
         let data = self
             .transport
@@ -505,7 +518,11 @@ impl<T: PoolSessionTransport> PoolSessionClient<T> {
         if descriptor.pool() != pool {
             return Err(PoolTransportError::Refused(POOL_MISMATCH.to_string()));
         }
-        Ok(descriptor)
+        let supports_local_provider_v1 = data
+            .get("supports_local_provider_v1")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        Ok((descriptor, supports_local_provider_v1))
     }
 
     /// `session.prepare.v2`. The answer must carry a recipient attested by

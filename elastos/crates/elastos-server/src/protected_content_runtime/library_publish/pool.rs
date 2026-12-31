@@ -150,7 +150,8 @@ impl<'a> PreparedPoolMint<'a> {
         let pool = self.dispatch_descriptor().verify(now)?;
         let mut routes = Vec::with_capacity(2);
         for ticket in pair.tickets() {
-            let holder = ticket.verify_at(now)?.holder();
+            ticket.verify_at(now)?;
+            let holder = ticket.holder();
             let member = pool
                 .member(holder)
                 .ok_or_else(|| anyhow::anyhow!("mint holder is absent from the pool"))?;
@@ -208,11 +209,9 @@ impl<'a> PreparedPoolMint<'a> {
 
     pub(crate) fn retain_pending(&mut self, pair: RuntimeMintHandoffPair) -> anyhow::Result<()> {
         anyhow::ensure!(
-            pair.tickets().iter().all(|ticket| {
-                elastos_protected_content_contracts::SignedPoolMintShareAnyV1::from(
-                    ticket.statement().mint_share().clone(),
-                ) == self.statement
-            }),
+            pair.tickets()
+                .iter()
+                .all(|ticket| ticket.mint_share_any() == self.statement),
             "pending custody tickets name another protected item"
         );
         self.pending = Some(pair);

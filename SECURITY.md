@@ -314,7 +314,38 @@ Runtime validates signed capability tokens against the caller, action,
 resource, epoch, revocation and token constraints. It checks principal and
 session authority separately. Carrier authenticates transport endpoints;
 Runtime verifies product identity and signed message authority before exposing
-typed app projections. These checks complement the current browser boundary
-and do not establish provider process confinement or a separate Home authority.
+typed app projections.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full trust model.
+For protected content (`LocalProviderV1` in `2.1.0+`), encrypted media delivery
+is separated from threshold key custody:
+
+- **Dedicated sandboxed decrypt boundary (`capsules/protected-content-decrypt-provider`):**
+  The local decrypt provider is the sole boundary that holds ephemeral key
+  shares and reconstructs content keys. On Unix it clears core-dump limits
+  (`RLIMIT_CORE = 0`), and on Linux it additionally clears process dumpability
+  (`PR_SET_DUMPABLE = 0`). `elastos-server`, browser JS, application capsules,
+  and disk persistence never hold custody keys or raw content encryption keys.
+- **dKMS quorum & corroborated chain rights:** A 2-of-3 custody quorum releases
+  X-Wing-sealed key material only after validating signed Runtime release
+  operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)
+  and corroborated `Head` (`latest`, `requireCanonical: true`) chain rights
+  across at least two independent RPC sources (`chain-provider` uses a 15-second
+  positive-only TTL cache; negative or unbound answers are never cached).
+  Viewing sessions remain bounded and renewable (`<= 30 minutes`).
+- **Base security parity and honest trust-model delta vs RC4 (`PoolServedV2`):**
+  `LocalProviderV1` preserves Base parity for capability confinement, Carrier
+  authentication, non-extractability from browser JS/`elastos-server`/disk, 2-of-3
+  dKMS authorization, and bounded renewable sessions. Historical RC4
+  `PoolServedV2` assets retain remote trusted-pool execution with strict
+  anti-downgrade enforcement (`ProtectionExecutionPolicyV1`). Compared to
+  `PoolServedV2` (where decrypted frames are assembled on remote pool nodes),
+  `LocalProviderV1` keeps encrypted bytes local and decrypts inside the local
+  sandboxed provider process; consequently, a root/privileged attacker on the
+  buyer's own host OS could inspect local decrypt-provider memory during an
+  active session. Future isolation tiers (`PlaybackIsolationTierV1`:
+  `NativeSandboxed = 1`, `MicroVmIsolated = 2`, `HardwareAttested = 3`, tracked
+  under `#467`/`#662`) evolve behind the same provider contract without altering
+  apps, content distribution, or dKMS.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+[docs/PROTECTED_CONTENT.md](docs/PROTECTED_CONTENT.md) for the full trust model.

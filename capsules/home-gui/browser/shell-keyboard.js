@@ -6,7 +6,7 @@ import {
 } from "./shell-core.js?v=home-20261101d";
 import {
   moveDesktopSelection,
-} from "./shell-surface.js?v=home-20261101d";
+} from "./shell-surface.js?v=home-20261226a";
 import { toggleSpotlight } from "./shell-spotlight.js?v=home-20261101d";
 import {
   focusWindow,
