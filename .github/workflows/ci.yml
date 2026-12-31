@@ -52,10 +52,44 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      rust-base: ${{ steps.rust-base.outputs.digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      # Only internal review builds may read the trusted merge parent's objects.
+      # The writer, custody build and release paths always use their own inputs.
+      - name: Identify the develop cache for this pull request
+        id: rust-base
+        if: github.event_name == 'pull_request' && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        continue-on-error: true
+        shell: python3 {0}
+        run: |
+          import hashlib, os, subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          base = os.environ["BASE_SHA"]
+          if git("rev-parse", "HEAD^1").decode().strip() != base:
+              raise SystemExit(0)
+          if git("diff", "--name-only", base, "HEAD", "--", "rust-toolchain.toml"):
+              raise SystemExit(0)
+
+          # Match the runner's lockfile and toolchain hash on the base
+          # without checking out or executing any of its files.
+          digest = hashlib.sha256()
+          paths = git("ls-tree", "-rz", "--name-only", base).split(b"\0")
+          for path in sorted(paths, key=lambda p: p.split(b"/")):
+              if path == b"rust-toolchain.toml" or os.path.basename(path) == b"Cargo.lock":
+                  blob = git("cat-file", "blob", base + ":" + os.fsdecode(path))
+                  digest.update(hashlib.sha256(blob).digest())
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("digest=" + digest.hexdigest(), file=output)
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           components: rustfmt
@@ -404,7 +438,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -461,7 +495,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -600,7 +634,7 @@ jobs:
         with:
           # Registry/index and sccache objects; sccache owns compilation reuse.
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-capsules-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-capsules-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -996,7 +1030,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3-${{ runner.arch == 'X64' && needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: ${{ runner.arch == 'X64' && 'linux-x64-source-home' || '' }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
@@ -1337,7 +1371,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-source-home-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-source-home-registry-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}

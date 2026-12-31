@@ -361,6 +361,8 @@ CASES = [
 SAVING_REFS = {"refs/heads/develop", "refs/heads/main"}
 CACHE_SAVING_REF = "refs/heads/develop"
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
+PR_CACHE_KEY = RUST_CACHE_KEY.replace("hashFiles(", "needs.source-gate.outputs.rust-base || hashFiles(")
+LINUX_CACHE_KEY = PR_CACHE_KEY.replace("needs.", "runner.arch == 'X64' && needs.")
 # rustsec/rustsec release cargo-audit/v0.22.2, x86_64-unknown-linux-musl archive.
 AUDIT_ARCHIVE_SHA256 = "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
 # A restored non-Rust input and the step that checks it against its pinned hash.
@@ -630,7 +632,7 @@ def validate_cache_writers(source):
 
 
 def validate_rust_cache_keys(source):
-    """A Rust cache restores only under the same lockfiles and toolchain, even by prefix."""
+    """Bind reads to a complete lock set and keep every writer on its own inputs."""
     workflow_jobs = jobs(source)
     caches = [(job, step) for job in workflow_jobs for step in steps(job, workflow_jobs)
               if "Swatinem/rust-cache@" in step]
@@ -640,7 +642,12 @@ def validate_rust_cache_keys(source):
     for job, step in caches:
         # rust-cache's fallback restore key is prefix-key, job/shared-key, OS and the rustc
         # environment hash; its lockfile hash covers only the named workspace.
-        if not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
+        key = RUST_CACHE_KEY
+        if job in ("source-home-linux", "source-home-linux-arm64"):
+            key = LINUX_CACHE_KEY
+        elif job in UNIT_CACHE_JOBS | {"source-home-macos"}:
+            key = PR_CACHE_KEY
+        if not field(step, "prefix-key").endswith(key):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
         if re.search(r"(?m)^\s+(?:add-rust-environment-hash-key|add-job-id-key|key):", step):
             raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
@@ -1390,15 +1397,15 @@ class ReleasePolicyTests(unittest.TestCase):
         """
         # Maps (job, prefix-key) -> (expected cache-targets, expected cache-directories, non-sccache baseline MiB)
         expected_rust_cache_writers = {
-            ("lint", "${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
-            ("test-elastos", "${{ runner.os }}-elastos-test-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
-            ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("lint", "${{ runner.os }}-elastos-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-elastos", "${{ runner.os }}-elastos-test-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("custody-harness-smoke", "${{ runner.os }}-custody-smoke-bd" + RUST_CACHE_KEY): (None, "target-build", 140 + 750),
-            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + LINUX_CACHE_KEY):
                 ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
-            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + LINUX_CACHE_KEY):
                 ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
-            ("source-home-macos", "${{ runner.os }}-source-home-registry" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("source-home-macos", "${{ runner.os }}-source-home-registry" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("update-hop-linux", "ubuntu-24.04-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
                 ("false", "${{ env.SCCACHE_DIR }}", 0),
         }
@@ -2254,10 +2261,92 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_cache_writers(changed)
 
+    def test_rust_pr_cache_uses_only_the_verified_develop_parent(self):
+        gate = JOBS["source-gate"]
+        self.assertEqual(field(gate, "rust-base"), "${{ steps.rust-base.outputs.digest }}")
+        checkout, = [s for s in steps("source-gate") if "actions/checkout@" in s]
+        self.assertEqual(field(checkout, "fetch-depth"), "${{ github.event_name == 'pull_request' && 2 || 1 }}")
+        base, = [s for s in steps("source-gate") if "id: rust-base" in s]
+        self.assertEqual(field(base, "continue-on-error"), "true")
+        self.assertEqual(field(base, "BASE_SHA"), "${{ github.event.pull_request.base.sha }}")
+        for event, branch, same_repo, expected in (
+            ("pull_request", "develop", True, True),
+            ("pull_request", "develop", False, False),
+            ("pull_request", "main", True, False),
+            ("push", "develop", True, False),
+            ("merge_group", "develop", True, False),
+            ("workflow_dispatch", "develop", True, False),
+        ):
+            with self.subTest(event=event, branch=branch, same_repo=same_repo):
+                self.assertEqual(evaluate(field(base, "if"), {
+                    "github.event_name": event, "github.base_ref": branch,
+                    "github.event.pull_request.head.repo.full_name": "local" if same_repo else "fork",
+                    "github.repository": "local",
+                }), expected)
+        code = textwrap.dedent(base.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+            def commit(name):
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+
+            def output(sha):
+                path = root / ".git/result"
+                path.write_text("")
+                subprocess.run([sys.executable, "-c", code], cwd=root, check=True,
+                               env=dict(os.environ, BASE_SHA=sha, GITHUB_OUTPUT=str(path)))
+                return path.read_text().strip()
+
+            git("init", "-q")
+            files = {"a b/Cargo.lock": "one", "a b-more/Cargo.lock": "other",
+                     "elastos/Cargo.lock": "two", "rust-toolchain.toml": "tool"}
+            for name, value in files.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(value)
+            parent = commit("base")
+            (root / "a b/Cargo.lock").write_text("changed")
+            head = commit("dependency change")
+            expected = hashlib.sha256(b"".join(hashlib.sha256(v.encode()).digest() for v in files.values()))
+            self.assertEqual(output(parent), "digest=" + expected.hexdigest())
+            self.assertEqual(output(head), "")
+            (root / "rust-toolchain.toml").write_text("other")
+            commit("changed compiler")
+            self.assertEqual(output(head), "")
+
+    def test_only_read_only_compiler_jobs_can_use_the_pr_base(self):
+        for job in RUST_CACHE_JOBS:
+            cache, = [s for s in steps(job) if "Swatinem/rust-cache@" in s]
+            key = field(cache, "prefix-key")
+            if job in {"custody-harness-smoke", "update-hop-linux"}:
+                self.assertNotIn("rust-base", key)
+                continue
+            self.assertIn("needs.source-gate.outputs.rust-base", key, job)
+            self.assertIn("source-gate", field(JOBS[job], "needs"), job)
+            self.assertEqual(field(cache, "cache-targets"), "false", job)
+            # Keep the existing archive path list. A different list changes
+            # the GitHub cache version even when the key is identical.
+            if job in UNIT_CACHE_JOBS:
+                self.assertEqual(field(cache, "cache-bin"), "false", job)
+            else:
+                self.assertNotIn("cache-bin:", cache)
+            tail = key[key.rindex("${{"):].replace(
+                "hashFiles('**/Cargo.lock', 'rust-toolchain.toml')", "'current'")
+            for base in ("", "base"):
+                result = evaluate(tail, {"needs.source-gate.outputs.rust-base": base,
+                                         "runner.arch": "ARM64" if job.endswith("arm64") else "X64"})
+                expected = "base" if base and job in SCCACHE_SAVED_JOBS else "current"
+                self.assertEqual(result, expected, job)
+
     def test_rust_cache_keys_bind_every_lockfile_and_the_toolchain(self):
         validate_rust_cache_keys(SOURCE)
         mutations = {
-            "a prefix drops the lockfiles": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY,
+            "a prefix drops the lockfiles": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + PR_CACHE_KEY,
                                                            "prefix-key: ${{ runner.os }}-capsules-bd", 1),
             "a prefix hashes one lockfile": SOURCE.replace("hashFiles('**/Cargo.lock', 'rust-toolchain.toml')",
                                                            "hashFiles('elastos/Cargo.lock', 'rust-toolchain.toml')", 1),
