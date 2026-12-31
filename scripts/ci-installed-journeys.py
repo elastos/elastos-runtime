@@ -1612,69 +1612,72 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             assert record["results"]["home_screenshots"] == "passed"
             record["results"]["engine_absent_home"] = "passed"
     finally:
-        try:
-            observer_complete = not model or record.get("model_timing", {}).get("observer_complete") is True
-            if repair_runtime:
-                record["process_cleanup"] = repair_runtime.finish()
-                record.setdefault("model_repair", {}).update(repair_runtime.record)
-            elif finite:
-                record["finite_memory"] = finite.finish()
-                try:
-                    record["finite_memory"]["browser_closed"] = private_json(finite.control / "browser-stopped.json") == {"closed": True}
-                except (OSError, ValueError, RuntimeError):
-                    record["finite_memory"]["browser_closed"] = False
-                if not record["finite_memory"]["browser_closed"]:
-                    record["finite_memory"]["status"] = "failed"
-                record["process_cleanup"] = {"status": record["finite_memory"]["status"],
-                                             "before": {role: sum(row["role"] == role for row in finite.known.values())
-                                                        for role in ("runtime", "model_provider", "guard", "llama_server", "other")}}
-                if record["finite_memory"].get("cgroup_empty") and record["finite_memory"].get("whole_process_exit"):
-                    record["process_cleanup"]["after"] = {role: 0 for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
-                record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
-            else:
-                record["process_cleanup"] = cleanup_runtime(child, data, allow_group=observer_complete)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            record["process_cleanup"] = {"status": "failed", "reason": "process census unavailable"}
-        finally:
+        # A sibling can fail while this Home is already stopping. Finish the
+        # receipt and both cleanups, then propagate cancellation to the runner.
+        with message_termination(defer=True):
+            try:
+                observer_complete = not model or record.get("model_timing", {}).get("observer_complete") is True
+                if repair_runtime:
+                    record["process_cleanup"] = repair_runtime.finish()
+                    record.setdefault("model_repair", {}).update(repair_runtime.record)
+                elif finite:
+                    record["finite_memory"] = finite.finish()
+                    try:
+                        record["finite_memory"]["browser_closed"] = private_json(finite.control / "browser-stopped.json") == {"closed": True}
+                    except (OSError, ValueError, RuntimeError):
+                        record["finite_memory"]["browser_closed"] = False
+                    if not record["finite_memory"]["browser_closed"]:
+                        record["finite_memory"]["status"] = "failed"
+                    record["process_cleanup"] = {"status": record["finite_memory"]["status"],
+                                                 "before": {role: sum(row["role"] == role for row in finite.known.values())
+                                                            for role in ("runtime", "model_provider", "guard", "llama_server", "other")}}
+                    if record["finite_memory"].get("cgroup_empty") and record["finite_memory"].get("whole_process_exit"):
+                        record["process_cleanup"]["after"] = {role: 0 for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
+                    record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
+                else:
+                    record["process_cleanup"] = cleanup_runtime(child, data, allow_group=observer_complete)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                record["process_cleanup"] = {"status": "failed", "reason": "process census unavailable"}
+            finally:
+                if holder:
+                    try:
+                        holder_cleanup = cleanup_runtime(holder, holder_data)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        holder_cleanup = {"status": "failed", "reason": "process census unavailable"}
+                if log:
+                    log.close()
+                if model:
+                    timing = record.setdefault("model_timing", {})
+                    timing["provider_stages"] = TIMING["stage_timings"](home / "journey-runtime.private.log")
+                    timing["acknowledgements"] = TIMING["acknowledgement_timings"](home / "journey-runtime.private.log")
+                    timing["durations"] = (TIMING["run_metrics"](timing["provider_stages"], timing["acknowledgements"])
+                                           if sys.platform == "darwin" else
+                                           {"status": "unavailable_with_confined_provider_stderr"})
+                    record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
             if holder:
-                try:
-                    holder_cleanup = cleanup_runtime(holder, holder_data)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    holder_cleanup = {"status": "failed", "reason": "process census unavailable"}
-            if log:
-                log.close()
-            if model:
-                timing = record.setdefault("model_timing", {})
-                timing["provider_stages"] = TIMING["stage_timings"](home / "journey-runtime.private.log")
-                timing["acknowledgements"] = TIMING["acknowledgement_timings"](home / "journey-runtime.private.log")
-                timing["durations"] = (TIMING["run_metrics"](timing["provider_stages"], timing["acknowledgements"])
-                                       if sys.platform == "darwin" else
-                                       {"status": "unavailable_with_confined_provider_stderr"})
-                record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
-        if holder:
-            record["process_cleanup"]["holder"] = holder_cleanup
-            if holder_cleanup["status"] != "passed":
-                record["process_cleanup"]["status"] = "failed"
-        record["results"]["process_cleanup"] = record["process_cleanup"]["status"]
-        record["disk_after"] = disk_observation(data)
-        record["results"]["disk_reserve"] = ("passed" if record["disk_after"]["available_bytes"] >= DISK_RESERVE_BYTES else "failed")
-        record["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        if (evidence / "home-journey.json").exists():
-            ui = json.loads((evidence / "home-journey.json").read_text())
-            record["results"].update(ui["results"])
-        if carrier:
-            admitted = record["results"].get("model_package_admission" if model else "engine_absent_refusal") == "passed"
-            record["consumer_package_root_block"] = consumer_root_block(data, cid)
-            record["results"]["carrier_get"] = ("passed" if admitted and record["consumer_package_root_block"] == "absent"
-                                                else "failed")
-        if not model:
-            record["results"]["engine_absent_refusal"] = (
-                "passed" if record.get("dispatch_unavailable_reason") == "source_engine_required"
-                and record["engine_absent_after_ui"] and record["results"].get("engine_absent_refusal") == "passed"
-                and record["process_cleanup"].get("before", {}).get("llama_server") == 0
-                else "failed")
-            record["results"]["engine_absent_home"] = "passed" if record["engine_absent_after_ui"] else "failed"
-        (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
+                record["process_cleanup"]["holder"] = holder_cleanup
+                if holder_cleanup["status"] != "passed":
+                    record["process_cleanup"]["status"] = "failed"
+            record["results"]["process_cleanup"] = record["process_cleanup"]["status"]
+            record["disk_after"] = disk_observation(data)
+            record["results"]["disk_reserve"] = ("passed" if record["disk_after"]["available_bytes"] >= DISK_RESERVE_BYTES else "failed")
+            record["elapsed_seconds"] = round(time.monotonic() - started, 2)
+            if (evidence / "home-journey.json").exists():
+                ui = json.loads((evidence / "home-journey.json").read_text())
+                record["results"].update(ui["results"])
+            if carrier:
+                admitted = record["results"].get("model_package_admission" if model else "engine_absent_refusal") == "passed"
+                record["consumer_package_root_block"] = consumer_root_block(data, cid)
+                record["results"]["carrier_get"] = ("passed" if admitted and record["consumer_package_root_block"] == "absent"
+                                                    else "failed")
+            if not model:
+                record["results"]["engine_absent_refusal"] = (
+                    "passed" if record.get("dispatch_unavailable_reason") == "source_engine_required"
+                    and record["engine_absent_after_ui"] and record["results"].get("engine_absent_refusal") == "passed"
+                    and record["process_cleanup"].get("before", {}).get("llama_server") == 0
+                    else "failed")
+                record["results"]["engine_absent_home"] = "passed" if record["engine_absent_after_ui"] else "failed"
+            (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
 
     if record["process_cleanup"]["status"] != "passed":
         raise RuntimeError("installed journey left owned processes running")
@@ -1806,14 +1809,20 @@ class MessageTermination(BaseException):
 
 
 @contextmanager
-def message_termination():
+def message_termination(*, defer=False):
+    pending = False
     def terminated(_signum, _frame):
-        raise MessageTermination("two-Home journey received SIGTERM")
+        nonlocal pending
+        if not defer:
+            raise MessageTermination("installed journey received SIGTERM")
+        pending = True
     previous = signal.signal(signal.SIGTERM, terminated)
     try:
         yield
     finally:
         signal.signal(signal.SIGTERM, previous)
+    if pending:
+        raise MessageTermination("installed journey received SIGTERM")
 
 
 def remember_message_processes(child, known, marker=None):

@@ -2923,7 +2923,7 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None):
+                finite=None, cleanup=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
         child.poll.return_value = None
@@ -2958,13 +2958,33 @@ class InstalledJourneyTests(unittest.TestCase):
                 mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
                     "capacity_bytes": 100 * 1024 ** 3, "available_bytes": available},
                     "process_rows": lambda: {},
-                    "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {}, "after": {}},
+                    "cleanup_runtime": cleanup or (lambda *_, **__: {"status": "passed", "before": {}, "after": {}}),
                     "start_holder": self.holder, "FiniteRuntime": self.finite}):
             try:
-                journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
+                with journey["message_termination"]():
+                    journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
             finally:
                 self.gateway, self.node, self.stop = gateway, node, stop
         return child
+
+    def test_cancellation_during_cleanup_stops_both_homes_and_records_the_result(self):
+        stopped = []
+        def cleanup(child, data, **kwargs):
+            if not stopped:
+                signal.raise_signal(signal.SIGTERM)
+            stopped.append(child.pid)
+            return {"status": "passed", "before": {}, "after": {}}
+
+        with tempfile.TemporaryDirectory() as temp:
+            home, data, evidence, _ = self.fixture(Path(temp), "linux")
+            previous = signal.getsignal(signal.SIGTERM)
+            with self.assertRaisesRegex(BaseException, "received SIGTERM"):
+                self.execute(home, data, evidence, carrier=True, cleanup=cleanup)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+            self.assertEqual(stopped, [12345, 23456])
+            receipt = json.loads((evidence / "installed-journeys.json").read_text())
+            self.assertEqual(receipt["process_cleanup"]["holder"]["status"], "passed")
+            self.assertEqual(receipt["results"]["process_cleanup"], "passed")
 
     def test_stale_ui_receipt_is_refused_before_fixture_or_runtime_start(self):
         for kind in ("receipt", "dangling_link"):
