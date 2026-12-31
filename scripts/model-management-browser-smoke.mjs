@@ -129,7 +129,7 @@ const server = createServer(async (req, res) => {
       reply(); return;
     }
     if (["/api/apps/home/summary", "/api/apps/system/summary"].includes(url.pathname)) { json(makeSystemSummary(makeAppearanceRecord())); return; }
-    if (url.pathname === "/api/provider/object/list_runtime_custody") { json({ schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false }); return; }
+    if (url.pathname === "/api/provider/object/list_runtime_custody") { json({ status: "ok", data: { schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false } }); return; }
     if (url.pathname.startsWith("/api/")) { json(inertSystemApiResponse(url.pathname) || {}); return; }
     // The fixture serves each capsule's real browser tree, including vendored helpers.
     const match = url.pathname.match(/^\/apps\/([^/]+)\/(.*)$/);
