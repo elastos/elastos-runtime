@@ -21,6 +21,161 @@ JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
 class TwoHomeReceiptTests(unittest.TestCase):
+    def test_cleanup_reserves_time_for_both_owners_and_the_outer_matrix(self):
+        workers = [mock.Mock(pid=pid) for pid in (31, 32)]
+        for child in workers:
+            child.poll.return_value = None
+        stop = JOURNEY['stop_journey_groups']
+        grace = JOURNEY['JOURNEY_CLEANUP']
+        self.assertGreaterEqual(JOURNEY['ARRANGEMENT_CLEANUP'], 240)
+        self.assertGreaterEqual(grace, JOURNEY['ARRANGEMENT_CLEANUP'] + 30)
+        # Simulate 125 seconds for RepairRuntime.finish. Both groups get
+        # the termination signal up front, sharing one remaining budget.
+        with mock.patch.object(os, 'killpg') as send, mock.patch.object(time, 'monotonic', side_effect=[0, 0, 125]):
+            stop(workers, grace)
+        self.assertEqual(send.call_args_list, [mock.call(child.pid, signal.SIGTERM) for child in workers])
+        workers[0].wait.assert_called_once_with(timeout=grace)
+        workers[1].wait.assert_called_once_with(timeout=grace-125)
+
+    def test_matrix_build_interruption_restores_the_pin(self):
+        function = JOURNEY['two_home_message_matrix']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pin = root/'carrier-relay-spki-sha256.txt'
+            pin.write_bytes(b'original\n')
+            def run(command, **kwargs):
+                if command[0] == 'openssl':
+                    Path(command[command.index('-keyout')+1]).touch()
+                    return
+                self.assertEqual(command[0], 'cargo')
+                self.assertEqual(pin.read_bytes(), b'fixture\n')
+                signal.raise_signal(signal.SIGTERM)
+            helpers = {'require_disk_space':mock.Mock(), 'remove_message_fixture':JOURNEY['remove_message_fixture']}
+            with mock.patch.object(Path, 'cwd', return_value=root), mock.patch.object(Path, 'home', return_value=root), \
+                 mock.patch.object(runpy, 'run_path', return_value=helpers), \
+                 mock.patch.object(subprocess, 'run', side_effect=run), \
+                 mock.patch.dict(function.__globals__, {'certificate_spki_sha256':lambda _: 'fixture',
+                                                         'process_rows':lambda: {}}), \
+                 JOURNEY['message_termination'](), self.assertRaises(JOURNEY['MessageTermination']):
+                function([], platform='linux')
+            self.assertEqual(pin.read_bytes(), b'original\n')
+            self.assertEqual(list(root.iterdir()), [pin])
+
+    def test_matrix_interruption_lets_the_owner_stop_a_detached_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            owner = root/'owner.py'
+            owner.write_text("""import signal, subprocess, time
+from pathlib import Path
+def finish(*_):
+    time.sleep(.2)  # Expose an immediate SIGKILL by the matrix.
+    child.terminate()
+    child.wait(timeout=3)
+    Path('receipt').write_text('clean')
+    raise SystemExit(1)
+signal.signal(signal.SIGTERM, finish)
+child = subprocess.Popen(['sleep', '5'], start_new_session=True, stderr=subprocess.DEVNULL)
+Path('ready').write_text(str(child.pid))
+time.sleep(8)
+""")
+            runner = """import runpy, sys
+journey = runpy.run_path(sys.argv[1])
+with journey['message_termination']():
+    journey['run_message_arrangement']([sys.executable, 'owner.py'], None)
+"""
+            with subprocess.Popen([sys.executable, '-c', runner, str(ROOT/'scripts/ci-installed-journeys.py')],
+                                  cwd=root, start_new_session=True, stderr=subprocess.PIPE) as matrix:
+                until = time.monotonic() + 5
+                while not (root/'ready').exists() and time.monotonic() < until:
+                    time.sleep(.02)
+                os.killpg(matrix.pid, signal.SIGTERM)
+                matrix.communicate(timeout=5)
+                self.assertNotEqual(matrix.returncode, 0)
+                pid = int((root/'ready').read_text())
+                self.assertTrue((root/'receipt').is_file(), 'owner was killed before cleanup')
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_x64_overlaps_only_the_independent_matrix(self):
+        # A rendezvous proves overlap without comparing elapsed times.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'scripts/ci-installed-journeys.sh'
+            script.parent.mkdir()
+            script.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import os, signal, sys, time
+role = sys.argv[1]
+if sys.argv[2:] == ['--prepare-only']:
+    assert role == 'two-home-messages'
+    if os.environ['FAIL'] == 'inputs':
+        sys.exit(7)
+    Path('prepared').touch(exist_ok=False)
+    sys.exit(0)
+assert Path('prepared').is_file()
+def wait_for(name):
+    until = time.monotonic() + 4
+    while not Path(name).exists():
+        assert time.monotonic() < until, (role, name)
+        time.sleep(.02)
+def stop(signum, frame):
+    Path(role+'.stopped').touch()
+    sys.exit(1)
+signal.signal(signal.SIGTERM, stop)
+Path(role).touch(exist_ok=False)
+if role == 'two-home-messages':
+    assert sys.argv[2:] == ['--prepared']
+    assert os.environ['PLAYWRIGHT_BROWSERS_PATH'] != 'model-browser'
+    wait_for('home')
+    if os.environ['FAIL'] == 'interrupt':
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(30)
+    if os.environ['FAIL'] != role:
+        wait_for('model-repair')
+elif role == 'home':
+    assert os.environ['PLAYWRIGHT_BROWSERS_PATH'] == 'model-browser'
+    wait_for('two-home-messages')
+    if os.environ['FAIL'] in ('two-home-messages', 'interrupt'):
+        time.sleep(30)
+elif role == 'model-repair':
+    assert Path('home.done').is_file()
+else:
+    sys.exit(8)
+if os.environ['FAIL'] == role:
+    sys.exit(7)
+Path(role+'.done').touch()
+""")
+            script.chmod(0o700)
+            roles = ('home', 'model-repair', 'two-home-messages')
+            for failure in ('', 'inputs', *roles, 'interrupt'):
+                with self.subTest(failure=failure):
+                    (root/'prepared').unlink(missing_ok=True)
+                    for role in roles:
+                        for suffix in ('', '.done', '.stopped'):
+                            (root/(role+suffix)).unlink(missing_ok=True)
+                    env = dict(os.environ, RUNNER_TEMP=str(root), PLAYWRIGHT_BROWSERS_PATH='model-browser',
+                               FAIL=failure, CI_TWO_HOME_NETWORK_MATRIX='true', CI_FINITE_MEMORY='true',
+                               CI_CARRIER_GET='true', CI_MODEL_REPAIR_JOURNEY='true')
+                    result = subprocess.run([sys.executable, str(ROOT/'scripts/ci-installed-journeys.py'),
+                                             '--linux-x64'], cwd=root, env=env, capture_output=True,
+                                            text=True, timeout=10)
+                    if failure == 'interrupt':
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertTrue((root/'home.stopped').exists())
+                        self.assertTrue((root/'two-home-messages.stopped').exists())
+                    elif failure:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(failure + ' exited 7', result.stderr)
+                        if failure == 'inputs':
+                            self.assertFalse(any((root/name).exists() for name in roles))
+                        if failure == 'two-home-messages':
+                            self.assertTrue((root/'home.stopped').exists())
+                        if failure != 'model-repair':
+                            self.assertFalse((root/'model-repair').exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(all((root/(name+'.done')).exists() for name in roles))
+
     def test_delivery_warning_count_covers_only_the_blocked_network_interval(self):
         observe = JOURNEY['observe_delivery_warnings']
         warning = 'WARN direct delivery is unconfirmed; Home will retry\n'
@@ -59,8 +214,11 @@ class TwoHomeReceiptTests(unittest.TestCase):
     def test_source_home_jobs_run_and_require_the_message_receipt(self):
         source = (ROOT/'.github/workflows/ci.yml').read_text()
         linux = source.split('\n  source-home-linux:\n',1)[1].split('\n  source-home-',1)[0]
-        self.assertLess(linux.index('run: scripts/ci-installed-journeys.sh model-repair'),
-                        linux.index('scripts/ci-installed-journeys.sh two-home-messages'))
+        self.assertLess(linux.index('scripts/ci-installed-journeys.sh prepare'),
+                        linux.index('run: python3 scripts/ci-installed-journeys.py --linux-x64'))
+        arm = linux.split('name: installed two-Home Community',1)[1].split('      - name:',1)[0]
+        self.assertIn("if: matrix.os == 'ubuntu-22.04-arm'", arm)
+        self.assertIn('scripts/ci-installed-journeys.sh two-home-messages', arm)
         for job in ('source-home-linux', 'source-home-macos'):
             block = source.split('\n  '+job+':\n', 1)[1].split('\n  source-home-', 1)[0]
             self.assertIn('scripts/ci-installed-journeys.sh two-home-messages', block)

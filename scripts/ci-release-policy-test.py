@@ -3281,7 +3281,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
         workflow = steps("source-home-linux")
         prepare, = [step for step in workflow if step.startswith("name: prepare signed SmolLM2 fixture\n")]
         home, = [step for step in workflow if step.startswith("name: installed Marketplace Get and Assistant reply\n")]
-        repair, = [step for step in workflow if "run: scripts/ci-installed-journeys.sh model-repair\n" in step]
+        repair, = [step for step in workflow if "run: python3 scripts/ci-installed-journeys.py --linux-x64\n" in step]
         summary, = [step for step in workflow if step.startswith("name: summarize installed model journey\n")]
         browser, = [step for step in workflow if step.startswith("name: prepare installed Home browser\n")]
         self.assertIn("npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine", browser)
@@ -3292,6 +3292,8 @@ class ModelRepairJourneyTests(unittest.TestCase):
         self.assertEqual(field(after_browser, "node-version"), "'26'")
         self.assertEqual(field(prepare, "CI_MODEL_REPAIR_JOURNEY"), "${{ matrix.os == 'ubuntu-24.04' }}")
         self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04'")
+        cleanup = runpy.run_path(str(WORKFLOW.parents[2]/"scripts/ci-installed-journeys.py"))["JOURNEY_CLEANUP"]
+        self.assertGreater(int(field(repair, "timeout-minutes")) * 60, (40 + 30 + 30) * 60 + cleanup)
         self.assertEqual(field(repair, "CI_MODEL_REPAIR_JOURNEY"), "'true'")
         self.assertEqual(field(repair, "CI_SOURCE_HOME"), field(prepare, "CI_SOURCE_HOME"))
         self.assertEqual(field(summary, "CI_SOURCE_HOME"), field(repair, "CI_SOURCE_HOME"))
@@ -3300,8 +3302,10 @@ class ModelRepairJourneyTests(unittest.TestCase):
         for step in (prepare, repair, summary):
             self.assertNotIn("continue-on-error:", step)
         self.assertLess(workflow.index(browser), workflow.index(prepare))
+        self.assertEqual(field(home, "if"), "matrix.os == 'ubuntu-22.04-arm'")
+        self.assertEqual(field(home, "run"), "scripts/ci-installed-journeys.sh home")
         self.assertLess(workflow.index(prepare), workflow.index(home))
-        self.assertLess(workflow.index(home), workflow.index(repair))
+        self.assertLess(workflow.index(prepare), workflow.index(repair))
         self.assertLess(workflow.index(repair), workflow.index(summary))
         shell = (WORKFLOW.parents[2] / "scripts/ci-installed-journeys.sh").read_text()
         self.assertIn('CI_MODEL_REPAIR_JOURNEY:-false', shell)
@@ -5077,10 +5081,14 @@ class InstalledModelTimingTests(unittest.TestCase):
                     self.assertNotIn("carrier_get", summary)
 
     def test_only_the_linux_x86_job_gets_the_reply_package_from_a_holder(self):
+        x64, = [step for step in steps("source-home-linux") if "run: python3 scripts/ci-installed-journeys.py --linux-x64\n" in step]
+        self.assertEqual(field(x64, "if"), "matrix.os == 'ubuntu-24.04'")
+        self.assertEqual(field(x64, "CI_CARRIER_GET"), "'true'")
+        self.assertEqual(field(x64, "CI_FINITE_MEMORY"), "'true'")
         for job in ("source-home-linux", "source-home-macos"):
             for name in ("installed Marketplace Get and Assistant reply", "summarize installed model journey"):
                 step, = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
-                if job == "source-home-linux":
+                if job == "source-home-linux" and name == "summarize installed model journey":
                     self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04' }}")
                     self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04' }}")
                 else:

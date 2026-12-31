@@ -2429,6 +2429,43 @@ def require_message_receipt(path):
     return json.loads(encoded)
 
 
+# finish_message_fixture reserves 195s for processes and 30s for its receipt.
+# The matrix also needs time to remove the shared fixture after its child exits.
+ARRANGEMENT_CLEANUP = 240
+JOURNEY_CLEANUP = ARRANGEMENT_CLEANUP + 30
+
+
+def stop_journey_groups(processes, grace):
+    """Signal each owned group once, then reap them against one deadline."""
+    deadline = time.monotonic() + grace
+    for process in processes:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+def run_message_arrangement(command, environment):
+    # A subprocess.run interrupted by SIGTERM kills the arrangement before
+    # it can stop the detached Homes it owns. Give it a separate signal group.
+    child = subprocess.Popen(command, env=environment, start_new_session=True)
+    try:
+        return child.wait(timeout=1020)
+    finally:
+        if child.returncode is None:
+            stop_journey_groups([child], ARRANGEMENT_CLEANUP)
+
+
 def two_home_message_matrix(arguments, platform=sys.platform):
     parser = argparse.ArgumentParser()
     parser.add_argument("--evidence-dir", type=Path)
@@ -2484,22 +2521,22 @@ def two_home_message_matrix(arguments, platform=sys.platform):
             command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
                        "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
                        "--two-home-messages", "--network-arrangement", arrangement]
-            result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
+            status = run_message_arrangement(command, fixture_environment)
             receipt_path = evidence / "installed-journeys.json"
             record = {}
-            if result.returncode == 0 or receipt_path.exists():
+            if status == 0 or receipt_path.exists():
                 record = require_message_receipt(receipt_path)
                 print(json.dumps({key: record.get(key) for key in (
                     "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                     "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                     "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
                     "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
-                if result.returncode == 0:
+                if status == 0:
                     assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                     if arrangement != "same-host":
                         assert record["relay_selection"] == "compiled_release_default"
             records[arrangement] = record
-            if result.returncode:
+            if status:
                 raise RuntimeError("installed message journey failed: " + arrangement)
             if args.evidence_dir:
                 destination = args.evidence_dir.resolve() / arrangement
@@ -2516,9 +2553,55 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         journey["remove_message_fixture"](work)
 
 
+@message_termination()
+def linux_x64_journeys():
+    """Only the relay matrix builds. The model checks use independent installed copies."""
+    for flag in ("CI_TWO_HOME_NETWORK_MATRIX", "CI_CARRIER_GET", "CI_FINITE_MEMORY", "CI_MODEL_REPAIR_JOURNEY"):
+        if os.environ.get(flag) != "true":
+            raise RuntimeError("x64 installed checks require " + flag)
+    script = "scripts/ci-installed-journeys.sh"
+    matrix_env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(Path(os.environ["RUNNER_TEMP"]) / "matrix-browser"))
+    matrix_start = time.monotonic()
+    active = {}
+
+    def launch(name, start, seconds, *command, env=None):
+        process = subprocess.Popen([script, *(command or (name,))], env=env, start_new_session=True)
+        active[name] = (process, start, seconds)
+
+    try:
+        # Finish system package installation before launching any browsers.
+        # The 40 minute matrix deadline includes its preparation.
+        launch("inputs", matrix_start, 2400, "two-home-messages", "--prepare-only", env=matrix_env)
+        while active:
+            for name, (process, start, seconds) in list(active.items()):
+                elapsed = time.monotonic() - start
+                if elapsed >= seconds:
+                    raise TimeoutError(f"{name} exceeded {seconds}s")
+                status = process.poll()
+                if status is None:
+                    continue
+                del active[name]
+                if status:
+                    raise SystemExit(f"{name} exited {status}")
+                print(f"{name} passed after {elapsed:.1f}s", flush=True)
+                if name == "inputs":
+                    launch("two-home-messages", matrix_start, 2400, "two-home-messages", "--prepared", env=matrix_env)
+                    launch("home", time.monotonic(), 1800)
+                elif name == "home":
+                    launch("model-repair", time.monotonic(), 1800)
+            if active:
+                time.sleep(.2)
+    finally:
+        stop_journey_groups([worker for worker, _, _ in active.values()], JOURNEY_CLEANUP)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--linux-x64"]:
+        linux_x64_journeys()
+        raise SystemExit(0)
     if sys.argv[1:2] == ["--two-home-matrix"]:
-        two_home_message_matrix(sys.argv[2:])
+        with message_termination():
+            two_home_message_matrix(sys.argv[2:])
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-unit-helper":
         runtime_unit_helper(Path(sys.argv[2]).resolve())
@@ -2572,4 +2655,5 @@ if __name__ == "__main__":
         home, data, evidence = arguments
         destination = home.parent / ("model-repair-home" if args.model_repair else "memory-refusal-home" if args.finite_memory == 1 else "reply-home")
         arguments = [destination, fresh_fixture(home, data, destination), evidence, True, args.carrier_get or args.model_repair, args.finite_memory or 0, args.model_repair]
-    operation(*arguments)
+    with message_termination():
+        operation(*arguments)
