@@ -955,8 +955,8 @@ struct HomeNotificationEntrySummary {
     /// "expired", "closed"), preserved independently of later execution outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approval_decision: Option<String>,
-    /// Decision lifecycle state ("pending", "active", "approved", "declined",
-    /// "dismissed", "revoked", "expired", "completed", "failed", "unknown").
+    /// Decision lifecycle state ("pending", "active", "paused", "off", "approved",
+    /// "declined", "dismissed", "revoked", "expired", "completed", "failed", "unknown").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_status: Option<String>,
     /// Distinct execution outcome summary (separate from the approval decision).

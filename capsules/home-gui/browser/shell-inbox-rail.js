@@ -12,14 +12,15 @@ import {
 import { yieldSetupSheetIfOverlay } from "./shell-setup-sheet.js?v=home-20261101d";
 import {
   browserWindowEntries,
+  closeWindow,
   focusWindow,
-  sortWindowEntriesByZOrder,
   iframeAllowForLaunch,
   iframeSandboxForLaunch,
   launchHomeTarget,
   openTarget,
 } from "./shell-windows.js?v=home-20261101d";
 import { windowVisibleOnActiveSpace } from "./shell-stages.js?v=home-20261101d";
+import { showWalletRail, walletRailFrame, walletRailOpen } from "./shell-wallet-rail.js?v=home-20261226a";
 import { playUiSound } from "./shell-sounds.js?v=home-20261101d";
 
 /* Inbox rail: right-hand slide-over hosting the Inbox capsule with
@@ -48,6 +49,7 @@ let registered = false;
 const viewerApprovals = new WeakMap();
 let review = null;
 let railOpenedAt = 0;
+let coveredWallet = null;
 
 export function bindInboxRail() {
   if (rail) {
@@ -89,7 +91,7 @@ export function bindInboxRail() {
     // Single session: tear down the rail frame before the window launch so
     // two home_tokens never race.
     retireInboxRail();
-    openTarget("inbox");
+    openTarget("inbox", { inboxCaller: shellState.activeWindowId });
   });
   retryButton?.addEventListener("click", () => {
     void mountInboxFrame();
@@ -126,12 +128,15 @@ export function showInboxRail() {
     return;
   }
   yieldSetupSheetIfOverlay();
+  const wallet = walletRailOpen() ? walletRailFrame() : null;
+  coveredWallet = wallet?.dataset.route ? { host: wallet, src: wallet.src } : null;
   closeOtherShellPopovers("inbox-rail");
   cancelHideAnimation();
   invoker =
     document.activeElement && document.activeElement !== document.body
       ? document.activeElement
       : null;
+  review = null;
   railOpenedAt = performance.timeOrigin + performance.now();
   rail.hidden = false;
   rail.inert = false;
@@ -150,7 +155,7 @@ export function showInboxRail() {
   if (!frame.dataset.route) {
     void mountInboxFrame();
   } else if (frameReady) {
-    postInboxRefresh();
+    postInboxRefresh({ newVisit: true });
   }
 }
 
@@ -163,6 +168,7 @@ export function hideInboxRail({ restoreFocus = true, animate = true } = {}) {
     return;
   }
   review = null;
+  coveredWallet = null;
   pendingRestoreFocus = restoreFocus;
   const reduceMotion = Boolean(
     window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
@@ -250,7 +256,7 @@ function markFrameReady() {
   pushUiPreferencesToFrameWindow(frame?.contentWindow);
 }
 
-function postInboxRefresh() {
+function postInboxRefresh({ newVisit = false } = {}) {
   const target = frame?.contentWindow;
   if (!target || !frame.dataset.route || !frameReady) {
     return;
@@ -260,6 +266,7 @@ function postInboxRefresh() {
       {
         type: "elastos:inbox-chrome-command",
         cmd: "refresh",
+        newVisit,
       },
       "*",
     );
@@ -268,9 +275,9 @@ function postInboxRefresh() {
   }
 }
 
-// The bell has no launch query. Match the exact pending viewer request, never
-// the Inbox count, notification copy or a general Wallet refresh.
-function handleViewerReview(source, message) {
+// The rail covers the current task. A window returns only to the app
+// that opened it. Playback also requires the exact outstanding request.
+function handleInboxReview(source, message) {
   const entries = browserWindowEntries();
   const frameFor = entry => entry?.node.querySelector(".window-frame");
   const isViewer = entry => entry?.targetId === "elacity-player" || entry?.targetId === "elacity-reader";
@@ -288,34 +295,45 @@ function handleViewerReview(source, message) {
 
   const active = shellState.windows.get(shellState.activeWindowId);
   const inRail = inboxRailOpen() && !hideAnimating && source === frame?.contentWindow;
-  if (!inRail && (inboxRailOpen() || active?.targetId !== "inbox" || frameFor(active)?.contentWindow !== source)) return;
-  const visible = entries.filter(entry => !entry.node.classList.contains("hidden") && windowVisibleOnActiveSpace(entry));
-  const viewer = inRail ? active : sortWindowEntriesByZOrder(visible).find(entry => entry !== active);
-  if (!isViewer(viewer) || !visible.includes(viewer)) return;
-  const host = frameFor(viewer);
+  if (!inRail && (inboxRailOpen() || active?.targetId !== "inbox" || active.selectionRequest
+      || frameFor(active)?.contentWindow !== source)) return;
+  const opened = inRail ? null : active.returnTo;
+  const caller = inRail ? active : shellState.windows.get(opened?.id);
+  const wallet = inRail && message.sourceApp === "wallet" && coveredWallet;
+  const host = wallet ? wallet.host : frameFor(caller);
+  if (wallet && (host !== walletRailFrame() || host.src !== wallet.src)) return;
+  if (!inRail && (!opened || !host || host !== opened.host || host.src !== opened.src)) return;
+  if (caller && (caller.node.classList.contains("hidden") || !windowVisibleOnActiveSpace(caller))) return;
   const pending = viewerApprovals.get(host);
-  if (!pending?.requestId || pending.requestId !== message.requestId || pending.src !== host.src ||
-      (pending.expiresAt && pending.expiresAt <= Date.now() / 1000)) return;
+  if (!wallet && isViewer(caller) && (!pending || pending.requestId !== message.requestId || pending.src !== host.src ||
+      (pending.expiresAt && pending.expiresAt <= Date.now() / 1000))) return;
+
   if (message.phase === "start") {
-    // The message can arrive after the user has already closed and reopened Inbox.
-    if (inRail && !(message.at >= railOpenedAt)) return;
-    review = { source, pending };
+    if (!(message.at >= (inRail ? railOpenedAt : opened.at))) return;
+    review = { source, opened, caller, host, src: host?.src, pending, at: message.at };
     return;
   }
-  if (message.phase !== "done" || review?.source !== source || review.pending !== pending) return;
+  if (message.phase !== "done" || review?.source !== source || review.at !== message.at ||
+      review.caller !== caller || review.opened !== opened || review.host !== host ||
+      review.src !== host?.src || review.pending !== pending) return;
   review = null;
-  viewerApprovals.delete(host);
-  if (inRail) hideInboxRail({ restoreFocus: false, animate: false });
-  else focusWindow(viewer.id);
-  host.focus({ preventScroll: true });
+  if (pending) viewerApprovals.delete(host);
+  if (inRail) hideInboxRail({ restoreFocus: !host, animate: false });
+  else {
+    active.returnTo = null;
+    if (opened.temporary) closeWindow(active.id);
+    focusWindow(caller.id);
+  }
+  if (wallet) showWalletRail();
+  host?.focus({ preventScroll: true });
 }
 
 function onInboxChromeMessage(event) {
   if (event.origin !== "null") {
     return;
   }
-  if (event.source && (event.data?.type === "viewer:approval-pending" || event.data?.type === "inbox:wallet-review")) {
-    handleViewerReview(event.source, event.data);
+  if (event.source && (event.data?.type === "viewer:approval-pending" || event.data?.type === "inbox:decision")) {
+    handleInboxReview(event.source, event.data);
     return;
   }
   if (!frame?.contentWindow || event.source !== frame.contentWindow) {

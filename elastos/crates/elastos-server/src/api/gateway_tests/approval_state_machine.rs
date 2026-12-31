@@ -456,10 +456,11 @@ fn effect_outcomes_and_service_access_history_persist_across_restarts() {
         assert_eq!(entry.approval_section.as_deref(), Some("pending"), "{kind}");
         assert_eq!(entry.decision_status.as_deref(), Some("pending"), "{kind}");
     }
-    for kind in [
-        "public_metadata_sharing",
-        "public_metadata_paused",
-        "public_metadata_unreadable",
+    for (kind, status) in [
+        ("public_metadata_sharing", "active"),
+        ("public_metadata_paused", "paused"),
+        ("public_metadata_unreadable", "unknown"),
+        ("public_metadata_off", "off"),
     ] {
         let mut entry = HomeNotificationEntrySummary {
             kind: kind.to_string(),
@@ -472,7 +473,7 @@ fn effect_outcomes_and_service_access_history_persist_across_restarts() {
             Some("permission"),
             "{kind}"
         );
-        assert_eq!(entry.decision_status.as_deref(), Some("active"), "{kind}");
+        assert_eq!(entry.decision_status.as_deref(), Some(status), "{kind}");
     }
 
     let dir = tempfile::tempdir().unwrap();

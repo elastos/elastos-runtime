@@ -917,18 +917,18 @@ export function offerRightsSummary({ compatibility, readability, opType, deliver
     return "Protection metadata could not be verified — ElastOS playback is not guaranteed.";
   }
   const licenseSuffix = opType === 2
-    ? " Includes on-chain resale rights."
+    ? " You can resell your access."
     : opType === 1
-    ? " Personal license (non-resellable)."
-    : " Any on-chain resale rights are preserved.";
+    ? " For personal use only. You can’t resell your access."
+    : "";
   if (readability !== "verified") {
-    return `Playback compatibility could not be verified from metadata yet.${licenseSuffix}`;
+    return `We couldn’t verify whether this item opens here.${licenseSuffix}`;
   }
   const playbackDeliveryCopy = deliveryMode === "local_provider"
-    ? "Authorized local playback in ElastOS."
+    ? "Opens on your Home."
     : deliveryMode === "pool_served"
-    ? "Authorized playback via hosting pool in ElastOS."
-    : "Authorized playback in ElastOS.";
+    ? "Opens in ElastOS through the hosting pool."
+    : "Opens in ElastOS.";
   return `${playbackDeliveryCopy}${licenseSuffix}`;
 }
 

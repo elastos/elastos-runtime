@@ -672,6 +672,7 @@ async function openTargetFromHomeGui(target, options = {}) {
     type: "home:gui-command",
     command: "open-target",
     target,
+    ...(options.inboxCaller ? { inboxCaller: options.inboxCaller } : {}),
     query: options.query || {},
   });
 }
@@ -2337,7 +2338,11 @@ window.addEventListener("message", (event) => {
   }
   const target = typeof data.target === "string" ? data.target.trim() : "";
   const openTargetRequestId = isBoundedOpenTargetRequestId(data.requestId) ? data.requestId : "";
-  if (data.requestId !== undefined && !openTargetRequestId) {
+  const libraryPickerRequest = target === "library"
+    && data.query && typeof data.query === "object" && !Array.isArray(data.query)
+    && ["attach", "archive-open", "archive-create"].includes(data.query.mode)
+    && validPickerIdentity(data.requestId);
+  if (data.requestId !== undefined && !openTargetRequestId && !libraryPickerRequest) {
     return;
   }
   const openValidateData = openTargetMessageData(data);
@@ -2472,7 +2477,9 @@ window.addEventListener("message", (event) => {
     // and no other id.
     const marketCatalogApproval = namesOneRequest && context.targetId === "marketplace"
       && data.query.notification_id === "external-http-request:marketplace-directory";
-    if (keys.length > 0 && !walletApproval && !marketCatalogApproval) return;
+    const creatorSharing = namesOneRequest && context.targetId === "creator"
+      && data.query.notification_id === "public-metadata";
+    if (keys.length > 0 && !walletApproval && !marketCatalogApproval && !creatorSharing) return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
     if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
@@ -2564,7 +2571,8 @@ window.addEventListener("message", (event) => {
     && !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }
-  openTargetFromHomeGui(target, { query })
+  const inboxCaller = target === "inbox" && context.kind === "app-frame" ? context.homeToken : undefined;
+  openTargetFromHomeGui(target, { query, inboxCaller })
     .then(() => acknowledgeOpenTarget(true))
     .catch((error) => {
       console.error("home open-target failed", error);

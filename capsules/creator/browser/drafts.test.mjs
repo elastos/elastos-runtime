@@ -124,6 +124,7 @@ test("createDrafts snapshot and published guard preserve newer saved revisions o
     previewSeconds = 0;
     await elements.get("#save-draft-button").trigger("click");
     assert.equal(savedCount, 1);
+    assert.equal(elements.get("#draft-status").textContent, "Draft saved.");
     const v2Snapshot = drafts.snapshot();
     assert.deepEqual(v2Snapshot, { id, revision: 2, uri });
 

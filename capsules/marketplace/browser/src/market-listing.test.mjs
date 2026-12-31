@@ -750,15 +750,15 @@ test("listing parser and rights summary report verified delivery mode honestly",
 
   assert.equal(
     offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 1, deliveryMode: "local_provider" }),
-    "Authorized local playback in ElastOS. Personal license (non-resellable).",
+    "Opens on your Home. For personal use only. You can’t resell your access.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 2, deliveryMode: "pool_served" }),
-    "Authorized playback via hosting pool in ElastOS. Includes on-chain resale rights.",
+    "Opens in ElastOS through the hosting pool. You can resell your access.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "elastos", readability: "verified", opType: 0 }),
-    "Authorized playback in ElastOS. Any on-chain resale rights are preserved.",
+    "Opens in ElastOS.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "incompatible_lit", readability: "foreign", opType: 2, deliveryMode: "local_provider" }),
@@ -778,7 +778,7 @@ test("listing parser and rights summary report verified delivery mode honestly",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1, deliveryMode: "local_provider" }),
-    "Playback compatibility could not be verified from metadata yet. Personal license (non-resellable).",
+    "We couldn’t verify whether this item opens here. For personal use only. You can’t resell your access.",
   );
   assert.equal(
     offerRightsSummary({ compatibility: "unknown", readability: "foreign", opType: 1, deliveryMode: "pool_served" }),

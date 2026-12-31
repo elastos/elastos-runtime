@@ -699,6 +699,7 @@ button {
 }
 
 .offer-preview-stage .video-fallback svg {
+  fill: currentColor;
   width: 40px;
   height: 40px;
 }
@@ -1007,6 +1008,7 @@ button {
 }
 
 .offer-row-seller summary {
+  width: fit-content;
   cursor: pointer;
   color: var(--text-primary);
   font-size: 13px;
@@ -3201,19 +3203,10 @@ button {
 }
 
 .offer-sheet-rights {
-  margin: 0 0 12px;
-  padding: 8px 11px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-elev);
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-secondary, var(--muted));
-}
-
-.offer-sheet-rights strong {
-  color: var(--text);
-  font-weight: 600;
+  margin: 10px 0 16px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 
 /* ==========================================================================
@@ -3889,54 +3882,60 @@ button {
   max-height: 88vh;
 }
 
-/* Use the space beside a preview for the purchase decision. */
-#detail-modal .app-detail-modal:has(.offer-list) {
-  max-height: calc(100dvh - 32px);
+/* A listing has one scroll surface, like Feed and Channels. */
+.store-main[hidden] { display: none; }
+@media (max-width: 900px) {
+  .store-shell:has(> .listing-page.active) > .store-sidebar { display: none; }
+}
+:root[data-el-form-factor="phone"] .store-shell:has(> .listing-page.active) > .store-sidebar { display: none; }
+.listing-page {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 12px clamp(16px, 3vw, 36px) 40px;
+}
+.listing-content {
+  margin-inline: auto;
+  max-width: 800px;
+  color: var(--text-primary);
   overflow-wrap: anywhere;
 }
-
-.modal-body:has(.offer-preview-stage):has(.offer-list) + .modal-footer:has([data-action="close-detail"]:only-child) {
-  display: none;
+.listing-back {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 8px;
+  padding: 0 8px;
+  margin: 0 0 8px -8px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 600;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.listing-back:hover { background: var(--bg-hover); }
+.listing-header { display: flex; align-items: center; gap: 12px; }
+.listing-header h1 { margin: 0; font-size: clamp(20px, 2vw, 26px); }
+.listing-content .modal-body,
+.listing-content .offer-preview-desc { padding: 0; }
+.listing-content .modal-section { margin-bottom: 12px; }
+.listing-content .offer-preview-stage { max-height: 46dvh; }
+.listing-content .offer-preview-stage video { max-height: 46dvh; }
+.listing-content .offer-row-price { font-size: 18px; }
+.listing-content .offer-row .modal-btn { min-height: 44px; }
+@media (max-height: 520px) {
+  .listing-page { padding-top: 0; }
+  .listing-content .offer-preview-stage,
+  .listing-content .offer-preview-stage video { max-height: 24dvh; }
+  .listing-content [data-offer-preview] { margin-bottom: 8px; }
+  .listing-content .offer-sheet-rights { margin-block: 4px; }
+  .listing-content .modal-section-title { margin: 0; }
 }
 
-@media (max-height: 600px) {
-  #detail-modal .app-detail-modal:has(.offer-list) > :is(.modal-header, .modal-body) {
-    padding-block: 12px;
-  }
-
-  .modal-body:has(.offer-list) [data-offer-preview] {
-    margin-bottom: 8px;
-  }
-}
-
-@media (min-width: 760px) {
-  #detail-modal .app-detail-modal:has(.offer-preview-stage):has(.offer-list) {
-    width: min(1040px, 100%);
-  }
-
-  .modal-body:has(.offer-preview-stage):has(.offer-list) {
-    display: grid;
-    grid-template-columns: minmax(0, 1.4fr) minmax(318px, 1fr);
-    align-content: start;
-    column-gap: 24px;
-  }
-
-  .modal-body:has(.offer-list) [data-offer-preview] {
-    grid-row: 1 / span 3;
-    margin: 0;
-  }
-
-  .modal-body:has(.offer-list) .offer-preview-stage:not(.is-playing),
-  .modal-body:has(.offer-list) .offer-preview-stage video {
-    max-height: 48dvh;
-  }
-}
-
-.modal-body:has(.offer-list) .modal-section:last-child {
-  margin-bottom: 0;
-}
-
-/* Light theme PC2 refinement */
 :root[data-el-theme="light"] .store-main.media-studio {
   background: var(--pc2-surface-bg);
   color: var(--pc2-surface-ink);

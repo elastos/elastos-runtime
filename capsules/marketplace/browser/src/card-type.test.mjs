@@ -96,6 +96,7 @@ function cardPage(meta = null) {
     const mediaCardSubtitle = () => "", sellerByline = () => "", ownedLabel = () => "";
     ${pageFunction("exploreGroupFor")}
     ${pageFunction("exploreGroupId")}
+    ${pageFunction("isChannelAccess")}
     ${pageFunction("renderMediaCard")}
     return (listing) => {
       listingMetadata.clear();
@@ -142,9 +143,17 @@ test("card avatar uses channel initial and never falls back to 0 from a hex addr
     const mediaCardSubtitle = () => "", sellerByline = () => "by 0x705bd8...bb1234", ownedLabel = () => "";
     ${pageFunction("exploreGroupFor")}
     ${pageFunction("exploreGroupId")}
+    ${pageFunction("isChannelAccess")}
     ${pageFunction("renderMediaCard")}
     return (listing) => renderMediaCard(listing);
   `)(formatBadge)(row({ displayName: "2nd seat", mimeType: "video/mp4" }));
   assert.match(hexSellerCard, /class="card-avatar" aria-hidden="true">2<\/span>/);
   assert.doesNotMatch(hexSellerCard, /class="card-avatar" aria-hidden="true">0<\/span>/);
+});
+
+test("creator cards identify original package quantity until this seller has a current offer", () => {
+  const card = cardPage();
+  const creator = row({ mintId: "mint", catalogOnly: false, accessState: "creator" });
+  assert.match(card(creator), /1 originally listed/);
+  assert.match(card({ ...creator, catalogStock: true }), /1 available/);
 });

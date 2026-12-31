@@ -233,7 +233,7 @@ function handleGuiCommand(message) {
     return focusOpenBrowserWindow(message.browserInstance);
   }
   if (command === "open-target") {
-    return openHomeGuiTarget(message.target, { query: message.query || {} });
+    return openHomeGuiTarget(message.target, { query: message.query || {}, inboxCaller: message.inboxCaller });
   }
   if (command === "open-wallet-connect-entry") {
     if(!hasExactKeys(message,['type','command','requestId'])||typeof message.requestId!=='string'||!message.requestId||message.requestId.length>128)return false;

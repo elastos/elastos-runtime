@@ -328,9 +328,9 @@ assert(
     && offerSheetReadabilityCopy("verified") === ""
     && offerSheetReadabilityCopy("unverified") === "Not yet verified to open here"
     && offerSheetReadabilityCopy("foreign") === "Opens on ela.city"
-    && !/Authorized/.test(offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1 }))
-    && !/Authorized/.test(offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1 }))
-    && !/Authorized/.test(offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 1 }))
+    && !/Opens (?:on your Home|in ElastOS)/.test(offerRightsSummary({ compatibility: "unknown", readability: "unknown", opType: 1 }))
+    && !/Opens (?:on your Home|in ElastOS)/.test(offerRightsSummary({ compatibility: "elastos_legacy", readability: "verified", opType: 1 }))
+    && !/Opens (?:on your Home|in ElastOS)/.test(offerRightsSummary({ compatibility: "unknown", readability: "unverified", opType: 1 }))
     && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible_lit" }) === true
     && isMarketplaceOfferBuyBlocked({ compatibility: "incompatible" }) === true
     && isMarketplaceOfferBuyBlocked({ compatibility: "elastos_legacy" }) === true

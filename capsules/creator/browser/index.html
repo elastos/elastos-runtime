@@ -6,7 +6,7 @@
   <title>Elacity Creator · ElastOS</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="style.css?v=creator-20261230a">
+  <link rel="stylesheet" href="style.css?v=creator-20261231a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -25,7 +25,11 @@
         </div>
         <div class="header-actions">
           <div id="wallet-context-pill" class="wallet-context-pill" aria-live="polite">Checking wallet…</div>
-          <button id="drafts-button" class="btn btn-sm btn-secondary gated-hide" type="button" aria-haspopup="dialog">Drafts</button>
+          <div class="draft-toolbar gated-hide">
+            <button id="save-draft-button" class="btn btn-sm btn-secondary" type="button" disabled>Save draft</button>
+            <button id="drafts-button" class="btn btn-sm btn-secondary" type="button" aria-haspopup="dialog">Drafts</button>
+            <p id="draft-status" class="status" role="status"></p>
+          </div>
         </div>
       </div>
 
@@ -55,7 +59,6 @@
     <details id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
       <summary class="nudge-summary">
         <span id="recovery-bundle-nudge-heading" class="eyebrow">Before your first mint</span>
-        <span class="nudge-summary-hint">Back up Recovery Kit</span>
       </summary>
       <div class="nudge-body">
         <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first mint. It backs up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.</p>
@@ -407,11 +410,6 @@
       </section>
     </div>
 
-    <div class="studio-draft-footer gated-hide">
-      <button id="save-draft-button" class="btn btn-sm btn-secondary" type="button" disabled>Save draft</button>
-      <p id="draft-status" class="status" role="status"></p>
-    </div>
-
     <!-- Screen 4: Done Receipt -->
     <section id="step-done" class="card studio-card form-card step-panel gated-hide" role="tabpanel">
       <section id="success-panel" class="success-panel hidden">
@@ -477,6 +475,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261230a"></script>
+  <script type="module" src="creator.js?v=creator-20261231a"></script>
 </body>
 </html>

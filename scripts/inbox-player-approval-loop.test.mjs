@@ -240,7 +240,7 @@ function createCycleHarness({ playerReplies }) {
     },
   });
   vm.runInContext(
-    ["notifyHome", "runtimeEventIsRelevant", "onRuntimeEvents", "loadInbox", "requestInboxRefresh"]
+    ["notifyHome", "runtimeEventIsRelevant", "onRuntimeEvents", "loadInbox", "readInbox", "requestInboxRefresh"]
       .map((name) => selectionFunction(inboxSource, name))
       .join("\n"),
     inbox,

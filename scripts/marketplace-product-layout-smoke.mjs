@@ -2000,6 +2000,10 @@ function startServer() {
         const body = await readJsonBody(request);
         requestLog.push({ path: url.pathname, token, method: request.method, body });
         if (token === mediaPendingBuyToken) {
+          if (state[token].missingReceipt) {
+            json(response, { status: "ok", data: {} });
+            return;
+          }
           json(response, {
             status: "error",
             code: "library_error",
@@ -2021,7 +2025,12 @@ function startServer() {
               ? { ...listing, access_state: "purchased" }
               : listing,
           );
-          json(response, { status: "ok", data: { status: "accepted" } });
+          const identity = { mint_id: mediaAvailableMint, content_id: "content:" + "d".repeat(64),
+            cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi" };
+          json(response, { status: "ok", data: {
+            schema: "elastos.library.runtime-custody-purchase/v1", ...identity,
+            availability: { schema: "elastos.library.runtime-custody-availability/v1", status: "buyer_owned", ...identity },
+          } });
           return;
         }
         json(response, { message: "runtime purchase unavailable" }, 500);
@@ -2706,7 +2715,7 @@ async function runCreatorNavigationScenario(browser, port, state, requestLog) {
     await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
     assert(count("/api/apps/marketplace/listing") === 1 && reads() === 4,
       "A buyer link still opens the offer sheet after one local check");
-    await frame.locator("#detail-modal .modal-close").click();
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
     await post(navigate({ listing_uri: marketForeignAssetLink }));
     await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
     assert(count("/api/apps/marketplace/listing") === 2 && reads() === 5,
@@ -3068,7 +3077,7 @@ async function run() {
       nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      mediaRows.some((row) => /Creator Video/.test(row) && /2 available/.test(row) && /0\.0₅5/.test(row))
+      mediaRows.some((row) => /Creator Video/.test(row) && /2 originally listed/.test(row) && /0\.0₅5/.test(row))
         // A uint256 is a hex string all the way to the moment it is shown.
         // Whatever the card's wording, none of it may be a raw one.
         && mediaRows.every((row) => !/0x[0-9a-f]+\s*(units|available)/.test(row)),
@@ -3380,11 +3389,9 @@ async function run() {
     assert(
       soldOutState.badge === "Sold out"
         && soldOutState.stock === "0 available"
-        // No control at all, rather than one that cannot work: this Home
-        // cannot tell anyone when a copy frees up.
-        && soldOutState.actions.length === 0
-        && soldOutState.note === "Sold out",
-      "An item with nothing left to sell offers nothing, and says why",
+        && soldOutState.actions.join("|") === "view-offers"
+        && /Details/.test(soldOutState.text),
+      "Sold-out cards let the buyer check for new offers without starting a purchase",
       soldOutState,
     );
     // A play control is offered on what this person can open, and on nothing
@@ -3883,7 +3890,10 @@ async function run() {
       "The purchase confirmation must open with focus on Cancel, not on Buy",
       confirmFocus,
     );
-    const buyTermsText = await frame.locator("#detail-content").textContent();
+    const terms = frame.locator("#detail-content");
+    assert(!/0x[0-9a-f]{6}/i.test(await terms.innerText()), "Keep token and seller addresses under Technical details");
+    await terms.getByText("Technical details", { exact: true }).click();
+    const buyTermsText = await terms.innerText();
     assert(
       /0\.000123 USDC/.test(buyTermsText || "")
         && /0x111111\.\.\.111111/.test(buyTermsText || "")
@@ -4033,11 +4043,14 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const offerRowCount = await frame.locator("#detail-modal .offer-row").count();
     assert(offerRowCount === 2, "Pasting an asset link must open the offer sheet with one row per live offer", { offerRowCount });
-    // The sheet opens on its Close, never on a Buy (UI-M6).
-    assert(
-      await frame.evaluate(() => document.activeElement?.classList.contains("modal-close") === true),
-      "The offer sheet must open with focus on its Close, not on a Buy",
-    );
+    // Back takes initial focus, so Enter cannot spend.
+    const inPage = await frame.evaluate(() => {
+      const back = document.activeElement;
+      return back?.dataset.action === "close-detail" && back.textContent.includes("Back")
+        && back.closest("main, [role=main]") && !back.closest("[role=dialog]")
+        && !document.querySelector("#store-main").checkVisibility();
+    });
+    assert(inPage, "Item details must open as a page with focus on Back");
     const previewButton = frame.locator('#detail-modal.active [data-action="play-preview"]');
     const previewPath = `/content/${marketAssetLinkCid}/preview.mp4`;
     const previewRequests = () => requestLog.filter((entry) => entry.path === previewPath);
@@ -4066,18 +4079,35 @@ async function run() {
     await sellerInfo.press("Enter");
     assert(paymentRequests() === paymentsBeforePreview && !(await sellerRow.innerText()).includes(marketSellerA),
       "Inspecting a seller cannot start a purchase");
-    for (const [width, height] of [[1040, 714], [844, 390], [390, 844], [320, 568]]) {
+    for (const [width, height] of [[1440, 900], [1040, 714], [844, 390], [390, 844], [320, 568]]) {
       await page.setViewportSize({ width, height });
       await setPhoneFormFactor(frame, width < 500);
-      const geometry = await frame.locator("#detail-modal .modal-body").evaluate(body => {
-        const rect = selector => body.querySelector(selector).getBoundingClientRect();
-        const firstBuy = rect('[data-action="buy-offer"]');
-        return { beside: rect(".offer-preview-stage").right <= firstBuy.left,
-          fits: body.scrollWidth <= body.clientWidth + 1,
-          buyVisible: firstBuy.bottom <= body.getBoundingClientRect().bottom + 1 };
+      await waitForFrameWidth(frame, width);
+      await frame.waitForFunction(height => innerHeight === height, height);
+      const geometry = await frame.locator("#detail-modal").evaluate(view => {
+        const reachable = selector => {
+          const node = view.querySelector(selector);
+          const rect = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        };
+        const box = selector => view.querySelector(selector).getBoundingClientRect();
+        const buy = box('[data-action="buy-offer"]');
+        const title = box("h1");
+        return {
+          reachable: reachable(".listing-back") && reachable('[data-action="buy-offer"]'),
+          ordered: box(".offer-preview-stage").bottom <= title.top && title.bottom <= buy.top,
+          fits: view.scrollWidth <= view.clientWidth + 1 && buy.right <= view.getBoundingClientRect().right + 1,
+          visible: buy.bottom <= innerHeight + 1 && box(".offer-row-price").bottom <= innerHeight + 1,
+          nestedScroll: [...view.querySelectorAll("*")].some(node =>
+            /auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1),
+        };
       });
-      assert(geometry.fits && geometry.buyVisible && geometry.beside === (width >= 760),
-        "The first price and Buy action should fit beside or below the preview", { width, height, geometry });
+      assert(geometry.reachable && geometry.ordered && geometry.fits && geometry.visible && !geometry.nestedScroll,
+        "Preview, title and first purchase must fit on one page without nested scrolling", { width, height, geometry });
+      if (process.env.PROOF_DIR) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await page.screenshot({ animations: "disabled", path: process.env.PROOF_DIR + "/item-" + width + ".png" });
+      }
     }
     await page.setViewportSize({ width: 1280, height: 900 });
     await setPhoneFormFactor(frame, false);
@@ -4694,6 +4724,10 @@ async function run() {
       );
       assert(heldFocus === "close-detail", "A held item's sheet must open on Close", { link, heldFocus });
       if (!offerLists) {
+        const technical = frame.locator("#detail-modal .item-properties details");
+        assert(!await technical.locator("dl").isVisible(), "Keep item identifiers behind Technical details");
+        await technical.locator("summary").click();
+        await technical.locator("dl").waitFor();
         const heldProperties = await itemProperties();
         assert(
           heldProperties.Title?.text === "Held purchased"
@@ -5233,7 +5267,7 @@ async function run() {
       "phone offer sheet for unresolved pool must offer a 44 px Connect default hosting pool action",
       connectPoolRect,
     );
-    await frame.locator('#detail-content .modal-btn[data-action="close-detail"]').click();
+    await frame.locator('#detail-content .listing-back').click();
     await frame.evaluate(() => document.querySelector('[data-destination="discover"]')?.click());
     await setPhoneFormFactor(frame, false);
 
@@ -5369,6 +5403,22 @@ async function run() {
       assert(requests("buy").length === declinedCount + 3 && !await confirm.isVisible(),
         "Check status must continue once without offering a new purchase");
 
+      // A missing receipt is uncertain. Read this mint before restoring the
+      // normal confirmation path, without submitting another purchase.
+      scenario.missingReceipt = true;
+      await again.click();
+      await confirm.click();
+      await check.waitFor({ timeout: 3000 });
+      const attempts = requests("buy").length;
+      const reads = requests("list_runtime_custody").length;
+      await check.click();
+      await card.locator('[data-action="buy-media"]:enabled').click({ timeout: 3000 });
+      await confirm.waitFor({ timeout: 3000 });
+      assert(requests("buy").length === attempts && requests("list_runtime_custody").length > reads,
+        "Checking an idle purchase must read custody and reopen terms without a second buy");
+      await pendingBuyFrame.locator('#detail-content .modal-footer [data-action="close-detail"]').click();
+      scenario.missingReceipt = false;
+
       scenario.buyOfferWaitingSellers = new Set([marketSellerDeclined]);
       await pendingBuyFrame.locator("#import-listing-uri").fill(marketScenarioLink);
       await pendingBuyFrame.locator("#import-listing-submit").click();
@@ -5380,7 +5430,7 @@ async function run() {
       await pendingPage.clock.fastForward(16 * 60_000);
       const resumeOffer = sellerRow.getByRole("button", { name: /Check status/ });
       await resumeOffer.waitFor({ timeout: 3_000 });
-      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      await pendingBuyFrame.locator('#detail-modal [data-action="close-detail"]').click();
       const refreshed = marketScenarioListingFixture();
       // A different asset cannot continue the purchase, even on the same chain row.
       const otherAsset = marketScenarioListingFixture();
@@ -5390,7 +5440,7 @@ async function run() {
       await pendingBuyFrame.locator("#import-listing-submit").click();
       await pendingBuyFrame.locator("#detail-modal.active .offer-list").waitFor();
       assert(await resumeOffer.count() === 0, "The previous asset's payment belongs only to that asset");
-      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      await pendingBuyFrame.locator('#detail-modal [data-action="close-detail"]').click();
       const changedOffer = refreshed.offers.find((row) => row.seller === marketSellerDeclined);
       changedOffer.price = "0x7a1200";
       changedOffer.pay_token = mediaPayToken;
@@ -5453,6 +5503,16 @@ async function run() {
     await mediaEmptyFrame.locator(".empty-state").waitFor();
     const mediaEmptyText = await mediaEmptyFrame.locator("#store-main").textContent();
     assert(/No items in the catalog yet/.test(mediaEmptyText || ""), "Marketplace must keep a clear empty state for the protected shelf", { mediaEmptyText });
+
+    await mediaEmptyFrame.locator('[data-media-tab="mine"]').click();
+    const firstItem = mediaEmptyFrame.locator('[data-action="open-creator"]');
+    await firstItem.waitFor({ state: "visible" });
+    assert(await firstItem.count() === 1 && await firstItem.isVisible(), "My listings needs one first-item action");
+    const creatorLaunches = async () => (await readHomeMessages(page))
+      .filter(item => item.type === "home:open-target" && item.target === "creator").length;
+    const beforeFirst = await creatorLaunches();
+    await firstItem.click();
+    assert(await creatorLaunches() === beforeFirst + 1, "The first listing opens Creator exactly once");
 
     // A row this app cannot read is refused on its own. It never reaches the
     // shelf, and the person is told one item is hidden rather than losing the

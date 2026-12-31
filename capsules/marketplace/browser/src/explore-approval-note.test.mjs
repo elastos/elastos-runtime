@@ -16,7 +16,7 @@ function emptyShelfBranch() {
   const source = readFileSync(PAGE, "utf8");
   const start = source.indexOf("function renderExploreSections()");
   assert.ok(start > 0, "renderExploreSections is in marketplace.js");
-  const from = source.indexOf("if (!listings.length)", start);
+  const from = source.indexOf("if (!listings.length", start);
   assert.ok(from > start, "the empty-shelf branch is in renderExploreSections");
   return source.slice(from, source.indexOf("return;", from));
 }

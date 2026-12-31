@@ -475,7 +475,7 @@ async function creatorPublish(s, a) {
     const openInbox = f.locator('#public-ipfs-gate-actions').getByRole('button', { name: 'Open Inbox' });
     if (!agreed && (await openInbox.isVisible().catch(() => false))) {
       await openInbox.click();
-      agreed = await approveInbox(s, /Share minted assets.{0,6} metadata|public metadata|public IPFS/i, 'Agree', 12000);
+      agreed = await approveInbox(s, /Share your listing details publicly|Share minted assets.{0,6} metadata|public metadata|public IPFS/i, /^(?:Turn on sharing|Agree)$/, 12000);
       f = await openApp(s, 'creator');
       continue;
     }

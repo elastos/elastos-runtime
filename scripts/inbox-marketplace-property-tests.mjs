@@ -115,8 +115,10 @@ function testExhaustiveInboxTripleSurfaceParity() {
     assert.equal(inboxPending({ entries }, {}).length, 1, `Inbox must keep ${pendingKind} pending`);
     assert.equal(centrePending({}, { notifications: { entries } }).length, 1, `Control Centre must keep ${pendingKind} pending`);
   }
-  for (const permKind of ["public_metadata_sharing", "public_metadata_paused", "public_metadata_unreadable"]) {
-    const entries = [{ id: permKind, kind: permKind, severity: "info", read: true }];
+  for (const permKind of ["public_metadata_off", "public_metadata_sharing", "public_metadata_paused", "public_metadata_unreadable"]) {
+    // A permission with an action is still a permission without section hints.
+    const entries = [{ id: permKind, kind: permKind, severity: "attention", read: false,
+      action_ref: { action_id: permKind === "public_metadata_off" ? "public-metadata-enable" : "public-metadata-stop" } }];
     assert.equal(inboxPending({ entries }, {}).length, 0, `Inbox must not count ${permKind} pending`);
     assert.equal(centrePending({}, { notifications: { entries } }).length, 0, `Control Centre must not count ${permKind} pending`);
   }
@@ -448,6 +450,7 @@ async function testMarketplaceCheckoutControllerProperty() {
       showToast: (text) => { lastToast = text; },
       render: noop,
       renderOfferSheetContent: noop,
+      setListingPage: noop,
       renderOfferSheetIfShowing: noop,
       closeDetail: noop,
       loadMediaData: noop,
@@ -873,7 +876,7 @@ async function testMarketplacePlaybackCapabilityProperty() {
           checked += 1;
           if (blockedCompat) {
             assert.equal(blocked, true, `${compatibility} must block fresh Buy`);
-            assert.doesNotMatch(summary, /Authorized/i, `${compatibility} promised authorized playback`);
+            assert.doesNotMatch(summary, /Opens (?:on your Home|in ElastOS)/i, `${compatibility} promised authorized playback`);
             if (compatibility === "elastos_legacy") {
               assert.match(note, /not eligible for new purchases in ElastOS/i, `${compatibility} missing warning: ${note}`);
             } else {
@@ -885,14 +888,14 @@ async function testMarketplacePlaybackCapabilityProperty() {
           if (compatibility === "elastos_legacy" || readability !== "verified") {
             assert.doesNotMatch(
               summary,
-              /Authorized(?: local| playback)/i,
+              /Opens (?:on your Home|in ElastOS)/i,
               `false authorized promise for ${JSON.stringify({ compatibility, readability, opType, deliveryMode })}: ${summary}`,
             );
           }
           if (readability === "verified" && (compatibility === "elastos" || compatibility === "unknown")) {
-            if (deliveryMode === "local_provider") assert.match(summary, /^Authorized local playback in ElastOS\./);
-            if (deliveryMode === "pool_served") assert.match(summary, /^Authorized playback via hosting pool in ElastOS\./);
-            if (deliveryMode === undefined) assert.match(summary, /^Authorized playback in ElastOS\./);
+            if (deliveryMode === "local_provider") assert.match(summary, /^Opens on your Home\./);
+            if (deliveryMode === "pool_served") assert.match(summary, /^Opens in ElastOS through the hosting pool\./);
+            if (deliveryMode === undefined) assert.match(summary, /^Opens in ElastOS\./);
           }
           if (readability === "unknown" && (compatibility === "elastos" || compatibility === "unknown")) {
             assert.equal(note, "", "R46 unknown readability stays silent in header");

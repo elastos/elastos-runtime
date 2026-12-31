@@ -151,11 +151,12 @@ function inboxSummary() {
   };
 }
 
-// META-PUBLIC A4: consent and "Stop sharing metadata" cards. Agree asks the
+// META-PUBLIC A4: consent and "Stop sharing metadata" cards. Turning on sharing asks the
 // Home's passkey over exactly the shown request; Stop and Try again need none.
 function publicMetadataEntry(kind, overrides = {}) {
   const request = { wording_version: 1, wording_sha256: "a".repeat(64) };
-  const action = kind === "public_metadata_consent" ? "public-metadata-enable" : "public-metadata-stop";
+  const enable = kind === "public_metadata_consent" || kind === "public_metadata_off";
+  const action = enable ? "public-metadata-enable" : "public-metadata-stop";
   return {
     id: "public-metadata",
     source_app: "creator",
@@ -166,7 +167,7 @@ function publicMetadataEntry(kind, overrides = {}) {
     read: true,
     created_at: Math.floor(Date.now() / 1000) - 30,
     action_ref: { app: "inbox", action_id: action },
-    ...(kind === "public_metadata_consent" ? { passkey_approval: true, step_up_request: request } : {}),
+    ...(enable ? { passkey_approval: true, step_up_request: request } : {}),
     ...overrides,
   };
 }
@@ -177,7 +178,7 @@ async function runInboxPublicMetadataSmoke() {
   );
   let summary = { notifications: { entries: [] } };
   const actions = [];
-  let actionAnswer = () => jsonResponse({ message: "Metadata sharing is on." });
+  let actionAnswer = () => jsonResponse({ message: "Listing sharing is on." });
   const { context, nodes, topMessages, topFrame, dispatch } = inboxWindowContext(async (path, options = {}) => {
     if (path === "/api/apps/inbox/actions") {
       actions.push(JSON.parse(options.body));
@@ -194,16 +195,20 @@ async function runInboxPublicMetadataSmoke() {
     return row.children.map((node) => node.textContent);
   };
   // One action per card, no Open and no Dismiss: the card is the state.
-  assert.deepEqual(labels(publicMetadataEntry("public_metadata_consent")), ["Agree"]);
+  for (const kind of ["public_metadata_consent", "public_metadata_off"]) {
+    const entry = publicMetadataEntry(kind);
+    assert.deepEqual(labels(entry), ["Turn on sharing"], kind);
+    assert.equal(context.entrySection(entry), kind === "public_metadata_off" ? "permission" : "pending");
+    assert.deepEqual(labels({ ...entry, step_up_request: { ...entry.step_up_request, extra: 1 } }), []);
+    assert.deepEqual(labels({ ...entry, passkey_approval: false }), []);
+  }
   for (const kind of ["public_metadata_sharing", "public_metadata_paused", "public_metadata_unreadable"]) {
     assert.deepEqual(labels(publicMetadataEntry(kind)), ["Stop sharing"], kind);
   }
   assert.deepEqual(labels(publicMetadataEntry("public_metadata_stopping")), ["Try again"]);
-  // Agree only over a request with exactly its keys, bound to its action.
+  // The request is bound to its action.
   const consent = publicMetadataEntry("public_metadata_consent");
   for (const broken of [
-    { ...consent, passkey_approval: false },
-    { ...consent, step_up_request: { ...consent.step_up_request, extra: 1 } },
     { ...consent, step_up_request: { wording_version: "1", wording_sha256: "a".repeat(64) } },
     { ...consent, action_ref: { app: "inbox", action_id: "public-metadata-stop" } },
   ]) {
@@ -214,7 +219,7 @@ async function runInboxPublicMetadataSmoke() {
   dispatch({ origin: "null", source: topFrame, data: { type: "elastos:menu-command", cmd: "refresh" } });
   await settle();
   const agree = descendants(nodes.get("entry-detail"))
-    .find((node) => node.tagName === "BUTTON" && node.textContent === "Agree");
+    .find((node) => node.tagName === "BUTTON" && node.textContent === "Turn on sharing");
   for (const callback of agree.listeners.get("click") || []) callback();
   await settle();
   const prompt = topMessages.filter((sent) => sent.message.type === "elastos.home.passkey-step-up.request/v1").at(-1);

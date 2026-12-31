@@ -860,6 +860,12 @@ export function showAllTargetWindows(targetId) {
   return true;
 }
 
+function deactivateWindow(entry) {
+  entry.node.classList.remove("window-active");
+  // A return to the caller belongs to one uninterrupted visit to Inbox.
+  if (entry.targetId === "inbox") entry.returnTo = null;
+}
+
 function hideWindowEntries(entries) {
   if (entries.length === 0) {
     return false;
@@ -871,7 +877,7 @@ function hideWindowEntries(entries) {
     : false;
   for (const entry of entries) {
     entry.node.classList.add("hidden");
-    entry.node.classList.remove("window-active");
+    deactivateWindow(entry);
     entry.node.inert = true;
     entry.node.setAttribute("aria-hidden", "true");
   }
@@ -1885,6 +1891,13 @@ export function openTarget(targetId, options = {}) {
   if (trackDefaultOpen && ignoreRepeatedAction(pendingLaunchKey, targetId === "browser" ? BROWSER_DESKTOP_OPEN_GUARD_MS : undefined)) {
     return;
   }
+  if (targetId === "inbox") {
+    const caller = shellState.windows.get(options.inboxCaller);
+    const host = caller?.node.querySelector(".window-frame");
+    if (host && caller.id === shellState.activeWindowId && caller.targetId !== "inbox") {
+      launchOptions.returnTo = { id: caller.id, host, src: host.src, at: performance.timeOrigin + performance.now() };
+    }
+  }
   const pending = launchBrowserTargetWindow(targetId, launchOptions);
   if (trackDefaultOpen) pendingWindowLaunches.set(pendingLaunchKey, pending);
   pending
@@ -1933,7 +1946,7 @@ export function showDesktopHome() {
   }
   for (const entry of shellState.windows.values()) {
     entry.node.classList.add("hidden");
-    entry.node.classList.remove("window-active");
+    deactivateWindow(entry);
     entry.node.setAttribute("aria-hidden", "true");
   }
   shellState.activeWindowId = null;
@@ -2010,6 +2023,7 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   if (!entry) {
     let pending = pendingWindowLaunches.get(key);
     if (!pending) {
+      if (targetId === "inbox" && options.returnTo) options.returnTo.temporary = true;
       pending = createBrowserTargetWindow(targetId, options);
       pendingWindowLaunches.set(key, pending);
     }
@@ -2047,9 +2061,15 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   if (targetId === "creator" && Object.keys(options.query || {}).length > 0) {
     postCreatorNavigate(entry, options.query);
   }
+  // Install the caller before selection. A late reply cannot restore it
+  // after a window switch, even when Inbox has focus again.
+  if (targetId === "inbox") entry.returnTo = options.returnTo;
   if ((targetId === "inbox" || targetId === "wallet") && Object.keys(options.query || {}).length > 0) {
     const ok = await requestSelectionWindow(entry, options.query);
-    if (!ok) throw Object.assign(new Error("The app could not select this request."), { selectionOnly: true });
+    if (!ok) {
+      if (targetId === "inbox" && entry.returnTo === options.returnTo) entry.returnTo = null;
+      throw Object.assign(new Error("The app could not select this request."), { selectionOnly: true });
+    }
   }
   return entry;
 }
@@ -2137,7 +2157,7 @@ async function createBrowserTargetWindow(targetId, options = {}) {
   }
   if (restoredPlacement?.hidden) {
     entry.node.classList.add("hidden");
-    entry.node.classList.remove("window-active");
+    deactivateWindow(entry);
     entry.node.inert = true;
     entry.node.setAttribute("aria-hidden", "true");
   } else {
@@ -2576,9 +2596,8 @@ export function focusWindow(id) {
   if (!entry) {
     return;
   }
-
   for (const candidate of shellState.windows.values()) {
-    candidate.node.classList.remove("window-active");
+    if (candidate !== entry) deactivateWindow(candidate);
   }
 
   entry.node.classList.remove("hidden");

@@ -1888,7 +1888,7 @@ test("consent gate offers Open Inbox, never Agree", async (t) => {
   assert.equal(h.last().gate, "consent");
   assert.equal(
     h.last().text,
-    "To mint, approve sharing in Inbox. You can still resume unfinished mints.",
+    "To list an item, review which details will be public. You can still resume unfinished mints.",
   );
   assert.deepEqual(h.last().actions, ["open_inbox"]);
   assert.equal(h.calls.offered, 1, "unfinished-mint recovery is still offered");
@@ -1901,6 +1901,7 @@ test("consent gate offers Open Inbox, never Agree", async (t) => {
   }
   assert.equal(creator.PUBLIC_IPFS_ENABLE_OPERATION, undefined);
   const source = readCreatorSource();
+  assert.match(source, /function openInboxFromHome\(\)[^]*?target: "inbox",\s+query: \{ notification_id: "public-metadata" \}/);
   const statusStart = source.indexOf("async function readPublicIpfsStatus");
   const statusEnd = source.indexOf("function publicIpfsRefusal", statusStart);
   assert.doesNotMatch(source.slice(statusStart, statusEnd), /requestHomePasskeyStepUp|passkey-step-up\.request/);
@@ -3238,4 +3239,76 @@ test("formatChannelCreatePendingStatus distinguishes unknown external handoff fr
     creator.formatChannelCreatePendingStatus({ status: "awaiting_chain_settlement" }),
     "Transaction signed. Waiting for network confirmation...",
   );
+});
+
+test("Creator keeps one Recovery Kit heading and the Elacity Creator title", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /<h1>Elacity Creator<\/h1>/);
+  const nudge = html.match(/<details id="recovery-bundle-nudge"[\s\S]*?<\/details>/);
+  assert.ok(nudge, "Recovery Kit notice stays on the Creator page");
+  const summary = nudge[0].match(/<summary[\s\S]*?<\/summary>/);
+  assert.ok(summary, "Recovery Kit notice stays collapsed until opened");
+  assert.match(summary[0], /id="recovery-bundle-nudge-heading"/);
+  assert.doesNotMatch(summary[0], /Back up Recovery Kit/);
+  assert.equal((nudge[0].match(/Recovery Kit/g) || []).length >= 1, true);
+  assert.match(nudge[0], /id="recovery-bundle-open-system"/);
+  assert.match(nudge[0], /id="recovery-bundle-dismiss"/);
+  assert.match(html, /id="success-panel"[\s\S]*?Save a new Recovery Kit after each mint\.[\s\S]*?id="recovery-bundle-open-system-after-mint"/);
+});
+
+test("unknown Recovery Kit coverage is reported as unknown, not as a missing-record failure", () => {
+  const unknown = creatorRecoveryCoverageNotice({
+    status: "unknown",
+    finalized_count: 3,
+    missing_count: 0,
+    unavailable_count: 0,
+  });
+  assert.ok(unknown);
+  assert.equal(unknown.eyebrow, "Check your Recovery Kit");
+  assert.match(unknown.text, /cannot verify/);
+  assert.doesNotMatch(unknown.eyebrow, /Update Recovery Kit/);
+  assert.doesNotMatch(unknown.text, /missing from your last Recovery Kit/);
+  assert.match(unknown.text, /Save a new Recovery Kit/);
+  const outdated = creatorRecoveryCoverageNotice({
+    status: "outdated",
+    finalized_count: 3,
+    missing_count: 1,
+    unavailable_count: 0,
+  });
+  assert.equal(outdated.eyebrow, "Update Recovery Kit");
+  assert.match(outdated.text, /missing from your last Recovery Kit/);
+});
+
+test("Save draft sits next to Drafts with inline status and keeps error feedback", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const header = html.match(/<header class="creator-header">[\s\S]*?<\/header>/);
+  assert.ok(header, "Creator header stays in place");
+  assert.match(header[0], /id="save-draft-button"/);
+  assert.match(header[0], /id="drafts-button"/);
+  assert.match(header[0], /id="draft-status"/);
+  const saveAt = header[0].indexOf('id="save-draft-button"');
+  const draftsAt = header[0].indexOf('id="drafts-button"');
+  const statusAt = header[0].indexOf('id="draft-status"');
+  assert.ok(saveAt >= 0 && draftsAt > saveAt && statusAt > draftsAt);
+  assert.doesNotMatch(html, /studio-draft-footer/);
+  assert.match(html, /id="draft-status"[^>]*role="status"/);
+  const drafts = readFileSync(new URL("./drafts.js", import.meta.url), "utf8");
+  assert.match(drafts, /querySelector\("#draft-status"\)/);
+  assert.match(drafts, /status\(error\.message \|\| "Home could not complete this draft change\. Try again\.", true\)/);
+});
+
+test("wallet balance display keeps exact token amounts such as 0.005 USDC", () => {
+  assert.equal(typeof creator.formatWalletUnitsDisplay, "function");
+  assert.equal(creator.formatWalletUnitsDisplay("5000", 6), "0.005");
+  assert.equal(creator.formatWalletUnitsDisplay("1", 6), "0.000001");
+  assert.equal(creator.formatWalletUnitsDisplay("1234567", 6), "1.234567");
+  assert.equal(creator.formatWalletUnitsDisplay("1000000", 6), "1");
+  assert.equal(creator.formatWalletUnitsDisplay("0", 6), "0");
+  assert.equal(creator.formatWalletUnitsDisplay("1", 18), "0.000000000000000001");
+  assert.equal(creator.formatWalletUnitsDisplay("1500000000000000000", 18), "1.5");
+  assert.equal(creator.formatWalletUnitsDisplay("not-a-balance", 6), "");
+  const source = readCreatorSource();
+  assert.match(source, /formatWalletUnitsDisplay\(row\.balance, token\.decimals\)/);
+  assert.doesNotMatch(source, /frac\.slice\(0, Math\.min\(decimals <= 6 \? 2 : 4/);
+  assert.doesNotMatch(source, /NATIVE_PRICE_DECIMALS/);
 });

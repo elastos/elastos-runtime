@@ -9,7 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { cardIdentityKey, createCardOverrides, effectiveCardAction, overrideFromBuyOutcome, overrideFromOpenRefusal } from "./card-overrides.js";
-import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./catalog-item.js";
+import { catalogItemFromAnswer, offerListingFromCatalogRow, updateCatalogOffers } from "./catalog-item.js";
 import { RUNTIME_CUSTODY_MINT_ID } from "./listing.js";
 import { BUY_OPEN_UNKNOWN_WARNING, buyOpenWarning, marketItemClaim, marketItemKey } from "./market-listing.js";
 
@@ -71,8 +71,8 @@ test("Explore shows one card per item: a local listing replaces its catalog row 
   const local = { mintId: MINT, chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a", accessState: "available" };
   const otherChain = row({ item: { chain_namespace: "eip155:1", network: "eth", ledger: LEDGER, token_id: "0x2a" } });
   const state = { mediaTab: "explore", catalogReady: true, mediaListings: [local], catalog: [row({ cardAction: "open" }), otherChain, row({ tokenId: "0x2b", item: undefined })] };
-  const exploreSourceItems = new Function("state", "cardIdentityKey",
-    `${pageFunction("catalogShelf")}\n${pageFunction("exploreSourceItems")}\nreturn exploreSourceItems;`)(state, cardIdentityKey);
+  const exploreSourceItems = new Function("state", "cardIdentityKey", "catalogCardAction",
+    `${pageFunction("catalogShelf")}\n${pageFunction("exploreSourceItems")}\nreturn exploreSourceItems;`)(state, cardIdentityKey, effectiveCardAction);
   const shown = exploreSourceItems();
   assert.equal(shown.length, 3);
   assert.equal(shown[0].mintId, MINT);
@@ -108,6 +108,7 @@ function buyPage({ catalog = [row()], mediaListings = [], listing = null, readEr
     listingMetadata: new Map(),
     itemKey: (item) => item.mintId || item.catalogId || "",
     offerListingFromCatalogRow,
+    updateCatalogOffers,
     newActionId: () => "action-1",
     markCatalogListingBusy: () => {},
     readMarketListing: async (start, actionId) => {
@@ -212,6 +213,7 @@ test("Check availability forces a live read, shows sold-out cleanly, then refres
   assert.equal(page.calls.sheets[0].checkAvailability, true);
   assert.deepEqual(page.calls.sheets[0].offers, []);
   assert.equal(page.deps.state.catalog[0].offers.length, 0);
+  assert.equal(page.deps.state.catalog[0].quantity, "0x0");
   assert.equal(page.calls.toasts[0].text, "No copies are currently listed.");
 
   const restocked = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [{ seller: SELLER, price: "0xf4240", payToken: USDC, quantity: "0x2" }], accessState: "available" };
@@ -220,6 +222,7 @@ test("Check availability forces a live read, shows sold-out cleanly, then refres
   assert.equal(page.calls.reads.length, 2);
   assert.equal(page.calls.sheets[1].offers.length, 1);
   assert.equal(page.deps.state.catalog[0].offers.length, 1);
+  assert.equal(page.deps.state.catalog[0].quantity, "0x2");
   assert.equal(page.calls.sheets[1].checkAvailability, undefined);
 });
 
@@ -532,6 +535,7 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     };
     const depsH = {
       state: stateH,
+      updateCatalogOffers,
       pendingOfferBuys: pendingH,
       recordedOfferAttempts: recordedH,
       knownAccessSubjects: knownSubjects,
@@ -646,6 +650,8 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     await h.apiH.buyOffer(h.sheetListing, h.sheetListing.offers[0]);
     assert.equal(h.invalidatedH.has(`${LEDGER}|0x2a`), true);
     assert.equal(catalogRow.offers[0].price, "0x1e8480");
+    assert.equal(catalogRow.price, "0x1e8480");
+    assert.equal(catalogRow.quantity, "0x2");
     const reopenCalls = [];
     const reopenPage = buyPage({
       catalog: [catalogRow],
@@ -664,6 +670,7 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
     await h2.apiH.buyOffer(h2.sheetListing, h2.sheetListing.offers[0]);
     assert.equal(h2.invalidatedH.has(`${LEDGER}|0x2a`), true);
     assert.deepEqual(withdrawnRow.offers, []);
+    assert.equal(withdrawnRow.quantity, "0x0");
   }
 
   // M10: already_owned keeps catalogRow.cardAction account-neutral ("buy"),
@@ -888,13 +895,13 @@ test("refreshOfferSheetItem refreshes in place, keeps focus inside the sheet, an
   };
   const listing = { item: { chainNamespace: CHAIN, ledger: LEDGER, tokenId: "0x2a" }, offers: [], accessState: "available" };
   const refreshOfferSheetItem = new Function(
-    "catalogLedgerKey", "catalogListingLoading", "offerSheetFocusMark", "catalogRowFor", "newActionId",
+    "updateCatalogOffers", "catalogLedgerKey", "catalogListingLoading", "offerSheetFocusMark", "catalogRowFor", "newActionId",
     "markCatalogListingBusy", "readMarketListing", "catalogQuoteInvalidated", "noteListingOnCard",
     "offerSheetShowingItem", "offerSheetOwnershipCopy", "showToast", "renderOfferSheetContent", "currentOfferListing",
     "els", "document", "restoreOfferSheetFocus", "notePendingFinality", "setCardOverride", "publicError", "render",
     `${pageFunction("refreshOfferSheetItem")}\nreturn refreshOfferSheetItem;`,
   )(
-    catalogLedgerKey,
+    updateCatalogOffers, catalogLedgerKey,
     new Set(),
     () => ({ action: "refresh-availability", seller: "" }),
     () => row(),

@@ -627,6 +627,18 @@ async function run() {
     // Verify Step 1 drop position on 390px phone with compact Recovery Kit nudge.
     await frame.locator('[data-step-target="step-choose"]').click();
     await page.setViewportSize({ width: 390, height: 844 });
+    for (const width of [320, 390, 1280, 390]) {
+      await page.setViewportSize({width, height:844});
+      await frame.waitForFunction(expected => innerWidth === expected, width);
+      const header = await frame.evaluate(() => {
+        const rect = id => document.querySelector(id).getBoundingClientRect();
+        const save = rect("#save-draft-button"), drafts = rect("#drafts-button"), drop = rect("#drop");
+        return save.width > 0 && drafts.width > 0 && save.left >= 0 && drafts.right <= innerWidth
+          && save.right <= drafts.left && save.bottom <= drop.top && document.documentElement.scrollWidth <= innerWidth;
+      });
+      assert(header, "Creator draft actions should fit together above file selection at " + width);
+      if (process.env.PROOF_DIR) await page.screenshot({ path: process.env.PROOF_DIR + "/creator-" + width + ".png" });
+    }
     const dropBox = await frame.locator("#drop").boundingBox();
     assert(dropBox && dropBox.y < 430, `Expected Step 1 drop near top on 390px phone, got y=${dropBox?.y}`);
     console.log(`creator step-1 dropBox.y at 390px = ${dropBox.y}`);
@@ -802,21 +814,22 @@ async function run() {
     const decodedCoverBytes = Buffer.from(largeCoverPayload.bytes_base64, "base64").length;
     console.log(`large cover resize check: ${rawCoverBytes}B PNG -> ${decodedCoverBytes}B JPEG (${largeCoverPayload.bytes_base64.length} base64 chars, ${preparedMeta.width}x${preparedMeta.height})`);
 
-    // Clutter checks: single pool selector hidden, clean channel option (no hex), OBJECT badge hidden, draft footer hidden on Step 4.
+    // Clutter checks: single pool selector hidden, clean channel option (no hex), OBJECT badge hidden, draft save and status hidden on Step 4.
     const clutterCheck = await frame.evaluate(() => {
       const chOpt = [...document.querySelectorAll("#channel option")].find((o) => o.value && o.value !== "__manual__");
       return {
         poolRowHidden: Boolean(document.querySelector("#pool-row")?.classList.contains("hidden")),
         channelOptionText: chOpt?.textContent || "",
         dropBadgeHidden: Boolean(document.querySelector("#drop-badge")?.classList.contains("hidden")),
-        draftFooterHiddenOnDone: Boolean(document.querySelector(".studio-draft-footer")?.classList.contains("hidden")),
+        draftControlsHiddenOnDone: ["#save-draft-button", "#draft-status"].every(selector =>
+          document.querySelector(selector)?.getClientRects().length === 0),
       };
     });
     assert.deepEqual(clutterCheck, {
       poolRowHidden: true,
       channelOptionText: "Studio",
       dropBadgeHidden: true,
-      draftFooterHiddenOnDone: true,
+      draftControlsHiddenOnDone: true,
     });
 
     // Regression #2: Saving a draft while cover preparation is still running must await prep & preserve artwork across reopen/resave.
@@ -1199,6 +1212,8 @@ async function run() {
     }
     await inbox.click();
     await page.waitForFunction(() => window.viewerRequests.some((request) => request.target === "inbox"));
+    assert.deepEqual(await page.evaluate(() => window.viewerRequests.findLast(request => request.target === "inbox").query),
+      { notification_id: "public-metadata" }, "Open the exact listing permission, including after Stop sharing");
     await frame.locator("#fee-replacement").evaluate((node) => { node.hidden = false; });
     assert(await frame.locator("#fee-replacement > summary").isVisible());
     assert(await frame.locator("#submit-button").isHidden());

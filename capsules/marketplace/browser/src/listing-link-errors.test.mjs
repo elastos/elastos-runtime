@@ -149,7 +149,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
     "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
     "catalogShelf", "catalogItemsUrl", "exploreSourceItems", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey", "purchaseUnderWay", "purchasesFirst",
-    "marketPendingMarkup", "catalogLedgerKey", "isSoldOut",
+    "marketPendingMarkup", "catalogLedgerKey", "isChannelAccess", "isSoldOut",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
     "cardActions", "cardSecondaryActions", "mediaActionButton", "buyStateNoteMarkup", "availabilitySummary"];
@@ -221,7 +221,7 @@ test("Add shows verified local cards with the catalog online, loading or unreach
   assert.equal(page.availabilitySummary(page.state.mediaListings[0].availability), "Manifest checked");
   page.state.mediaTab = "mine";
   page.renderExploreSections();
-  assert.equal(page.els.storeSections.innerHTML, "No listings yet", "My listings remains creator-only");
+  assert.doesNotMatch(page.els.storeSections.innerHTML, /<article /, "My listings remains creator-only");
   page.state.mediaTab = "explore";
   page.state.catalogReady = false;
   page.state.catalogFailed = true;

@@ -358,6 +358,9 @@ export function openHomeGuiTarget(target, options = {}) {
     // An Open from the inbox rail must reveal the target, not leave the
     // rail covering it (#92).
     hideInboxRail({ restoreFocus: false });
+  } else {
+    const caller = homeGuiWindowEntryForToken(options.inboxCaller);
+    options = { query: options.query, inboxCaller: caller?.id };
   }
   openTarget(target, options);
 }

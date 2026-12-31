@@ -182,10 +182,10 @@ pub(in crate::api::gateway) fn classify_inbox_entry(entry: &mut HomeNotification
         | "custody_node_taken"
         | "custody_node_incomplete"
         | "public_metadata_stopping" => (Some("pending"), Some("pending")),
-        "service_access_grant"
-        | "public_metadata_sharing"
-        | "public_metadata_paused"
-        | "public_metadata_unreadable" => (Some("permission"), Some("active")),
+        "service_access_grant" | "public_metadata_sharing" => (Some("permission"), Some("active")),
+        crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_OFF => (Some("permission"), Some("off")),
+        "public_metadata_paused" => (Some("permission"), Some("paused")),
+        "public_metadata_unreadable" => (Some("permission"), Some("unknown")),
         "browser_internet_decision" => {
             if action_id.starts_with("browser-internet-turn-off:") {
                 (Some("permission"), Some("active"))

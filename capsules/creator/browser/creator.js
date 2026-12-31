@@ -166,18 +166,6 @@ const CURRENCY_DECIMALS = {
   USDC: 6,
 };
 
-// The pay token every mint from this Runtime settles in: the chain's own coin,
-// which is eighteen decimals. The price crosses to the host as an integer of
-// that token's smallest unit, so this is also the scale the host is told the
-// price was expressed in -- and it refuses a mint whose scale does not match
-// the token it will actually settle in.
-//
-// Offering a six-decimal token here while the mint settles in an
-// eighteen-decimal one produced a listing a million times under its intended
-// price, so the choice is not offered until the pay token itself is.
-const NATIVE_PRICE_DECIMALS = 18;
-
-
 // The channel option that reveals a typed address. A directory can only offer
 // what it knows, and the chain is what decides: a creator who knows a channel
 // the list has not surfaced should not be stopped by the list.
@@ -480,8 +468,8 @@ export function creatorRecoveryCoverageNotice(coverage) {
   if (status === "unknown" && finalizedCount > 0) {
     return {
       fingerprint: `unknown:${missingCount}:${finalizedCount}:${unavailableCount}`,
-      eyebrow: "Update Recovery Kit",
-      text: "Home cannot verify which creator recovery records your earlier Recovery Kit includes. Save a new Recovery Kit to record its coverage. Keep copies of your files backed up separately.",
+      eyebrow: "Check your Recovery Kit",
+      text: "Home cannot verify which items your last backup covers. Save a new Recovery Kit to include the available recovery keys. Back up your files separately.",
     };
   }
   if (status === "unavailable") {
@@ -2086,6 +2074,15 @@ function formatBaseUnits(value, decimals) {
   return fraction ? `${whole}.${fraction}` : `${whole}`;
 }
 
+/** Exact wallet amount from base units. Trailing zeros drop; digits stay. */
+export function formatWalletUnitsDisplay(rawBalance, decimals) {
+  try {
+    return formatBaseUnits(rawBalance, decimals);
+  } catch {
+    return "";
+  }
+}
+
 /**
  * The recorded terms as the creator entered them: copies, and the price in
  * the token it was priced in. The server records base units, so the token's
@@ -2369,7 +2366,7 @@ export async function waitForPublicIpfsGate(
 }
 
 const PUBLIC_IPFS_TEXT = {
-  consent: "To mint, approve sharing in Inbox. You can still resume unfinished mints.",
+  consent: "To list an item, review which details will be public. You can still resume unfinished mints.",
   starting: "Connecting to the listing network…",
   stopping: "Turning off public listing sharing…",
   notReady: "Could not connect to the listing network yet.",
@@ -2661,7 +2658,8 @@ function bootCreatorApp() {
     poolRefresh: document.querySelector("#pool-refresh"),
     poolRefreshHint: document.querySelector("#pool-refresh-hint"),
     poolRefreshButton: document.querySelector("#pool-refresh-button"),
-    draftFooter: document.querySelector(".studio-draft-footer"),
+    saveDraftButton: document.querySelector("#save-draft-button"),
+    draftStatus: document.querySelector("#draft-status"),
 
     copiesInput: document.querySelector("#copies-input"),
     category: document.querySelector("#category"),
@@ -3116,16 +3114,12 @@ function bootCreatorApp() {
   }
 
   // Consent and Stop live in Inbox: Home opens it for the Creator.
-  function openInboxFromHome(requestId = "") {
+  function openInboxFromHome() {
     if (!homeParentOrigin || window.top === window) return;
-    const cleanId = typeof requestId === "string" ? requestId.trim() : "";
-    const query = /^[a-zA-Z0-9._-]{1,128}$/.test(cleanId)
-      ? { notification_id: `wallet-approval-request:${cleanId}` }
-      : undefined;
     window.top.postMessage({
       type: "home:open-target",
       target: "inbox",
-      ...(query ? { query } : {}),
+      query: { notification_id: "public-metadata" },
       homeToken,
     }, homeParentOrigin);
   }
@@ -4428,8 +4422,11 @@ function bootCreatorApp() {
       ready: Boolean(source && (selectedFile || libraryHandoffActive) && !fileTypeRefusal(source.name)),
       listed,
     });
-    if (els.draftFooter) {
-      els.draftFooter.classList.toggle("hidden", listed);
+    if (els.saveDraftButton) {
+      els.saveDraftButton.classList.toggle("hidden", listed);
+    }
+    if (els.draftStatus) {
+      els.draftStatus.classList.toggle("hidden", listed);
     }
     // Keep #recovery-actions, #fee-replacement, and #failure-details interactive
     // while waiting on finality so creators can check status or replace a fee hash.
@@ -5499,18 +5496,6 @@ function bootCreatorApp() {
 
   function responseLike(response, text) {
     return { status: response.status, responseText: text };
-  }
-
-  function formatWalletUnitsDisplay(rawBalance, decimals) {
-    try {
-      const full = formatBaseUnits(rawBalance, decimals);
-      const [whole, frac = ""] = full.split(".");
-      if (!frac) return whole;
-      const trimmed = frac.slice(0, Math.min(decimals <= 6 ? 2 : 4, frac.length)).replace(/0+$/, "");
-      return trimmed ? `${whole}.${trimmed}` : whole;
-    } catch {
-      return "";
-    }
   }
 
   function balanceForToken(token) {

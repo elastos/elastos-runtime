@@ -172,7 +172,7 @@ export function createDrafts({ token, capture, restore, refresh, onSave = null }
     const revision = await writeDraft(token(), record, draft);
     active = { id: record.id, revision, draft };
     onSave?.(active);
-    status("Draft saved. Open Drafts to continue later.");
+    status("Draft saved.");
   }));
 
   return {

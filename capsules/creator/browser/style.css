@@ -133,11 +133,12 @@ textarea {
 
 .header-actions {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .wallet-context-pill {
@@ -155,7 +156,7 @@ textarea {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 240px;
+  max-width: min(100%, 28rem);
 }
 
 .wallet-context-pill .net-dot {
@@ -629,11 +630,18 @@ textarea {
 .draft-toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 
 .draft-toolbar .btn, #drafts-dialog .btn {
   min-height: 44px;
+}
+
+#draft-status {
+  margin: 0;
+  min-height: 0;
+  max-width: 16rem;
 }
 
 #draft-status:empty {
@@ -652,20 +660,6 @@ textarea {
 
 #draft-list [data-confirm] {
   color: var(--danger);
-}
-
-.studio-draft-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 2px;
-}
-
-.studio-draft-footer #draft-status {
-  margin: 0;
-  min-height: 0;
 }
 
 .creator-header h1 {
@@ -1333,18 +1327,14 @@ textarea {
   margin: 0;
 }
 
-.recovery-bundle-nudge .nudge-summary-hint {
+.recovery-bundle-nudge .nudge-summary::after {
+  content: "▾";
   color: var(--muted);
   font-size: 0.78rem;
-  white-space: nowrap;
 }
 
-.recovery-bundle-nudge .nudge-summary-hint::after {
-  content: " ▾";
-}
-
-.recovery-bundle-nudge[open] .nudge-summary-hint::after {
-  content: " ▴";
+.recovery-bundle-nudge[open] .nudge-summary::after {
+  content: "▴";
 }
 
 .recovery-bundle-nudge .nudge-body {

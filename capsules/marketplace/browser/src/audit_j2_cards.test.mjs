@@ -41,23 +41,28 @@ const TOKEN = "0xad527f81";
 // The page's card functions over one shared state.
 function cardPage({ mediaListings = [], catalog = [] } = {}) {
   const state = { mediaTab: "explore", catalogReady: catalog.length > 0, mediaListings, catalog };
-  const names = ["state", "pendingMediaBuys", "escapeAttr", "cardIdentityKey", "catalogActionButton"];
+  const names = ["state", "pendingMediaBuys", "escapeAttr", "cardIdentityKey", "catalogCardAction", "catalogActionButton"];
   const body = ["catalogShelf", "exploreSourceItems", "mediaActionButton"].map(pageFunction).join("\n");
   const api = new Function(...names, `${body}\nreturn { exploreSourceItems, mediaActionButton };`)(
-    state, new Map(), escapeAttr, cardIdentityKey,
+    state, new Map(), escapeAttr, cardIdentityKey, effectiveCardAction,
     (listing) => `<button data-action="catalog" data-ledger="${listing.ledger}">catalog</button>`,
   );
   return { api, state };
 }
 
-test("a sold-out mint keeps the controls for an active purchase only", () => {
+const catalogActionButton = new Function("cardOverrides", "effectiveCardAction", "catalogCardControl",
+  "pendingMarketDownloads", "catalogListingLoading",
+  `${pageFunction("catalogLedgerKey")}\n${pageFunction("catalogActionButton")}\nreturn catalogActionButton;`,
+)(createCardOverrides(), effectiveCardAction, catalogCardControl, new Set(), new Set());
+
+test("a sold-out mint checks current offers or continues an active purchase", () => {
   const pending = new Map();
-  const functions = ["isSoldOut", "cardStateName", "cardActions", "mediaActionButton"].map(pageFunction).join("\n");
-  const actions = new Function("pendingMediaBuys", "uint256Decimal", "escapeAttr",
+  const functions = ["isChannelAccess", "isSoldOut", "cardStateName", "cardActions", "purchaseUnderWay", "mediaActionButton"].map(pageFunction).join("\n");
+  const actions = new Function("pendingMediaBuys", "uint256Decimal", "escapeAttr", "catalogActionButton",
     `${functions}\nreturn (listing) => cardActions(listing, cardStateName(listing));`,
-  )(pending, uint256Decimal, escapeAttr);
-  const row = { mintId: MINT, accessState: "available", quantity: "0x0", price: "0x1" };
-  assert.match(actions(row), /disabled>Sold out</);
+  )(pending, uint256Decimal, escapeAttr, catalogActionButton);
+  const row = { mintId: MINT, ledger: LEDGER, tokenId: TOKEN, accessState: "available", quantity: "0x0", price: "0x1" };
+  assert.match(actions(row), new RegExp(`data-action="view-offers" data-ledger="${LEDGER}" data-token="${TOKEN}"[^>]*>Details<`));
   const resumed = { ...row, purchaseInFlight: true };
   assert.match(actions(resumed), /data-action="resume-buy"[^>]*>Continue</);
   pending.set(MINT, { kind: "waiting", paused: true, stage: "external_wallet_result" });
@@ -67,8 +72,8 @@ test("a sold-out mint keeps the controls for an active purchase only", () => {
   pending.set(MINT, { kind: "waiting", feeReplacementEffectId: "effect" });
   assert.match(actions(row), /data-action="replace-buy-hash"/);
   pending.set(MINT, { kind: "declined" });
-  assert.match(actions(resumed), /disabled>Sold out</, "a decline supersedes the earlier in-flight flag");
-  assert.doesNotMatch(actions(resumed), /data-action=/);
+  assert.match(actions(resumed), /data-action="view-offers"/, "a decline supersedes the earlier in-flight flag");
+  assert.doesNotMatch(actions(resumed), /data-action="(buy-media|resume-buy)"/);
   assert.match(actions({ ...row, quantity: "0x1" }), /data-action="buy-media"[^>]*>Buy again</);
 });
 
@@ -90,11 +95,6 @@ test("audit_j2_f1 a catalog item the index grants this account is an Open card",
   assert.equal(shown.length, 1);
   assert.equal(shown[0].catalogOnly, true);
   assert.match(page.api.mediaActionButton(shown[0]), /data-action="catalog"/);
-  const catalogActionButton = new Function("cardOverrides", "effectiveCardAction", "catalogCardControl", "catalogLedgerKey",
-    "pendingMarketDownloads", "catalogListingLoading",
-    `${pageFunction("catalogActionButton")}\nreturn catalogActionButton;`,
-  )(createCardOverrides(), effectiveCardAction, catalogCardControl, (item) => `${item.ledger}|${item.tokenId}`,
-    new Set(), new Set());
   assert.match(catalogActionButton(shown[0], ""), /data-action="open-catalog-item"[^>]*>Open</);
 });
 
@@ -174,4 +174,99 @@ test("audit_j2_f5 Refresh forgets what clicks learned about reach, and keeps pur
   await refresh(null);
   assert.equal(overrides.get(item), "", "an explicit Refresh lets the next click ask again");
   assert.equal(overrides.get(bought), "already_owned");
+});
+
+test("Explore uses current seller stock without changing the imported package or losing access and Continue", async () => {
+  const item = { chainNamespace: "eip155:8453", ledger: LEDGER, tokenId: TOKEN };
+  const local = { ...item, mintId: MINT, accessState: "available", sellerAddress: "0x" + "a".repeat(40),
+    payToken: "0x" + "b".repeat(40), price: "0x9", quantity: "0x3" };
+  const catalog = { ...item, catalogOnly: true, cardAction: "buy", sellerAddress: local.sellerAddress,
+    payToken: local.payToken, quantity: "0x0", price: "0x9", offers: [] };
+  const state = { mediaTab: "explore", catalogReady: true, mediaListings: [local], catalog: [catalog] };
+  const pending = new Map();
+  const functions = ["catalogShelf", "exploreSourceItems", "isChannelAccess", "isSoldOut", "cardStateName", "cardActions",
+    "mediaActionButton", "purchaseUnderWay", "currentBuyListing", "showBuyConfirmation"].map(pageFunction).join("\n");
+  const overrides = createCardOverrides();
+  const api = new Function("state", "cardIdentityKey", "uint256Decimal", "pendingMediaBuys", "escapeAttr", "catalogCardAction",
+    "catalogActionButton", "RUNTIME_CUSTODY_MINT_ID",
+    `${functions}
+    async ${pageFunction("buyMedia")}
+    const payments = [], messages = [];
+    const postObjectProvider = async (op) => payments.push(op), showToast = (msg) => messages.push(msg);
+    const setBuyState = () => {}, render = () => {}, BUY_POLL_BUDGET_MS = 0;
+    let detailPreviousFocus, detailReturnTarget;
+    const document = {}, icons = {}, captureDetailReturnTarget = () => null, bindAppActions = () => {};
+    const els = { detailContent: { querySelector: () => null }, detailModal: { classList: { add() {} } } };
+    const formatMoney = () => ({ title: "9 USDC" }), abbreviateAddress = String, escapeHtml = String;
+    const mediaSubtitle = () => "", availabilitySummary = () => "";
+    return {
+      buyMedia, payments, messages,
+      item: () => exploreSourceItems()[0],
+      actions: row => cardActions(row, cardStateName(row)),
+      confirmation(mintId) {
+        els.detailContent.innerHTML = "";
+        showBuyConfirmation(mintId);
+        return els.detailContent.innerHTML;
+      },
+    };`
+  )(state, cardIdentityKey, uint256Decimal, pending, String, (row) => effectiveCardAction(row, overrides.get(row)),
+    catalogActionButton, RUNTIME_CUSTODY_MINT_ID);
+  assert.equal(api.item().quantity, "0x0");
+  assert.match(api.actions(api.item()), /data-action="view-offers"/);
+  assert.equal(api.confirmation(MINT), "");
+  catalog.cardAction = "open";
+  assert.match(api.actions(api.item()), /data-action="open-media"/);
+  catalog.cardAction = "buy";
+  overrides.set(item, "already_owned");
+  assert.match(api.actions(api.item()), /data-action="open-media"/);
+  overrides.clear(item);
+  local.purchaseInFlight = true;
+  assert.match(api.actions(api.item()), /data-action="resume-buy"/);
+  local.purchaseInFlight = false;
+  catalog.quantity = "0x1";
+  assert.equal(api.item().quantity, "0x1");
+  assert.match(api.actions(api.item()), /data-action="buy-media"/);
+  assert.match(api.confirmation(MINT), /1 still listed/);
+  catalog.price = "0xa";
+  await api.buyMedia(MINT);
+  assert.deepEqual(api.payments, [], "Confirm on the open sheet cannot buy on changed terms");
+  assert.match(api.messages.at(-1), /listing changed/i);
+  assert.equal(api.confirmation(MINT), "", "a new price needs a new offer");
+  catalog.price = local.price;
+  catalog.sellerAddress = "0x" + "e".repeat(40);
+  assert.equal(api.item().catalogOnly, true, "another seller's terms belong on the offer sheet");
+  assert.equal(api.confirmation(MINT), "");
+  pending.set(MINT, { kind: "waiting", paused: true });
+  assert.match(api.actions(api.item()), /data-action="resume-buy"/);
+  pending.clear();
+  catalog.offers = [{ seller: local.sellerAddress, quantity: "0x2", price: local.price, payToken: local.payToken }];
+  assert.equal(api.item().quantity, "0x2");
+  assert.match(api.confirmation(MINT), /2 still listed/);
+  assert.equal(api.item().mintId, MINT);
+  assert.equal(local.quantity, "0x3");
+  local.accessState = "creator";
+  assert.equal(api.item().accessState, "creator");
+  state.mediaTab = "mine";
+  assert.equal(api.item(), local);
+});
+
+test("Explore shows the creator's own active seller terms and keeps original counts when a seller is missing", () => {
+  const item = { chainNamespace: "eip155:8453", ledger: LEDGER, tokenId: TOKEN };
+  const creator = { ...item, mintId: MINT, accessState: "creator", sellerAddress: "0x" + "a".repeat(40),
+    payToken: "0x" + "b".repeat(40), price: "0x9", quantity: "0x3" };
+  const mine = { seller: creator.sellerAddress, quantity: "0x1", price: "0xa", payToken: "0x" + "c".repeat(40) };
+  const other = { ...mine, seller: "0x" + "e".repeat(40), quantity: "0x7", price: "0x4" };
+  const row = { ...item, catalogOnly: true, cardAction: "open", sellerAddress: other.seller,
+    payToken: other.payToken, quantity: other.quantity, price: other.price, offers: [other, mine] };
+  const page = cardPage({ mediaListings: [creator], catalog: [row] });
+  const current = () => page.api.exploreSourceItems()[0];
+  const terms = ({ quantity, price, payToken, sellerAddress }) => [quantity, price, payToken, sellerAddress];
+  assert.deepEqual(terms(current()), [mine.quantity, mine.price, mine.payToken, mine.seller]);
+  assert.equal(current().catalogStock, true);
+  assert.equal(current().accessState, "creator");
+  row.offers = [other];
+  assert.deepEqual(terms(current()), terms(creator));
+  assert.equal(current().catalogStock, false);
+  page.state.mediaTab = "mine";
+  assert.equal(current(), creator);
 });

@@ -35,7 +35,7 @@ export function catalogItemFromAnswer(entry) {
   const playbackCompatibility = compatibilityAllowed.includes(entry.playbackCompatibility)
     ? entry.playbackCompatibility
     : "unknown";
-  return {
+  const row = {
     mintId: "",
     catalogId: `${ledger}:${tokenId}`,
     // The chain's own key: what Buy and Open send, never an account.
@@ -46,14 +46,14 @@ export function catalogItemFromAnswer(entry) {
     item,
     operative: ADDRESS_HEX.test(String(entry.operative || "")) ? entry.operative : "",
     assetUri: ASSET_URI.test(String(entry.assetUri || "")) ? entry.assetUri : "",
-    offers: catalogOffers(entry.offers),
+    offers: [],
     cardAction: entry.cardAction === "open" ? "open" : "buy",
     displayName: String(entry.displayName || "").slice(0, 256),
     mimeType: catalogMimeType(String(entry.contentCategory || "")),
     protectionTypes,
     playbackCompatibility,
     codecs: "",
-    quantity: `0x${Math.max(0, Math.floor(Number(entry.quantity) || 0)).toString(16)}`,
+    quantity: uint256Hex(entry.quantity) || "0x0",
     opType: Number(entry?.opType) || 0,
     price: uint256Hex(entry.price),
     payToken: String(entry.payToken || ""),
@@ -65,6 +65,21 @@ export function catalogItemFromAnswer(entry) {
     availability: null,
     catalogOnly: true,
   };
+  if (Array.isArray(entry.offers) && entry.offers.length) updateCatalogOffers(row, entry.offers);
+  return row;
+}
+
+// The headline belongs to one seller. Keep its terms together when the
+// first offer sells out or a fresh Runtime read changes the seller list.
+export function updateCatalogOffers(row, offers) {
+  row.offers = catalogOffers(offers);
+  const first = row.offers[0];
+  row.quantity = first?.quantity ?? "0x0";
+  if (first) {
+    row.price = first.price;
+    row.payToken = first.payToken;
+    row.sellerAddress = first.seller;
+  }
 }
 
 // The index reports a category where a listing reports a MIME. The shelf
@@ -184,11 +199,12 @@ function catalogOffers(value) {
   if (!Array.isArray(value)) {
     return [];
   }
-  return value.slice(0, MAX_OFFERS)
-    .filter((offer) => ADDRESS_HEX.test(String(offer?.seller || ""))
-      && UINT256_HEX.test(String(offer?.price || ""))
-      && ADDRESS_HEX.test(String(offer?.payToken || ""))
-      && UINT256_HEX.test(String(offer?.quantity || "")))
+  return value
+    .filter((offer) => typeof offer?.seller === "string" && ADDRESS_HEX.test(offer.seller)
+      && typeof offer.price === "string" && UINT256_HEX.test(offer.price)
+      && typeof offer.payToken === "string" && ADDRESS_HEX.test(offer.payToken)
+      && typeof offer.quantity === "string" && UINT256_HEX.test(offer.quantity) && offer.quantity !== "0x0")
+    .slice(0, MAX_OFFERS)
     .map((offer) => ({ seller: offer.seller, price: offer.price, payToken: offer.payToken, quantity: offer.quantity }));
 }
 

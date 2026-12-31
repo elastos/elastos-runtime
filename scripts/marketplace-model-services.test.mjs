@@ -118,7 +118,7 @@ function publisherFixture() {
     acceptedContentLabels: () => [], executableActions: () => [], appSortKey: app => app.id,
   });
   for (const [start, end] of [
-    ["  async function loadCatalogData()", "  async function loadMediaData()"],
+    ["  async function loadCatalogData()", "  async function loadMediaData("],
     ["  function listedInMarketplace(", "  function appCategory("],
     ["  function packageLabel(", "  function openApp("],
   ]) vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end)), context);

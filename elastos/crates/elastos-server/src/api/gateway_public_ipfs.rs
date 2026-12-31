@@ -218,7 +218,7 @@ pub(super) async fn public_metadata_enable(
         record if record.as_ref().map(|record| &record.generation) == seen.as_ref() => {}
         // Another Enable won the race: the consent this one asks for stands.
         Some(record) if record.is_current_enabled() => {
-            return Ok("Metadata sharing is on.".to_string());
+            return Ok("Listing sharing is on.".to_string());
         }
         _ => return Err(CustodyRefusal::new("withdrawal_in_progress").into()),
     }
@@ -238,7 +238,7 @@ pub(super) async fn public_metadata_enable(
         );
     }
     drop(guard);
-    Ok("Metadata sharing is on. Your Home is starting its public IPFS node.".to_string())
+    Ok("Listing sharing is on. Connecting to public IPFS…".to_string())
 }
 
 const STOPPING: &str = "Stopping metadata sharing. Your Home keeps trying until it is off.";
@@ -301,7 +301,7 @@ pub(super) async fn public_metadata_stop(
         }
     });
     match acknowledgement.await {
-        Ok(Ok(MarkerRepair::AlreadyRemoved)) => Ok("Metadata sharing is off.".to_string()),
+        Ok(Ok(MarkerRepair::AlreadyRemoved)) => Ok("Listing sharing is off.".to_string()),
         Ok(Ok(_)) => Ok(STOPPING.to_string()),
         Ok(Err(error)) => Err(error.context("the withdrawal could not be recorded")),
         Err(_) => Err(anyhow::anyhow!("the withdrawal could not be recorded")),
@@ -353,15 +353,24 @@ fn public_metadata_card_state(state: &GatewayState) -> PublicMetadataCardState {
     let enabled = record
         .as_ref()
         .is_some_and(ConsentRecord::is_current_enabled);
-    let should_offer = record.is_some() || consent::offer_requested(data_dir);
+    // With the marker gone, Disabled records a completed Stop. An Enabled
+    // record with outdated wording still needs a fresh decision.
+    let stopped = record
+        .as_ref()
+        .is_some_and(|record| record.state == ConsentState::Disabled);
     let card = match (enabled, consent::public_metadata_not_offered(data_dir)) {
         (true, None) => PublicMetadataCard::Sharing,
         (true, Some(reason)) => PublicMetadataCard::Paused {
             reason: reason.to_string(),
         },
-        (false, None) if should_offer => PublicMetadataCard::Offer {
+        (false, None) if stopped => PublicMetadataCard::Off {
             step_up_request: consent::enable_step_up_request(),
         },
+        (false, None) if record.is_some() || consent::offer_requested(data_dir) => {
+            PublicMetadataCard::Offer {
+                step_up_request: consent::enable_step_up_request(),
+            }
+        }
         (false, _) => PublicMetadataCard::Hidden,
     };
     with(card, since)

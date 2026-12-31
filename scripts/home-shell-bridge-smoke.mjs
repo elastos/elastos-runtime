@@ -1676,6 +1676,10 @@ for (const actor of ["assistant", "home-agent"]) {
   const catalogNotif = "external-http-request:marketplace-directory";
   const walletNotif = "wallet-approval-request:req-123";
   const inboxBefore = count();
+  sendChildMessage("null", marketSource, {
+    type: "home:open-target", homeToken: "marketplace-token", target: "inbox",
+    query: { notification_id: "public-metadata" },
+  });
   sendChildMessage("null", creatorSource, {
     type: "home:open-target", homeToken: "creator-token", target: "inbox",
     query: { notification_id: catalogNotif },
@@ -1695,15 +1699,23 @@ for (const actor of ["assistant", "home-agent"]) {
     type: "home:open-target", homeToken: "creator-token", target: "inbox",
     query: { notification_id: walletNotif },
   });
+  sendChildMessage("null", creatorSource, {
+    type: "home:open-target", homeToken: "creator-token", target: "inbox",
+    query: { notification_id: "public-metadata" },
+  });
   await settleLinks();
   const inboxOpens = shellMessages.filter(m => m.payload?.command === "open-target").slice(inboxBefore);
   assert(
-    inboxOpens.length === 2
+    inboxOpens.length === 3
+      && inboxOpens[2].payload.inboxCaller === "creator-token"
+      && inboxOpens[2].payload.query.notification_id === "public-metadata"
+      && inboxOpens[0].payload.inboxCaller === "marketplace-token"
       && inboxOpens[0].payload.target === "inbox"
       && inboxOpens[0].payload.query.notification_id === catalogNotif
+      && inboxOpens[1].payload.inboxCaller === "creator-token"
       && inboxOpens[1].payload.target === "inbox"
       && inboxOpens[1].payload.query.notification_id === walletNotif,
-    "Marketplace catalog approval and wallet approval Inbox deep-links must forward intact",
+    "Home forwards catalog, payment and listing-sharing requests from the correct apps",
     inboxOpens,
   );
 }
@@ -2609,6 +2621,48 @@ sendChildMessage("null", browserFrameWindow, {
   console.log("Browser permission routes: exact Inbox and Security accepted; invalid routes rejected; Library preserved");
 }
 {
+  const libraryOpens = () => shellMessages.filter((message) =>
+    message.payload?.command === "open-target" && message.payload?.target === "library");
+  const pickerOpen = (requestId, extra = {}) => ({
+    type: "home:open-target",
+    homeToken: "browser-token",
+    target: "library",
+    requestId,
+    documentNonce: "document-1",
+    query: { mode: "attach", returnTarget: "browser" },
+    ...extra,
+  });
+  const before = libraryOpens().length;
+  const inboxBefore = shellMessages.filter((message) =>
+    message.payload?.command === "open-target" && message.payload?.target === "inbox").length;
+  for (const [origin, source, data] of [
+    ["https://evil.invalid", browserFrameWindow, pickerOpen("file-chooser:1")],
+    ["null", {}, pickerOpen("file-chooser:1")],
+    ["null", browserFrameWindow, pickerOpen("file-chooser:1", { homeToken: "wrong" })],
+    ["null", browserFrameWindow, pickerOpen("file chooser:1")],
+    ["null", browserFrameWindow, pickerOpen("file-chooser:1", { documentNonce: "bad nonce" })],
+    ["null", browserFrameWindow, pickerOpen("file-chooser:1", { query: { mode: "", returnTarget: "browser" } })],
+    ["null", browserFrameWindow, pickerOpen("file-chooser:1", { query: { mode: "attach", returnTarget: "chat-room" } })],
+    ["null", browserFrameWindow, pickerOpen("file-chooser:1", { query: { mode: "attach", returnTarget: "browser", extra: "x" } })],
+    ["null", browserFrameWindow, { type: "home:open-target", homeToken: "browser-token", target: "library",
+      requestId: "file-chooser:1", query: { mode: "browse" } }],
+    ["null", browserFrameWindow, { type: "home:open-target", homeToken: "browser-token", target: "inbox",
+      requestId: "file-chooser:1", query: { notification_id: "browser-internet:permission" } }],
+  ]) sendChildMessage(origin, source, data);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert(libraryOpens().length === before, "malformed or untrusted Browser picker requests stay closed", libraryOpens().slice(before));
+  assert(shellMessages.filter((message) =>
+    message.payload?.command === "open-target" && message.payload?.target === "inbox").length === inboxBefore,
+    "a colon request ID still fails the general Inbox open-target validator");
+  sendChildMessage("null", browserFrameWindow, pickerOpen("file-chooser:1"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const opened = libraryOpens().at(-1)?.payload;
+  assert(libraryOpens().length === before + 1 && opened?.query?.mode === "attach"
+    && opened.query.returnTarget === "browser" && typeof opened.query.pickerRequestId === "string"
+    && opened.query.pickerRequestId.length > 0,
+    "Browser file-chooser Library attach reaches Home GUI", libraryOpens().slice(before));
+}
+{
   sendChildMessage("null", shellFrameWindow, {type:"home:launch-target",requestId:"launch-focus-inbox",target:"inbox",query:{},homeToken:"gui-token"});
   for(let i=0;i<50 && !shellMessages.some(m=>m.payload?.requestId==="launch-focus-inbox");i++) await new Promise(r=>setTimeout(r,0));
   const source={parent:shellFrameWindow,postMessage(){}};
@@ -2965,6 +3019,41 @@ await waitForShellResponse(shellMessages, "launch-chat");
 const chatReplies = [];
 const chatFrameWindow = { parent: shellFrameWindow, postMessage: (payload, origin) => chatReplies.push({ payload, origin }) };
 sendChildMessage("null", chatFrameWindow, { type: "home:app-ready", homeToken: "chat-token-1" });
+{
+  const libraryOpens = () => shellMessages.filter((message) =>
+    message.payload?.command === "open-target" && message.payload?.target === "library");
+  const chatRequestId = "chat-message:0123456789abcdef0123456789abcdef";
+  const chatDocumentNonce = "chat-message:fedcba9876543210fedcba9876543210";
+  const pickerOpen = (requestId, extra = {}) => ({
+    type: "home:open-target",
+    homeToken: "chat-token-1",
+    target: "library",
+    requestId,
+    documentNonce: chatDocumentNonce,
+    query: { mode: "attach", returnTarget: "chat-room" },
+    ...extra,
+  });
+  const before = libraryOpens().length;
+  for (const [origin, source, data] of [
+    ["https://evil.invalid", chatFrameWindow, pickerOpen(chatRequestId)],
+    ["null", {}, pickerOpen(chatRequestId)],
+    ["null", chatFrameWindow, pickerOpen(chatRequestId, { homeToken: "wrong" })],
+    ["null", chatFrameWindow, pickerOpen("chat-message:0123456789abcdef0123456789abcde ")],
+    ["null", chatFrameWindow, pickerOpen("chat message:0123456789abcdef0123456789abcdef")],
+    ["null", chatFrameWindow, pickerOpen(chatRequestId, { documentNonce: "chat-message:not hex" })],
+    ["null", chatFrameWindow, pickerOpen(chatRequestId, { query: { mode: "attach", returnTarget: "browser" } })],
+    ["null", browserFrameWindow, pickerOpen(chatRequestId, { homeToken: "browser-token" })],
+  ]) sendChildMessage(origin, source, data);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert(libraryOpens().length === before, "malformed or untrusted Chat picker requests stay closed", libraryOpens().slice(before));
+  sendChildMessage("null", chatFrameWindow, pickerOpen(chatRequestId));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const opened = libraryOpens().at(-1)?.payload;
+  assert(libraryOpens().length === before + 1 && opened?.query?.mode === "attach"
+    && opened.query.returnTarget === "chat-room" && typeof opened.query.pickerRequestId === "string"
+    && opened.query.pickerRequestId.length > 0,
+    "Chat chat-message Library attach reaches Home GUI", libraryOpens().slice(before));
+}
 const reconnect = requestId => ({ type: "home:launch-target", requestId, target: "chat-room",
   query: { conversation_id: "direct:a" }, homeToken: "chat-token-1" });
 const chatLaunches = () => requests.filter(r => r.url === "/api/apps/home/launch" && r.body?.target === "chat-room").length;

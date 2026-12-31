@@ -70,7 +70,7 @@ test("a resize redraws the shelves only when a row's capacity changes", () => {
   assert.deepEqual(redraws, [1640], "a wider window fills its row");
 });
 
-function myListingsPage(count, width) {
+function myListingsPage(count, width, launchable = true, search = "") {
   const names = ["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "catalogShelf",
     "catalogItemsUrl", "exploreSourceItems", "sortExploreListings", "groupExploreListings", "exploreGroupFor",
     "exploreGroupId", "shelfNotice", "filteredMediaListings", "shelfCapacity", "shelfCapacityKey",
@@ -96,7 +96,10 @@ function myListingsPage(count, width) {
     const escapeHtml = (value) => String(value), escapeAttr = escapeHtml;
     const icons = { media: "" }, spriteIcon = () => "", formatBadge = () => "";
     const ownedLabel = () => "", sellerByline = () => "";
-    const addCardTile = () => '<div class="add-tile"></div>';
+    const CREATOR_CAPSULE_ID = "creator";
+    state.apps = [{ id: "creator", launchTarget: "creator", launchable: ${launchable} }];
+    state.search = ${JSON.stringify(search)};
+    ${pageFunction("addCardTile")}
     ${names.map(pageFunction).join("\n")}
     function renderMediaCard(listing) { return "<article>" + listing.displayName + "</article>"; }
     renderExploreSections();
@@ -105,6 +108,14 @@ function myListingsPage(count, width) {
 }
 
 test("My listings always renders a unified grid with the Add tile", () => {
+  for (const width of [390, 980]) {
+    const first = myListingsPage(0, width);
+    assert.equal((first.match(/data-action="open-creator"/g) || []).length, 1);
+    assert.match(first, /Add an item/);
+    assert.doesNotMatch(first, /<article>|No listings yet/);
+  }
+  assert.doesNotMatch(myListingsPage(0, 980, false), /data-action="open-creator"/);
+  assert.doesNotMatch(myListingsPage(0, 980, true, "missing"), /data-action="open-creator"/);
   const roomy = myListingsPage(2, 980);
   assert.equal((roomy.match(/<article>/g) || []).length, 2);
   assert.match(roomy, /class="grid videos pc2-feed-grid"/);

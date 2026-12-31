@@ -731,7 +731,8 @@ function bindOutsideDismiss() {
   }
   outsideDismissBound = true;
   document.addEventListener("pointerdown", (event) => {
-    if (!walletRailOpen() || rail.contains(event.target)) {
+    // Let the Inbox switch remember the open panel before closing it.
+    if (!walletRailOpen() || rail.contains(event.target) || event.target.closest?.("#toolbar-inbox, #home-notification-action")) {
       return;
     }
     openedByEdgeHover = false;

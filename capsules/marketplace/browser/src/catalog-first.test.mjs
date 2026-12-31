@@ -341,8 +341,8 @@ test("a catalog row preserves numeric opType on the row and its offer sheet list
   assert.match(mjs, /Math\.max\(state\.catalogTotal,\s*sorted\.length\)/);
   assert.match(mjs, /offerRightsSummary\(/);
   const mljs = readFileSync(new URL("./market-listing.js", import.meta.url), "utf8");
-  assert.match(mljs, /Includes on-chain resale rights\./);
-  assert.match(mljs, /Personal license \(non-resellable\)\./);
+  assert.match(mljs, /You can resell your access\./);
+  assert.match(mljs, /You can’t resell your access\./);
 });
 
 test("the menu is left out when a card has nothing to put in it", () => {
@@ -421,4 +421,17 @@ test("isSubscribedShop accepts only shop.state === subscribed and never assumes 
 test("Open and Download say why a copy could not be built", () => {
   assert.equal(downloadRefusalCopy({ answer: { code: "no_holder" } }), NO_REACHABLE_HOLDER_COPY);
   assert.equal(downloadRefusalCopy({ answer: { code: "foreign" } }), "This item opens on ela.city.");
+});
+
+test("Explore keeps an available seller's quantity, price and pay token together when the first offer sells out", () => {
+  const other = { seller: "0x" + "8".repeat(40), quantity: "0x2", price: "0x3", payToken: "0x" + "c".repeat(40) };
+  const sold = { ...answerRow().offers[0], quantity: "0x0" };
+  const item = catalogItemFromAnswer(answerRow({ quantity: 0, offers: [sold, other] }));
+  assert.deepEqual(item.offers, [other]);
+  assert.equal(item.quantity, other.quantity);
+  assert.equal(item.price, other.price);
+  assert.equal(item.payToken, other.payToken);
+  assert.equal(item.sellerAddress, other.seller);
+  const empty = catalogItemFromAnswer(answerRow({ quantity: 0, offers: [sold] }));
+  assert.equal(offerListingFromCatalogRow(empty), null);
 });

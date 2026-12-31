@@ -451,6 +451,7 @@ function pendingApprovalEntries(summary) {
     "walletconnect_internet_decision",
     "browser_internet_decision",
     "hosted_route_history",
+    "public_metadata_off",
     "public_metadata_sharing",
     "public_metadata_paused",
     "public_metadata_unreadable",

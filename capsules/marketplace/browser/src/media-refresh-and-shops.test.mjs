@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { uint256Decimal } from "./listing.js";
 import { catalogCardControl } from "./market-card.js";
 import { isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
 
@@ -87,7 +86,7 @@ test("syncMediaChrome hides Explore link bar and toolbar on both Shops and My li
 });
 
 test("Free no-sale listings (quantity=0x0, price=0x0) render Free / Channel access instead of Sold out", () => {
-  const isSoldOut = new Function("uint256Decimal", `${pageFunction("isSoldOut")}\nreturn isSoldOut;`)(uint256Decimal);
+  const isSoldOut = new Function(`${pageFunction("isChannelAccess")}\n${pageFunction("isSoldOut")}\nreturn isSoldOut;`)();
   assert.equal(isSoldOut({ quantity: "0x0", price: "0x0" }), false);
   assert.equal(isSoldOut({ quantity: "0x0", price: "0x1" }), true);
   assert.equal(isSoldOut({ quantity: "0x1", price: "0x1" }), false);
@@ -97,7 +96,7 @@ test("Free no-sale listings (quantity=0x0, price=0x0) render Free / Channel acce
     "escapeHtml",
     "formatMoney",
     "escapeAttr",
-    `${pageFunction("priceBlock")}\nreturn priceBlock;`,
+    `${pageFunction("isChannelAccess")}\n${pageFunction("priceBlock")}\nreturn priceBlock;`,
   )(() => "Owned", String, () => ({ value: "Ξ0", unit: "", title: "0 ETH" }), String);
   assert.match(priceBlock({ catalogOnly: false, quantity: "0x0", price: "0x0", accessState: "available" }, "default"), />Free</);
   assert.match(priceBlock({ catalogOnly: true, quantity: "0x0", price: "0x0", accessState: "available" }, "default"), />Free</);

@@ -43,7 +43,7 @@ test("Explore searches and sorts known prices without pricing an unavailable ite
   const state = { catalog: [], mediaListings: [], mediaTab: "explore" };
   const functions = [
     "catalogShelf", "exploreSourceItems", "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
-    "cardStateName", "isSoldOut", "priceBlock", "ownedLabel",
+    "cardStateName", "isChannelAccess", "isSoldOut", "priceBlock", "ownedLabel",
   ].map(pageFunction).join("\n");
   const api = new Function("state", "uint256Decimal", "escapeHtml", "escapeAttr", "cardIdentityKey", `
     const payTokens = new Map();

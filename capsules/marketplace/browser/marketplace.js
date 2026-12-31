@@ -5,6 +5,7 @@ import {
   MAX_RUNTIME_CUSTODY_LISTINGS,
   RUNTIME_CUSTODY_MINT_ID,
   buyOutcomeFromAnswer,
+  isCustodyPurchaseComplete,
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
@@ -44,7 +45,7 @@ import {
 // Explore cards come from the catalog alone (#781): each row carries its buy
 // claim, its offers and `cardAction`, and a click's own answer is kept as a
 // card override. No card reads the chain.
-import { catalogItemFromAnswer, offerListingFromCatalogRow } from "./src/catalog-item.js";
+import { catalogItemFromAnswer, offerListingFromCatalogRow, updateCatalogOffers } from "./src/catalog-item.js";
 import {
   cardIdentityKey,
   createCardOverrides,
@@ -508,6 +509,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
 
   els.searchInput.addEventListener("input", (event) => {
+      if (currentOfferListing) closeDetail({ restoreFocus: false });
       state.search = event.target.value.trim().toLowerCase();
       renderSections();
       if (state.search && catalogShelf() && state.catalogNextOffset !== null) {
@@ -599,7 +601,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       renderSections();
     });
     els.detailModal.addEventListener("click", (event) => {
-      if (event.target === els.detailModal) {
+      if (event.target === els.detailModal && !currentOfferListing) {
         closeDetail();
       }
     });
@@ -624,7 +626,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         closeDetail();
         return;
       }
-      if (event.key === "Tab" && els.detailModal.classList.contains("active")) {
+      if (event.key === "Tab" && !currentOfferListing && els.detailModal.classList.contains("active")) {
         trapDetailFocus(event);
       }
     });
@@ -921,18 +923,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function loadMediaData() {
+  async function loadMediaData(checkMint = "") {
     const read = ++mediaReadSeq;
     state.mediaLoadError = null;
     try {
       const payload = await postObjectProvider("list_runtime_custody", {});
       if (read !== mediaReadSeq) return;
       const parsed = parseRuntimeCustodyListings(payload);
+      // A missing or ambiguous record cannot settle a payment. Keep the
+      // original card and its Check status control available for another read.
+      if (checkMint && parsed.listings.filter((entry) => entry.mintId === checkMint).length !== 1) return;
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
       state.mediaRejected = parsed.rejected;
+      return parsed.listings;
     } catch (error) {
       if (read !== mediaReadSeq) return;
+      if (checkMint) return;
       state.mediaListings = [];
       state.mediaTruncated = false;
       state.mediaRejected = 0;
@@ -1583,6 +1590,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function selectDestination(id, options = {}) {
+    if (currentOfferListing && !options.silent) closeDetail({ restoreFocus: false });
     state.destination = normalizeDestination(id);
     if (state.destination !== "media") {
       state.selectedShop = "";
@@ -1684,6 +1692,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function selectMediaTab(id, { force = false, shopsFilter = "all" } = {}) {
+    if (currentOfferListing) closeDetail({ restoreFocus: false });
     const next = normalizeMediaTab(id);
     const nextShopsFilter = next === "shops" && shopsFilter === "subscribed" ? "subscribed" : "all";
     const previousTab = state.mediaTab;
@@ -1787,7 +1796,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : [loadMediaData(), loadCatalogItems(), loadPayTokens(), loadDefaultPoolStatus()];
       await Promise.all(reads);
       render();
-      showToast(refreshSummary());
+      showToast(refreshSummary(), false, refreshSummary);
     } finally {
       state.mediaRefreshing = false;
       if (control) {
@@ -3172,7 +3181,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       els.storeSections.innerHTML = notice + `<section class="section"><div class="grid videos">${skeletonCards("wide", 6)}</div></section>`;
       return;
     }
-    if (!listings.length) {
+    // My listings starts with the same Creator tile used after the first listing.
+    const firstListing = state.mediaTab === "mine" && !state.search && !rawSource.length;
+    if (!listings.length && !firstListing) {
       renderExploreChips(new Map(), 0);
       // An unapproved market directory shows its approval action alone,
       // without an empty-shelf message beneath it.
@@ -3206,16 +3217,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return;
       }
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
-        state.search
-          ? "No results"
-          : state.mediaTab === "mine"
-          ? "No listings yet"
-          : "No items in the catalog yet",
-        state.search
-          ? "Try a different search."
-          : state.mediaTab === "mine"
-          ? "Items you protect and list in Creator appear here."
-          : "Paste a listing link to open a shared item directly, or check back after channels publish.",
+        state.search ? "No results" : "No items in the catalog yet",
+        state.search ? "Try a different search." : "Paste a listing link to open a shared item directly, or check back after channels publish.",
         icons.media,
       );
       bindAppActions(els.storeSections);
@@ -3248,7 +3251,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }].filter((group) => group.listings.length)
       : groupExploreListings(marketShelf)
         .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
-    if (!groups.length && !filteredLocalShelf.length) {
+    if (!groups.length && !filteredLocalShelf.length && !firstListing) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
@@ -3509,21 +3512,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return exploreGroupFor(listing).id;
   }
 
-  // The state badge, top right, and only when there is something to say. An
-  // item someone else listed and can still sell wears nothing.
-  function stateBadge(listing) {
-    if (listing.accessState === "creator") {
-      return { label: "Listed by you", tone: "own" };
-    }
-    if (listing.accessState === "purchased") {
-      return { label: ownedLabel(listing), tone: "owned" };
-    }
-    if (isSoldOut(listing)) {
-      return { label: "Sold out", tone: "gone" };
-    }
-    return null;
-  }
-
   // "In your library" is a promise that the Library shows the item, so only
   // a copy this Home holds wears it. A catalog item this person may open
   // without a copy here says so instead.
@@ -3563,14 +3551,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return "";
   }
 
-  // Nothing left to sell. Read from the quantity Runtime published, as a
-  // string, because a uint256 is not a number this app may hold.
+  // Channel access is published with both quantity and price set to zero.
+  function isChannelAccess(listing) {
+    return listing.quantity === "0x0" && listing.price === "0x0";
+  }
+
   function isSoldOut(listing) {
-    if (uint256Decimal(listing.quantity) !== "0") {
-      return false;
-    }
-    // Free (no-sale / channel-access) listings are minted with 0 copies and 0 price.
-    return !(listing.price !== undefined && listing.price !== null && listing.price !== "" && uint256Decimal(listing.price) === "0");
+    return listing.quantity === "0x0" && !isChannelAccess(listing);
   }
 
   // A price, short enough for a card and still exactly itself.
@@ -3653,11 +3640,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const generic = !marketType || marketType.endsWith("/*") || marketType === "application/octet-stream";
     const typed = meta && meta.mimeType && generic ? { ...listing, mimeType: meta.mimeType } : listing;
     const badge = formatBadge(typed, fileName);
-    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
-      && uint256Decimal(listing.quantity) === "0"
-      && listing.price !== undefined && listing.price !== null && listing.price !== ""
-      && uint256Decimal(listing.price) === "0";
-    const stock = freeNoSale ? "Channel access" : `${escapeHtml(uint256Decimal(listing.quantity))} available`;
+    const original = !listing.catalogOnly && !listing.catalogStock && listing.quantity !== "0x0";
+    const stock = isChannelAccess(listing) ? "Channel access"
+      : `${escapeHtml(uint256Decimal(listing.quantity))} ${original ? "originally listed" : "available"}`;
     const thumb = cover
       ? `<img class="app-icon-img" data-content-cid="${cover}" alt="" data-cover="pending">`
       : "";
@@ -3711,11 +3696,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (seller) {
       return seller;
     }
-    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
-      && uint256Decimal(listing.quantity) === "0"
-      && listing.price !== undefined && listing.price !== null && listing.price !== ""
-      && uint256Decimal(listing.price) === "0";
-    return freeNoSale ? "Channel access" : "";
+    return isChannelAccess(listing) ? "Channel access" : "";
   }
 
   // The design's four card states, named from what Runtime says. A catalog
@@ -3733,6 +3714,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (listing.price === "" || listing.accessState === "price_unavailable") {
       return "unavailable";
     }
+    if (!listing.catalogOnly && listing.cardAction === "open") return "default";
     return isSoldOut(listing) ? "soldout" : "default";
   }
 
@@ -3765,9 +3747,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (listing.price === "" || listing.accessState === "price_unavailable") {
       return '<div class="price sold">Price unavailable</div>';
     }
-    const zeroQuantity = listing.quantity === "0x0" || listing.quantity === "0" || listing.quantity === 0;
-    const zeroPrice = listing.price === "0x0" || listing.price === "0" || listing.price === 0;
-    if (zeroQuantity && zeroPrice) {
+    if (isChannelAccess(listing)) {
       return '<div class="price">Free</div>';
     }
     const money = formatMoney(listing);
@@ -3872,14 +3852,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const soldOut = state === "soldout";
       return `${catalogCardMenu(listing, size, soldOut)}${catalogActionButton(listing, size, soldOut)}`;
     }
-    if (listing.accessState === "available") {
-      const pending = pendingMediaBuys.get(listing.mintId);
-      if (pending ? pending.kind !== "declined" : listing.purchaseInFlight) {
-        return mediaActionButton(listing, size);
-      }
-    }
+    if (purchaseUnderWay(listing)) return mediaActionButton(listing, size);
     if (state === "soldout") {
-      return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
+      return catalogActionButton(listing, size, true);
     }
     // Share and Download both answer to a mint this Home holds.
     const secondary = state === "mine" || state === "owned"
@@ -3972,10 +3947,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   async function showOfferPreview(listing) {
     const slot = els.detailContent.querySelector("[data-offer-preview]");
     if (!slot) return;
-    if (inlinePreview.reattachStage(slot, marketItemKey(listing.item))) {
-      els.detailContent.querySelector(".modal-header > .app-icon")?.remove();
-      return;
-    }
+    const playing = inlinePreview.reattachStage(slot, marketItemKey(listing.item));
+    if (playing) els.detailContent.querySelector(".listing-header > .app-icon")?.remove();
     const uri = listing.asset.uri;
     const cid = uri.startsWith("elastos://")
       ? cidOrEmpty(uri.slice("elastos://".length))
@@ -3994,13 +3967,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${preview ? previewButton(cid, title, preview) : ""}
       </div>
     ` : "";
-    const descHtml = description
-      ? `<p class="offer-preview-desc">${escapeHtml(description)}</p>`
-      : "";
-    if (stageHtml) {
-      els.detailContent.querySelector(".modal-header > .app-icon")?.remove();
+    const caption = els.detailContent.querySelector("[data-offer-description]");
+    if (caption && description && listing.accessState !== "purchased") {
+      caption.textContent = description;
+      caption.hidden = false;
     }
-    slot.innerHTML = `<div class="offer-preview-hero">${stageHtml}${descHtml}</div>`;
+    if (playing || !stageHtml) return;
+    els.detailContent.querySelector(".listing-header > .app-icon")?.remove();
+    slot.innerHTML = `<div class="offer-preview-hero">${stageHtml}</div>`;
     slot.hidden = false;
     bindAppActions(slot);
   }
@@ -4102,10 +4076,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     // Explore is the market's rows, in the market's order (#781): what
     // GraphQL returns is what is shown. An asset this Home holds a listing
-    // for is shown from that listing, in the row's place: it knows the
-    // availability, the purchase in flight and the viewer its kind names,
-    // none of which an index can answer. The same item is the same chain,
-    // ledger and token; the card takes the catalog's access answer.
+    // for keeps its mint, viewer and purchase progress. The package names
+    // the original quantity. The catalog reports remaining seller stock.
     const listingByItem = new Map(state.mediaListings
       .filter((listing) => listing.ledger)
       .map((listing) => [cardIdentityKey(listing), listing]));
@@ -4116,6 +4088,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         return row;
       }
       shownFromListing.add(listing);
+      const cardAction = listing.accessState === "available" ? catalogCardAction(row) : row.cardAction;
+      const creator = listing.accessState === "creator";
+      const offer = row.offers?.find((entry) => entry.seller === listing.sellerAddress)
+        ?? (row.sellerAddress === listing.sellerAddress ? row : null);
+      const sameTerms = offer && offer.price === listing.price && offer.payToken === listing.payToken;
+      // The creator may have changed the price or currency since publication.
+      // Without a current offer from this seller, show the original package.
+      const currentTerms = creator
+        ? (offer?.quantity && offer.quantity !== "0x0" && offer.price && offer.payToken ? offer : listing)
+        : (sameTerms ? offer : null);
+      // A different seller or price needs its own offer sheet. Never put
+      // those terms on the mint-based confirmation or replace a running buy.
+      if (!sameTerms && listing.accessState === "available" && cardAction !== "open"
+        && row.quantity !== "0x0" && !purchaseUnderWay(listing)) return row;
       const localMime = String(listing.mimeType || "").trim().toLowerCase();
       const rowMime = String(row.mimeType || "").trim().toLowerCase();
       const mimeType = (!localMime || localMime === "application/octet-stream")
@@ -4127,10 +4113,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : listing.publishedAt;
       return {
         ...listing,
+        quantity: currentTerms?.quantity ?? "0x0",
+        price: currentTerms?.price ?? listing.price,
+        payToken: currentTerms?.payToken ?? listing.payToken,
+        catalogStock: currentTerms !== listing,
         publishedAt,
         mimeType,
         views: listing.views || row.views || 0,
-        cardAction: row.cardAction,
+        cardAction,
         shelfKind: row.shelfKind,
       };
     });
@@ -4227,10 +4217,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function buyStateNoteMarkup(listing) {
+    if (listing.accessState !== "available") return "";
     const buyState = pendingMediaBuys.get(listing.mintId);
     const note = buyState
       ? buyStateNote(buyState)
-      : (listing.accessState === "available" && listing.purchaseInFlight
+      : (listing.purchaseInFlight
         ? "A purchase of this is already under way."
         : "");
     return note ? `<span class="store-row-fact store-row-buy-note">${escapeHtml(note)}</span>` : "";
@@ -4257,7 +4248,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (!buyState && listing.accessState === "available" && listing.purchaseInFlight) {
       return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`;
     }
-    if (buyState) {
+    if (buyState && !(buyState.kind === "declined" && listing.cardAction === "open")) {
       if (buyState.kind === "declined") {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" data-mint="${mint}">Buy again</button>`;
       }
@@ -4357,6 +4348,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // What the row says while a purchase settles. Each stage is a different fact
   // about who is waiting for what, and none of them is a failure.
   function buyStateLabel(buyState) {
+    if (buyState.checking) return "Checking status…";
     const labels = {
       allowance_approval: "Allowing payment...",
       purchase_approval: "Approving...",
@@ -4368,6 +4360,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function buyStateNote(buyState) {
+    if (buyState.confirmed) return "Purchase confirmed. Check status to refresh access.";
     if (buyState.checkOnly) {
       return "Check payment status before trying again.";
     }
@@ -4407,16 +4400,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return "Hosting pool availability checked";
     }
     return `${availability.observedReplicas}/${availability.requiredReplicas} custody Homes checked`;
-  }
-
-  function accessStateLabel(accessState) {
-    if (accessState === "creator") {
-      return "You listed this";
-    }
-    if (accessState === "purchased") {
-      return "Owned";
-    }
-    return "Available";
   }
 
   function abbreviateAddress(value) {
@@ -4574,14 +4557,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     `;
   }
 
+  function currentBuyListing(mintId, resume = false) {
+    const listing = exploreSourceItems().find((entry) => entry.mintId === mintId);
+    if (!listing || listing.accessState !== "available" || purchaseUnderWay(listing) !== resume) return null;
+    if (!resume && (listing.cardAction === "open" || isSoldOut(listing))) return null;
+    return listing;
+  }
+
   // What a purchase costs, who is selling it, and what happens next. The
   // wallet asks for a signature, not for a decision, and it arrives after the
   // availability re-check -- so a person who has not seen the terms by then
   // has already waited minutes to see them.
   function showBuyConfirmation(mintId) {
-    const listing = state.mediaListings.find((entry) => entry.mintId === mintId);
-    const pending = pendingMediaBuys.get(mintId);
-    if (!listing || listing.accessState !== "available" || (pending && pending.kind !== "declined")) {
+    const listing = currentBuyListing(mintId);
+    if (!listing) {
       return;
     }
     detailPreviousFocus = document.activeElement;
@@ -4594,7 +4583,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const operativeLine = operative && operative.toLowerCase() !== String(sellerAddr || "").toLowerCase()
       ? `<li><span class="permission-icon">${icons.check}</span>Operative ${escapeHtml(abbreviateAddress(operative))}</li>`
       : "";
-    const quantityLeft = uint256Decimal(listing.quantity);
+    const quantityLine = listing.catalogStock
+      ? `One copy, of ${uint256Decimal(listing.quantity)} still listed`
+      : "One copy. Runtime checks how many are still listed.";
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -4607,8 +4598,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="modal-section">
           <div class="modal-section-title">What you pay</div>
           <ul class="permissions-list">
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)} (${escapeHtml(payTokenLine)})</li>
-            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(quantityLeft)} still listed</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)}</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(quantityLine)}</li>
             <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability))}</li>
           </ul>
         </section>
@@ -4624,7 +4615,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         </details>
         <section class="modal-section">
           <div class="modal-section-title">What happens next</div>
-          <p class="store-inline-note">Your wallet asks you to approve the payment. The item arrives in your Library once the network confirms it.</p>
+          <p class="store-inline-note">Your wallet asks you to approve the payment. Open the item here once the purchase is confirmed.</p>
         </section>
       </div>
       <footer class="modal-footer">
@@ -4691,11 +4682,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   // --- Offer sheet: buy a market listing, from a link or from Explore ------
   //
-  // One sheet, reusing `#detail-modal` / `.modal-overlay` exactly as every
-  // other modal here does, for a `ListingObject` reached from either
-  // starting point (task-9-brief, task-10-brief): a pasted link, or an
-  // Explore card's own `(ledger, token_id)`. Readability is advisory
-  // (shared-context.md D8) -- shown, never a gate.
+  // Listings replace the Feed. The sidebar stays usable. App details
+  // and confirmations keep their dialog behavior.
+  function setListingPage(show) {
+    if (show && showToast.source === refreshSummary) els.toast.classList.remove("visible");
+    els.storeMain.hidden = show;
+    els.detailModal.className = show ? "listing-page active" : "modal-overlay";
+    els.detailModal.setAttribute("role", show ? "main" : "dialog");
+    els.detailModal.setAttribute("aria-label", show ? "Listing" : "App details");
+    if (show) els.detailModal.removeAttribute("aria-modal");
+    else els.detailModal.setAttribute("aria-modal", "true");
+    els.detailContent.className = show ? "listing-content" : "app-detail-modal";
+    els.detailModal.scrollTop = 0;
+  }
 
   function offerSheetIcon(listing) {
     if (listing.asset.coverCid) {
@@ -4722,6 +4721,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
       throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
+    // Recorded attempts are added separately, even after the last copy sells.
+    parsed.listing.offers = parsed.listing.offers.filter((offer) => offer.quantity !== "0x0");
     noteAccessSubject(parsed.listing);
     return { legacy: false, listing: parsed.listing };
   }
@@ -4902,9 +4903,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     });
     currentOfferListing = listing;
     renderOfferSheetContent(listing, { opening: true });
-    els.detailModal.classList.add("active");
-    // The sheet opens on its own Close, never on a Buy: the first key a
-    // person presses must not be the one that spends money.
+    setListingPage(true);
     els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
@@ -5076,23 +5075,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       inlinePreview.close();
     }
     els.detailContent.innerHTML = `
-      <header class="modal-header">
+      <button type="button" class="listing-back" data-action="close-detail"><span aria-hidden="true">←</span> Back</button>
+      <div data-offer-preview hidden></div>
+      <header class="listing-header">
         ${listing.asset.coverCid ? "" : offerSheetIcon(listing)}
         <div class="modal-title-section">
-          <div class="modal-title">${escapeHtml(listing.asset.title || "Protected item")}</div>
+          <h1 class="modal-title">${escapeHtml(listing.asset.title || "Protected item")}</h1>
           ${offerChannel ? `<div class="offer-sheet-byline"><span class="offer-sheet-avatar" aria-hidden="true">${escapeHtml(offerAvatarInitial)}</span><span>${escapeHtml(offerChannel)}</span></div>` : ""}
           ${readabilityCopy ? `<div class="modal-developer">${escapeHtml(readabilityCopy)}</div>` : ""}
         </div>
-        <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
       <div class="modal-body">
-        <div data-offer-preview hidden></div>
-        <p class="offer-sheet-rights"><strong>Rights:</strong> ${escapeHtml(rightsSummary)}${ownership ? ` · ${escapeHtml(ownership)}.` : ""}</p>
+        <p class="offer-sheet-rights">${escapeHtml(rightsSummary)}</p>
         <div class="offer-sheet-status" role="status">${notes
           .map((note) => `<p class="store-inline-note offer-terms-note">${escapeHtml(note)}</p>`)
           .join("")}</div>
         ${properties ? itemPropertiesSection(listing) : `<section class="modal-section">
-          <div class="modal-section-title">Offers</div>
+          ${offers.length > 1 ? '<h2 class="modal-section-title">Offers</h2>' : ""}
           <ul class="offer-list">
             ${offers.length
               ? offers.map((offer, index) => renderOfferRow(offer, {
@@ -5112,8 +5111,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         </section>`}
         ${manageResale ? renderResalePanelMarkup(listing) : ""}
       </div>
-      <footer class="modal-footer">
-        <div class="modal-footer-price"></div>
+      <footer class="listing-actions">
         <div class="modal-footer-actions">
           ${elsewhere || needsPoolConnect
             ? `<button class="modal-btn ${elsewhere ? "primary" : "secondary"}" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
@@ -5130,9 +5128,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
             : ""}
-          <button class="modal-btn secondary" type="button" data-action="close-detail">Close</button>
         </div>
       </footer>
+      <p class="offer-preview-desc" data-offer-description hidden></p>
     `;
     for (const details of els.detailContent.querySelectorAll(".offer-row-seller")) {
       details.open = openSellers.has(details.closest(".offer-row").dataset.seller);
@@ -5179,16 +5177,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       ["Media type", listing.asset.mimeType || listing.asset.category],
       ["Opens", itemPropertiesOpensCopy(listing.asset.readability, compatibility)],
     ].filter(([, value]) => typeof value === "string" && value.length > 0);
-    return `
-        <section class="modal-section item-properties">
-          <div class="modal-section-title">Details</div>
-          <dl class="item-properties-list">
-            ${rows.map(([label, value, shorten]) => `
+    const fields = (technical) => rows.filter(([, , id]) => !!id === technical)
+      .map(([label, value, shorten]) => `
             <div class="item-property">
               <dt>${escapeHtml(label)}</dt>
               <dd${shorten ? ` class="mono" title="${escapeAttr(value)}"` : ""}>${escapeHtml(shorten ? abbreviateAddress(value) : value)}</dd>
-            </div>`).join("")}
-          </dl>
+            </div>`).join("");
+    return `
+        <section class="modal-section item-properties">
+          <dl class="item-properties-list">${fields(false)}</dl>
+          <details>
+            <summary class="modal-section-title">Technical details</summary>
+            <dl class="item-properties-list">${fields(true)}</dl>
+          </details>
         </section>`;
   }
 
@@ -5312,7 +5313,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (index === -1) {
       return;
     }
-    listing.offers[index] = current === null ? { ...listing.offers[index], _gone: true } : current;
+    listing.offers[index] = current === null || current.quantity === "0x0"
+      ? { ...listing.offers[index], _gone: true } : current;
   }
 
   // `agreed.quantity` is always `"0x1"` in this slice (shared-context.md
@@ -5408,7 +5410,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const compatibility = listing.playbackCompatibility
       || state.catalog.find((entry) => catalogLedgerKey(entry) === catalogLedgerKey(listing.item))?.playbackCompatibility
       || "unknown";
-    if (!inProgress && isMarketplaceOfferBuyBlocked({ compatibility })) {
+    if (!inProgress && (offer.quantity === "0x0" || isMarketplaceOfferBuyBlocked({ compatibility }))) {
       return;
     }
     // Let Runtime verify the item's custody pool read-only before payment;
@@ -5512,14 +5514,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         catalogQuoteInvalidated.add(catalogLedgerKey(listing.item));
         const changedRow = catalogRowFor(listing.item.ledger, listing.item.tokenId);
         if (changedRow && Array.isArray(changedRow.offers)) {
-          if (outcome.current === null) {
-            changedRow.offers = changedRow.offers.filter((entry) => entry.seller !== offer.seller);
-          } else {
-            const idx = changedRow.offers.findIndex((entry) => entry.seller === offer.seller);
-            if (idx >= 0) {
-              changedRow.offers[idx] = { ...outcome.current };
-            }
-          }
+          updateCatalogOffers(changedRow, changedRow.offers.flatMap((entry) =>
+            entry.seller === offer.seller ? (outcome.current || []) : entry));
         }
         applyTermsChanged(listing, offer.seller, outcome.current);
         // The sheet may have been closed and reopened while this answer was
@@ -5731,9 +5727,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         catalogQuoteInvalidated.delete(key);
       }
       if (row) {
-        row.offers = Array.isArray(result.listing.offers)
-          ? result.listing.offers.map((entry) => ({ ...entry }))
-          : [];
+        updateCatalogOffers(row, result.listing.offers);
       }
       if (manageResale) result.listing.manageResale = true;
       noteListingOnCard(result.listing);
@@ -5895,17 +5889,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return els.mediaTabs?.querySelector?.('[aria-selected="true"]') || els.storeSections || null;
   }
 
-  function closeDetail() {
+  function closeDetail({ restoreFocus = true } = {}) {
     inlinePreview.close();
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
+    if (currentOfferListing) setListingPage(false);
     currentOfferListing = null;
     const restore = detailPreviousFocus?.dataset?.action === "card-menu"
       ? cardMenuTrigger(detailPreviousFocus.dataset.mint, detailPreviousFocus.dataset.catalogKey) : detailPreviousFocus;
     const returnTarget = detailReturnTarget;
     detailPreviousFocus = null;
     detailReturnTarget = null;
+    if (!restoreFocus) return;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
       return;
@@ -5939,9 +5935,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         catalogQuoteInvalidated.delete(key);
       }
       if (row) {
-        row.offers = Array.isArray(result.listing.offers)
-          ? result.listing.offers.map((entry) => ({ ...entry }))
-          : [];
+        updateCatalogOffers(row, result.listing.offers);
       }
       noteListingOnCard(result.listing);
       if (!offerSheetShowingItem(result.listing.item)) {
@@ -6217,6 +6211,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function showConnectPoolForImport(link) {
+    if (currentOfferListing) closeDetail({ restoreFocus: false });
     inlinePreview.close();
     detailModels?.destroy();
     detailModels = null;
@@ -6278,18 +6273,41 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return `elastos://${link.replace(/^(?:elastos|ipfs):\/\//, "")}`;
   }
 
-  // A purchase is a sequence of waits, and re-issuing the identical buy is how
-  // each one is collected: Runtime resumes the attempt it already holds against
-  // the same effect, so asking again continues the purchase rather than making
-  // a second one. Asking stops when the answer stops being a wait, when the
-  // budget runs out, or when the person leaves the page.
-  async function buyMedia(mintId) {
+  // Only a typed wait can continue the same payment. If the answer was lost
+  // or unreadable, a new buy could start a second attempt. Check custody first.
+  async function buyMedia(mintId, resume = false) {
     if (!RUNTIME_CUSTODY_MINT_ID.test(mintId)) {
       showToast("This item cannot be bought.", true);
       return;
     }
     const pending = pendingMediaBuys.get(mintId);
-    if (pending && !pending.paused) {
+    if (pending && !pending.paused && pending.kind !== "declined") {
+      return;
+    }
+    if (pending?.checkOnly) {
+      setBuyState(mintId, { ...pending, checking: true, paused: false });
+      const listings = await loadMediaData(mintId);
+      const record = listings?.find((entry) => entry.mintId === mintId);
+      const owned = record?.accessState === "purchased" && !record.purchaseInFlight;
+      // Runtime owns the attempt. Only an explicit idle result restores
+      // the normal confirmation path. A status check never submits a buy.
+      const available = !pending.confirmed && record?.accessState === "available"
+        && typeof record.purchaseInFlight === "boolean";
+      if (owned || available) {
+        pendingMediaBuys.delete(mintId);
+        showToast(owned ? "You have access to this item."
+          : record.purchaseInFlight ? "Your purchase is in progress. Select Continue to resume."
+          : "No purchase in progress. Check Wallet before trying again.");
+        render();
+      } else {
+        setBuyState(mintId, pending);
+        showToast(pending.confirmed ? "Purchase confirmed. Check status to refresh access."
+          : "Payment status is still unknown. Check your wallet before you try again.", !pending.confirmed);
+      }
+      return;
+    }
+    if (!currentBuyListing(mintId, resume)) {
+      showToast("The listing changed. Check the current offer.", true);
       return;
     }
     setBuyState(mintId, { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" });
@@ -6297,10 +6315,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     try {
       for (;;) {
         try {
-          await postObjectProvider("buy", { mint_id: mintId });
-          pendingMediaBuys.delete(mintId);
-          showToast("Bought. The item is in your Library.", false);
-          await loadMediaData();
+          const answer = await postObjectProvider("buy", { mint_id: mintId });
+          if (!isCustodyPurchaseComplete(answer, mintId)) {
+            setBuyState(mintId, { kind: "waiting", paused: true, uncertain: true, checkOnly: true });
+            showToast("Payment status is unknown. Check status before trying again.", true);
+            return;
+          }
+          showToast("Purchase confirmed.", false);
+          const listings = await loadMediaData(mintId);
+          if (listings?.some((entry) => entry.mintId === mintId && entry.accessState === "purchased")) {
+            pendingMediaBuys.delete(mintId);
+          } else {
+            setBuyState(mintId, { kind: "waiting", paused: true, confirmed: true, checkOnly: true });
+          }
           return;
         } catch (error) {
           const current = pendingMediaBuys.get(mintId) || { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" };
@@ -6311,7 +6338,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             || !["failed", "unavailable", "wait", "complete"].includes(parseBuyOfferAnswer(error.answer).kind)
           );
           if (lostResponse || (Boolean(current.stage) && outcome.kind === "failed" && !outcome.stage && !typedRefusal)) {
-            setBuyState(mintId, { ...current, kind: "waiting", paused: true, uncertain: true });
+            setBuyState(mintId, { kind: "waiting", paused: true, uncertain: true, checkOnly: true });
             showToast("Connection lost while checking this purchase. Check status before trying again.", true);
             return;
           }
@@ -6475,7 +6502,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (waiting?.feeReplacementEffectId === effectId && waiting.paused) {
         if (listing) void buyOffer(listing, waiting.offer);
-        else void buyMedia(mint);
+        else void buyMedia(mint, true);
       }
     };
     form.onsubmit = send;
@@ -6821,9 +6848,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "confirm-buy") {
           const mintId = target.dataset.mint;
           closeDetail();
-          if (pendingMediaBuys.get(mintId)?.kind === "declined") {
-            pendingMediaBuys.delete(mintId);
-          }
           buyMedia(mintId);
         }
         if (action === "open-wallet") {
@@ -6872,7 +6896,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           showShareListing(target.dataset.mint);
         }
         if (action === "resume-buy") {
-          buyMedia(target.dataset.mint);
+          buyMedia(target.dataset.mint, true);
         }
         if (action === "replace-buy-hash") {
           openPurchaseReplacement(target);
@@ -6896,7 +6920,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "buy-listing" || action === "view-offers" || action === "list-catalog-item") {
           leaveCardMenu(target);
           if (els.detailContent.contains(target)) closeDetail();
-          buyCatalogItem(target.dataset.ledger, target.dataset.token, action === "list-catalog-item" ? { forceLive: true, manageResale: true } : undefined);
+          buyCatalogItem(target.dataset.ledger, target.dataset.token, {
+            forceLive: action !== "buy-listing",
+            manageResale: action === "list-catalog-item",
+          });
         }
         if (action === "check-access" || action === "refresh-availability") {
           leaveCardMenu(target);
@@ -7101,6 +7128,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (data && typeof data === "object" && data.status === "error") {
       throw providerFailure(response, data.error || data);
+    }
+    if (operation === "buy" || operation === "list_runtime_custody") {
+      return data?.status === "ok" && Object.keys(data).length === 2 ? data.data : null;
     }
     return data && typeof data === "object" && "data" in data ? data.data : data;
   }

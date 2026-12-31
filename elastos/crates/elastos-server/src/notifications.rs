@@ -558,9 +558,11 @@ pub enum PublicMetadataCard {
     Sharing,
     /// Enabled, and sharing is not offered now; `reason` names why.
     Paused { reason: String },
-    /// No record or Disabled, and sharing is offered.
+    /// Sharing was stopped. The admin can explicitly agree again.
+    Off { step_up_request: serde_json::Value },
+    /// Creator requested the first offer, or an earlier approval is stale.
     Offer { step_up_request: serde_json::Value },
-    /// No record or Disabled, and sharing is not offered: no card.
+    /// No offer to show.
     Hidden,
 }
 
@@ -580,8 +582,9 @@ pub struct PublicMetadataCardState {
 }
 
 const PUBLIC_METADATA_CARD_ID: &str = "public-metadata";
-const PUBLIC_METADATA_KINDS: [&str; 5] = [
+const PUBLIC_METADATA_KINDS: [&str; 6] = [
     crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_CONSENT,
+    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_OFF,
     crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_SHARING,
     crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_PAUSED,
     crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_STOPPING,
@@ -602,6 +605,9 @@ impl PublicMetadataCardState {
             }
             PublicMetadataCard::Paused { .. } => {
                 crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_PAUSED
+            }
+            PublicMetadataCard::Off { .. } => {
+                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_OFF
             }
             PublicMetadataCard::Offer { .. } => {
                 crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_CONSENT
@@ -665,15 +671,15 @@ fn public_metadata_entry(state: &PublicMetadataCardState) -> Option<Notification
             None,
         ),
         PublicMetadataCard::Sharing => (
-            "Metadata sharing is on".to_string(),
+            "Listing sharing is on".to_string(),
             format!(
-                "Your Home shares minted assets' metadata on public IPFS.{}",
+                "Your Home can share listing details on public IPFS.{}",
                 match state.store {
                     Some(reading) if reading.running && reading.ready => {
-                        " Its public IPFS node is ready."
+                        " Your Home is connected."
                     }
-                    Some(reading) if reading.running => " Its public IPFS node is starting.",
-                    Some(_) => " Its public IPFS node is not running.",
+                    Some(reading) if reading.running => " Connecting…",
+                    Some(_) => " Your Home is offline on IPFS.",
                     None => "",
                 }
             ),
@@ -683,8 +689,8 @@ fn public_metadata_entry(state: &PublicMetadataCardState) -> Option<Notification
             None,
         ),
         PublicMetadataCard::Paused { reason } => (
-            "Metadata sharing is paused".to_string(),
-            format!("Metadata sharing is paused on this Home ({reason}). Your consent is kept."),
+            "Listing sharing is paused".to_string(),
+            format!("Listing sharing is paused on this Home ({reason}). Your consent is kept."),
             stop(),
             NotificationSeverity::Info,
             true,
@@ -693,8 +699,13 @@ fn public_metadata_entry(state: &PublicMetadataCardState) -> Option<Notification
         // A quiet standing card: info AND an explicit `read: true`, since an
         // info entry alone still counts unread. It keeps no read or dismiss
         // state of its own.
-        PublicMetadataCard::Offer { step_up_request } => (
-            "Share minted assets' metadata on public IPFS?".to_string(),
+        PublicMetadataCard::Off { step_up_request }
+        | PublicMetadataCard::Offer { step_up_request } => (
+            if matches!(state.card, PublicMetadataCard::Off { .. }) {
+                "Listing sharing is off".to_string()
+            } else {
+                "Share your listing details publicly?".to_string()
+            },
             crate::public_metadata_consent::CONSENT_WORDING.to_string(),
             NotificationActionRef {
                 app: "inbox".to_string(),
@@ -2138,21 +2149,21 @@ mod tests {
                     running: true,
                     ready: true,
                 }),
-                " Its public IPFS node is ready.",
+                " Your Home is connected.",
             ),
             (
                 Some(PublicMetadataStoreReading {
                     running: true,
                     ready: false,
                 }),
-                " Its public IPFS node is starting.",
+                " Connecting…",
             ),
             (
                 Some(PublicMetadataStoreReading {
                     running: false,
                     ready: false,
                 }),
-                " Its public IPFS node is not running.",
+                " Your Home is offline on IPFS.",
             ),
             (None, ""),
         ] {
@@ -2168,7 +2179,7 @@ mod tests {
             );
             assert_eq!(
                 entry.body,
-                format!("Your Home shares minted assets' metadata on public IPFS.{sentence}")
+                format!("Your Home can share listing details on public IPFS.{sentence}")
             );
             assert_eq!(
                 entry.action_ref.unwrap().action_id,
@@ -2190,7 +2201,7 @@ mod tests {
         );
         assert_eq!(
             entry.body,
-            "Metadata sharing is paused on this Home (protected content is off). \
+            "Listing sharing is paused on this Home (protected content is off). \
              Your consent is kept."
         );
         assert_eq!(

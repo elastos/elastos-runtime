@@ -17,6 +17,9 @@
       walletconnectInternet: null,
       walletSession: false,
       readGeneration: 0,
+      refreshAgain: false,
+      railVisit: 0,
+      decision: null,
       walletAcknowledgement: null,
       focusWalletAcknowledgement: false,
       walletDecisions: new Set(),
@@ -164,11 +167,29 @@
       }
     }
 
-    function notifyWalletReview(requestId, phase) {
-      if (!state.homeToken || window.parent === window.top || !/^wallet-request:[a-f0-9]{32}$/.test(requestId)) return;
-      window.parent.postMessage({
-        type: "inbox:wallet-review", requestId, phase, at: performance.timeOrigin + performance.now(),
-      }, "*");
+    // Only a user decision can finish a review. A background refresh, a
+    // dismissed notice or a visit to manage permissions stays in Inbox.
+    const actionEntries = new WeakMap();
+
+    function beginDecision(button) {
+      const entry = actionEntries.get(button.parentElement);
+      if (!state.homeToken || window.parent === window.top || !entry
+          || entry.kind === "public_metadata_stopping"
+          || (state.requestedSelectionId && state.requestedSelectionId !== entry.id)) return null;
+      const requestedGrant = state.requestedSelectionId === entry.id
+        && entrySection(entry) === "permission" && entry.decision_status === "off";
+      if (!requestedGrant && !pendingRequestEntries().includes(entry)) return null;
+      const requestId = entry.action_ref?.action_id?.match(/^wallet-approve-request:(wallet-request:[a-f0-9]{32})$/)?.[1];
+      const review = { type: "inbox:decision", at: performance.timeOrigin + performance.now(),
+        requestId, sourceApp: entry.source_app };
+      window.parent.postMessage({ ...review, phase: "start" }, "*");
+      return { review, entryId: entry.id, requestedGrant };
+    }
+
+    function remainingDecisionWork(choice) {
+      return pendingRequestEntries().filter((entry) =>
+        entry.kind !== "public_metadata_stopping" &&
+        !(entry.kind === "public_metadata_consent" && entry.id !== choice.entryId));
     }
 
     function notifyRailChrome() {
@@ -263,6 +284,10 @@
       }
       const message = event.data || {};
       if (message.type === "elastos:inbox-chrome-command" && message.cmd === "refresh") {
+        if (presentation === "rail" && message.newVisit === true) {
+          state.railVisit++;
+          setFilter("all");
+        }
         triggerRefresh().catch(() => {});
         return;
       }
@@ -551,14 +576,22 @@
         const stepUpToken = await requestPasskeyStepUp("inbox.approve", { action_id: actionId });
         fields = { ...fields, step_up_token: stepUpToken };
       }
-      return api("/api/apps/inbox/actions", {
+      const choice = actionId.startsWith("notification-") ? null : state.decision;
+      const result = await api("/api/apps/inbox/actions", {
         method: "POST",
         body: JSON.stringify(Object.assign({ action_id: actionId }, fields)),
       });
+      if (choice) choice.saved = true;
+      return result;
     }
 
     async function loadInbox() {
+      return requestInboxRefresh();
+    }
+
+    async function readInbox() {
       const generation = ++state.readGeneration;
+      const saved = state.decision?.saved ? state.decision : null;
       const payload = await api("/api/apps/inbox/summary");
       const entries = inboxEntries(payload);
       let permission = null;
@@ -570,6 +603,7 @@
       state.historyEntries = approvalHistoryEntries(payload);
       state.walletSession = payload.wallet_session === true;
       state.walletconnectInternet = permission;
+      if (saved && Array.isArray(payload.notifications?.entries)) saved.refreshed = generation;
       renderInbox();
       markVisibleRead();
       notifyHome();
@@ -615,17 +649,28 @@
     }
 
     function requestInboxRefresh() {
+      state.refreshAgain = true;
       if (state.refreshInFlight) {
         return state.refreshInFlight;
       }
-      state.refreshInFlight = loadInbox()
-        .catch((error) => {
+      state.refreshInFlight = (async () => {
+        try {
+          while (state.refreshAgain) {
+            state.refreshAgain = false;
+            try {
+              await readInbox();
+            } catch (error) {
+              // A decision can queue a newer read behind a failed background read.
+              if (!state.refreshAgain) throw error;
+            }
+          }
+        } catch (error) {
           setStatus(error.message || "Could not refresh inbox.");
           throw error;
-        })
-        .finally(() => {
+        } finally {
           state.refreshInFlight = null;
-        });
+        }
+      })();
       return state.refreshInFlight;
     }
 
@@ -642,7 +687,7 @@
       }
       const actionId = String(entry?.action_ref?.action_id || "");
       if (entry.kind === "home_update_available") return "";
-      if (["service_access_grant", "public_metadata_sharing", "public_metadata_paused",
+      if (["service_access_grant", "public_metadata_off", "public_metadata_sharing", "public_metadata_paused",
         "public_metadata_unreadable"].includes(entry.kind)) return "permission";
       if (entry.kind === "browser_internet_decision") {
         return actionId.startsWith("browser-internet-turn-off:") ? "permission" : "history";
@@ -677,6 +722,8 @@
 
     function decisionStatusLabel(entry) {
       const status = String(entry?.decision_status || "").toLowerCase();
+      // The metadata title already states whether sharing is on, off or paused.
+      if (["public_metadata_sharing", "public_metadata_off", "public_metadata_paused"].includes(entry.kind)) return "";
       if (status === "active") return "Active";
       if (status === "approved") return "Approved";
       if (status === "completed") return "Completed";
@@ -720,6 +767,7 @@
     }
 
     function setFilter(filter) {
+      state.decision = null;
       state.walletAcknowledgement = null;
       state.focusWalletAcknowledgement = false;
       state.filter = filter === "review" || filter === "pending" ? "review"
@@ -748,6 +796,7 @@
         "walletconnect_internet_decision",
         "browser_internet_decision",
         "hosted_route_history",
+        "public_metadata_off",
         "public_metadata_sharing",
         "public_metadata_paused",
         "public_metadata_unreadable",
@@ -839,7 +888,7 @@
         state.filter === "review" && state.entries.length !== 0
           ? "No pending requests"
           : state.filter === "permissions"
-          ? "No active permissions"
+          ? "No saved permissions"
           : state.filter === "history"
           ? "No decision history yet"
           : "No requests";
@@ -848,8 +897,8 @@
           ? WALLET_REQUEST_UNAVAILABLE
           : state.filter === "permissions"
           ? permissionsCount === 0
-            ? "No active permissions."
-            : `${permissionsCount} active ${permissionsCount === 1 ? "permission" : "permissions"}.`
+            ? "No saved permissions."
+            : `${permissionsCount} saved ${permissionsCount === 1 ? "permission" : "permissions"}.`
           : state.filter === "history"
           ? historyCount === 0
             ? "No decision history yet."
@@ -866,6 +915,8 @@
     }
 
     function rowSummaryText(entry) {
+      if (entry.kind === "public_metadata_consent") return "Review what others can see before you share.";
+      if (entry.kind === "public_metadata_off") return "Review what others can see before you turn sharing back on.";
       const full = inboxEntryText(entry, "body", "This request needs your review.");
       const lines = full
         .split("\n")
@@ -912,6 +963,7 @@
 
       row.append(top, snippet);
       row.addEventListener("click", () => {
+        state.decision = null;
         state.requestedSelectionId = "";
         state.walletAcknowledgement = null;
         state.focusWalletAcknowledgement = false;
@@ -952,11 +1004,10 @@
       return card;
     }
 
-    // META-PUBLIC A4: one Runtime-built card per public metadata state. Agree
-    // asks the Home's passkey over exactly the request the card shows; Stop
-    // sharing asks to confirm and needs no passkey; Try again repeats Stop.
+    // Initial consent and turning sharing back on both require the exact
+    // request supplied with the wording. Only initial consent is pending.
     const PUBLIC_METADATA_KINDS = [
-      "public_metadata_consent", "public_metadata_sharing", "public_metadata_paused",
+      "public_metadata_consent", "public_metadata_off", "public_metadata_sharing", "public_metadata_paused",
       "public_metadata_stopping", "public_metadata_unreadable",
     ];
     const PUBLIC_METADATA_ENABLE = "public-metadata-enable";
@@ -979,7 +1030,7 @@
     async function agreePublicMetadata(button, request) {
       setButtonsDisabled(true);
       button.disabled = true;
-      setStatus("Confirm with your passkey to turn on metadata sharing.");
+      setStatus("Use your passkey to share listing details.");
       try {
         // The passkey signs exactly the object the card shows, and the
         // Runtime compares it with its own request before spending it.
@@ -991,7 +1042,7 @@
         await loadInbox();
         notifyHome();
         elements.statusText.textContent = typeof outcome?.message === "string" && outcome.message.trim()
-          ? outcome.message.trim() : "Metadata sharing is on.";
+          ? outcome.message.trim() : "Listing sharing is on.";
       } catch (error) {
         if (error && error.code) {
           await loadInbox().catch(() => {});
@@ -1012,10 +1063,10 @@
 
     function fillPublicMetadataActions(actions, entry) {
       const actionId = entry.action_ref && entry.action_ref.action_id;
-      if (entry.kind === "public_metadata_consent") {
+      if (entry.kind === "public_metadata_consent" || entry.kind === "public_metadata_off") {
         const request = publicMetadataStepUpRequest(entry);
         if (request) {
-          actions.appendChild(createButton("Agree", (button) => agreePublicMetadata(button, request), "primary"));
+          actions.appendChild(createButton("Turn on sharing", (button) => agreePublicMetadata(button, request), "primary"));
         }
         return;
       }
@@ -1065,6 +1116,7 @@
     }
 
     function fillEntryActions(actions, entry) {
+      actionEntries.set(actions, entry);
       if (entry.localAcknowledgement) {
         const result = document.createElement("p");
         result.textContent = entry.localAcknowledgement;
@@ -1355,10 +1407,23 @@
       button.type = "button";
       button.className = "entry-action" + (className ? " " + className : "");
       button.textContent = label;
-      button.addEventListener("click", () => {
-        Promise.resolve(onClick(button)).catch((error) => {
+      button.addEventListener("click", async () => {
+        const choice = state.decision = beginDecision(button);
+        try {
+          await onClick(button);
+          if (choice?.saved && state.refreshInFlight) await state.refreshInFlight;
+          if (choice?.saved && choice === state.decision && choice.refreshed === state.readGeneration
+              && (!choice.requestedGrant || state.entries.some(entry => entry.id === choice.entryId
+                && entrySection(entry) === "permission" && entry.decision_status === "active"))
+              && !state.walletAcknowledgement?.dismissed
+              && remainingDecisionWork(choice).length === 0) {
+            window.parent.postMessage({ ...choice.review, phase: "done" }, "*");
+          }
+        } catch (error) {
           setStatus(error.message || "Action failed.");
-        });
+        } finally {
+          if (state.decision === choice) state.decision = null;
+        }
       });
       return button;
     }
@@ -1370,19 +1435,19 @@
     }
 
     async function runAction(actionId) {
+      const visit = state.railVisit;
       setButtonsDisabled(true);
       try {
         const rejectId = actionId.startsWith("wallet-reject-request:") && actionId.slice("wallet-reject-request:".length);
-        if (rejectId) notifyWalletReview(rejectId, "start");
         const outcome = await inboxAction(actionId);
-        if (rejectId) {
-          notifyWalletReview(rejectId, "done");
+        if (rejectId && visit === state.railVisit) {
           const id = "wallet-approval-request:" + rejectId;
           const entry = state.entries.find(e => e.id === id);
           if (entry) {
-            const message = outcome.message?.startsWith("Request dismissed.")
+            const dismissed = outcome.message?.startsWith("Request dismissed.") === true;
+            const message = dismissed
               ? "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request." : "Request rejected.";
-            state.walletAcknowledgement = { ...entry, read: true, severity: "info", action_ref: null, localAcknowledgement: message };
+            state.walletAcknowledgement = { ...entry, read: true, severity: "info", action_ref: null, dismissed, localAcknowledgement: message };
             state.walletDecisions.add(id);
             state.focusWalletAcknowledgement = true;
             state.entries = state.entries.filter(e => e.id !== id);
@@ -1392,7 +1457,11 @@
           }
         }
         await loadInbox();
-        if (actionId.startsWith("wallet-reject-request:") && !state.walletAcknowledgement) {
+        if (state.walletAcknowledgement) {
+          state.focusWalletAcknowledgement = true;
+          renderInbox();
+        }
+        if (rejectId && visit === state.railVisit && !state.walletAcknowledgement) {
           setStatus(outcome.message || "Request rejected.");
         }
       } catch (error) {
@@ -1416,7 +1485,6 @@
       button.disabled = true;
       setStatus("Confirm with your passkey to sign.");
       try {
-        notifyWalletReview(requestId, "start");
         const stepUpToken = await requestPasskeyStepUp("wallet.approve", {
           request_id: requestId,
           reason: "Approved in Inbox",
@@ -1424,7 +1492,6 @@
         await inboxAction("wallet-approve-request:" + requestId, {
           step_up_token: stepUpToken,
         });
-        notifyWalletReview(requestId, "done");
         setStatus("Request signed.");
         await loadInbox();
         notifyHome();
@@ -1687,6 +1754,7 @@
       }
       event.preventDefault();
       state.requestedSelectionId = "";
+      state.decision = null;
       state.selectedId = entryId(entries[next]);
       renderInbox();
       const rows = elements.entryRows.querySelectorAll(".entry-row");
