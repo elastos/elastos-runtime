@@ -1154,7 +1154,10 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
         self.assertNotRegex(source_gate, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
-        self.assertIn("run: ./scripts/test-source-gate.sh release", source_gate)
+        invocations = [step for step in steps("source-gate") if "run: ./scripts/test-source-gate.sh" in step]
+        self.assertEqual(len(invocations), 1)
+        self.assertEqual(field(invocations[0], "run"), "./scripts/test-source-gate.sh")
+        self.assertNotRegex(invocations[0], r"(?m)^\s*(if|continue-on-error):")
         self.assertNotIn("python3 scripts/install-bootstrap-test.py", SOURCE_GATE)
         self.assertEqual(SOURCE_GATE.count("python3 scripts/release-platform-input-test.py"), 1)
         nested = (WORKFLOW.parents[2] / "scripts/release-platform-input-test.py").read_text()

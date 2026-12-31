@@ -401,11 +401,11 @@ test("behaviour lanes kill detached TERM-resistant descendants on SIGTERM to scr
   assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" }, "detached descendant must be dead");
 });
 
-test("source-gate release preserves stdout/stderr, drains peers on failure, and reaps SIGTERM descendants", async t => {
+test("source gate preserves stdout/stderr, drains peers on failure, and reaps SIGTERM descendants", async t => {
   const { spawn } = await import("node:child_process");
   const sourceGateScript = fileURLToPath(new URL("./test-source-gate.sh", import.meta.url));
   const raw = readFileSync(sourceGateScript, "utf8");
-  const fnStart = raw.indexOf("run_parallel_release()");
+  const fnStart = raw.indexOf("run_parallel()");
   const fnEnd = raw.indexOf("\nrelease()", fnStart);
   const runParallelFn = raw.slice(fnStart, fnEnd);
 
@@ -422,7 +422,7 @@ test("source-gate release preserves stdout/stderr, drains peers on failure, and 
   writeFileSync(harness, `#!/usr/bin/env bash
 set -euo pipefail
 ${runParallelFn}
-run_parallel_release \\
+run_parallel \\
   "node ${join(root, "job0.mjs")}" \\
   "node ${join(root, "job1.mjs")}" \\
   "node ${join(root, "job2.mjs")}"
@@ -435,7 +435,7 @@ run_parallel_release \\
   assert.doesNotMatch(res.stdout, /job0-err|job1-err/);
   assert.match(res.stderr, /job0-err/);
   assert.match(res.stderr, /job1-err/);
-  assert.match(res.stderr, /source-gate release FAILED \(exit 3\)/);
+  assert.match(res.stderr, /source-gate FAILED \(exit 3\)/);
   assert.equal(readFileSync(peerMarker, "utf8"), "cleaned", "peer job must drain instead of being killed mid-cleanup");
 
   const pidFile = join(root, "term-resistant.pid");
@@ -447,7 +447,7 @@ run_parallel_release \\
   writeFileSync(termHarness, `#!/usr/bin/env bash
 set -euo pipefail
 ${runParallelFn}
-run_parallel_release "node ${join(root, "term.mjs")}"
+run_parallel "node ${join(root, "term.mjs")}"
 `, { mode: 0o755 });
   const termProc = spawn("bash", [termHarness], { env: { ...process.env, ELASTOS_SOURCE_GATE_JOBS: "2" }, stdio: "ignore" });
   const deadline = Date.now() + 8000;
@@ -467,4 +467,89 @@ run_parallel_release "node ${join(root, "term.mjs")}"
   const exitCode = await new Promise(resolve => termProc.once("exit", code => resolve(code)));
   assert.notEqual(exitCode, 0);
   assert.throws(() => process.kill(jobPid, 0), { code: "ESRCH" }, "TERM-resistant job must be killed on SIGTERM");
+});
+
+test("source gate runs each isolated pre-push case once and rejects missing or failing cases", t => {
+  const root = mkdtempSync(join(tmpdir(), "source-gate-cases-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scripts = join(root, "scripts");
+  mkdirSync(scripts);
+  const gate = join(scripts, "test-source-gate.sh");
+  writeFileSync(gate, readFileSync(new URL("./test-source-gate.sh", import.meta.url)));
+  writeFileSync(join(scripts, "run-node-tests.mjs"), "console.log('capsule check');");
+  writeFileSync(join(scripts, "ci-local-prepush-test.py"), `
+import os, time, unittest
+from pathlib import Path
+
+class Parent(unittest.TestCase):
+    if os.environ.get("SHARED_SETUP"):
+        @classmethod
+        def setUpClass(cls):
+            pass
+
+class Fixture(Parent):
+    def check(self):
+        name = self.id().split(".", 1)[1]
+        Path(name).touch(exist_ok=False)
+        if name == "Fixture.test_0":
+            deadline = time.monotonic() + 3
+            while not Path("Fixture.test_1").exists():
+                self.assertLess(time.monotonic(), deadline, "independent case did not start")
+                time.sleep(.02)
+        self.assertNotEqual(name, os.environ.get("FAIL_CASE"))
+
+for i in range(int(os.environ["CASES"])):
+    setattr(Fixture, "test_" + str(i), Fixture.check)
+if __name__ == "__main__":
+    unittest.main()
+`);
+  const run = (cases, fail = "", shared = "") => spawnSync("bash", [gate, "prepush"], {
+    encoding: "utf8", timeout: 10_000,
+    env: { ...process.env, ELASTOS_SOURCE_GATE_JOBS: "2", CASES: String(cases), FAIL_CASE: fail, SHARED_SETUP: shared },
+  });
+  const result = run(5);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(root).sort(), [...Array.from({ length: 5 }, (_, i) => "Fixture.test_" + i), "scripts"]);
+  assert.equal(result.stdout.match(/capsule check/g)?.length, 1);
+  for (const name of readdirSync(root)) if (name.startsWith("Fixture.")) rmSync(join(root, name));
+  assert.notEqual(run(0).status, 0);
+  const unsafe = run(5, "", "1");
+  assert.equal(unsafe.status, 1);
+  assert.match(unsafe.stderr, /requires a single process/);
+  assert.equal(run(5, "Fixture.test_2").status, 1);
+});
+
+test("the combined source gate runs each section once and propagates UI failure", t => {
+  const root = mkdtempSync(join(tmpdir(), "source-gate-sections-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scripts = join(root, "scripts");
+  mkdirSync(scripts);
+  const gate = join(scripts, "test-source-gate.sh");
+  writeFileSync(gate, readFileSync(new URL("./test-source-gate.sh", import.meta.url)));
+  for (const suite of ["ci-local-prepush-test.py", "setup-source-home-native-browser-test.py", "prepare-release-platform-test.py"]) {
+    writeFileSync(join(scripts, suite), "import unittest\nclass Cases(unittest.TestCase):\n    def test_example(self): pass\n");
+  }
+  // Exercise the real scheduler and discovery. Only replace the individual commands.
+  for (const command of ["bash", "node", "python3"]) {
+    writeFileSync(join(root, command), `#!/bin/bash
+if [[ "${command}" == python3 && "$1" == - ]]; then exec "$(PATH="$REAL_PATH" command -v python3)" "$@"; fi
+if [[ "${command}" == bash && "$1" == scripts/test-source-gate.sh ]]; then exec /bin/bash "$@"; fi
+echo "${command} $*"
+if [[ "$FAIL_UI" == yes && "$1" == --version ]]; then exit 17; fi
+`, { mode: 0o755 });
+  }
+  const run = (args, fail = false) => {
+    const result = spawnSync("/bin/bash", [gate, ...args], {
+      encoding: "utf8", timeout: 12_000,
+      env: { ...process.env, REAL_PATH: process.env.PATH, PATH: root + ":" + process.env.PATH,
+        ELASTOS_SOURCE_GATE_JOBS: fail ? "1" : "3", FAIL_UI: fail ? "yes" : "no" },
+    });
+    assert.equal(result.status, fail ? 17 : 0, result.stderr);
+    if (fail) assert.match(result.stderr, /Stopped before starting [1-9]\d* remaining checks/);
+    return result.stdout.trim().split("\n");
+  };
+  const steps = ["product-data", "prepush", "product-ui", "release"].flatMap(section => run([section]));
+  assert.equal(new Set(steps).size, steps.length);
+  assert.deepEqual(run([]).sort(), steps.sort());
+  run([], true);
 });

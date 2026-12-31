@@ -66,15 +66,8 @@ jobs:
       - name: cargo fmt
         working-directory: elastos
         run: cargo fmt --all -- --check
-      # scripts/test-source-gate.sh owns the list; the local pre-push gate runs it too.
-      - name: product data contracts
-        run: ./scripts/test-source-gate.sh product-data
-      - name: local pre-push gate behavior
-        run: ./scripts/test-source-gate.sh prepush
-      - name: product UI source proofs
-        run: ./scripts/test-source-gate.sh product-ui
-      - name: release artifact source proofs
-        run: ./scripts/test-source-gate.sh release
+      - name: product data, pre-push, UI and release checks
+        run: ./scripts/test-source-gate.sh
 
   test-behaviour-shard:
     name: test-behaviour (shard ${{ matrix.shard }}/4)
