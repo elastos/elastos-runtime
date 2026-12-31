@@ -171,6 +171,19 @@ async function keepSecondCopy(f,kind) {
       assert.equal(await f.frame.evaluate(()=>document.activeElement.dataset.focusKey),key);
 }
 
+async function focusFrameBeforeRetry(f) {
+  const before = await f.frame.evaluate(() => {
+    window.__focusRefreshSeen = false;
+    window.addEventListener('focus', () => { window.__focusRefreshSeen = true; }, { once: true });
+    return window.__windowReadsFinished || 0;
+  });
+  await f.frame.locator('main').click({ position: { x: 2, y: 2 } });
+  if (await f.frame.evaluate(() => window.__focusRefreshSeen)) {
+    await f.frame.waitForFunction(target => (window.__windowReadsFinished || 0) > target, before, { timeout: 5000 });
+  }
+  await f.state('wallet-unavailable');
+}
+
 for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat']) {
   for(const [type,fault] of (kind==='metamask' ? [[true,'account'],['typed','account'],['transaction','account'],['transaction','switch']] : [[true,'account'],[true,'network']])) {
     test(`${engine} ${kind}: first Send ${type}/${fault} retains the consumed cause and accepts a new request`,{timeout:20000,skip:engineSkip(engine)},async()=>{
@@ -190,7 +203,7 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
   test(`${engine} ${kind}: Try again after a Home read repeats only the read`,{skip:engineSkip(engine)},async()=>{
     const browser=await playwright[engine].launch({headless:true});
     try{const f=await fixture(browser,kind,{readFailure:503});try{
-      await f.state('wallet-unavailable');const before=f.reads.length;
+      await f.state('wallet-unavailable');await focusFrameBeforeRetry(f);const before=f.reads.length;
       let retries=0;await f.context.route('**/api/**',route=>{retries++;return route.fulfill({json:route.request().url().endsWith('/accounts')?{accounts:[]}:{approval_requests:[]}});});
       await f.action('refresh-status').click();await f.state('ready');
       assert.equal(retries,2);assert.equal(f.reads.length,before);assert.equal(await f.top.evaluate(()=>testState.effects.length),0);assert.equal(await f.top.evaluate(()=>testState.calls.length),0);
@@ -300,7 +313,7 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
       ...(kind==='metamask'?[['X3',{saved:true,requests:true},f=>preflight(f,kind,'account',true)]]:[]),
       ['saved',{saved:true},async f=>{await f.state('linked');assert.equal(await f.action('copy-address').count(),1);}],
       ['disconnect',{},async f=>{await f.action('connect').click();await f.state('linked');await f.top.evaluate(()=>emitWallet('disconnect',{}));await f.state('account-unavailable');await f.top.evaluate(()=>emitWallet('accountsChanged',[testState.address]));await f.state('linked');}],
-      ['read',{readFailure:503},async f=>{await f.state('wallet-unavailable');let n=0;await f.context.route('**/api/**',r=>{n++;return r.fulfill({json:r.request().url().endsWith('/accounts')?{accounts:[]}:{approval_requests:[]}});});await f.action('refresh-status').click();await f.state('ready');assert.equal(n,2);assert.equal(await f.top.evaluate(()=>testState.effects.length),0);}],
+      ['read',{readFailure:503},async f=>{await f.state('wallet-unavailable');await focusFrameBeforeRetry(f);let n=0;await f.context.route('**/api/**',r=>{n++;return r.fulfill({json:r.request().url().endsWith('/accounts')?{accounts:[]}:{approval_requests:[]}});});await f.action('refresh-status').click();await f.state('ready');assert.equal(n,2);assert.equal(await f.top.evaluate(()=>testState.effects.length),0);}],
 
       ['link-request',{},async f=>{
         await f.top.evaluate(value=>testState.accountDuringChallenge=value,other(kind));

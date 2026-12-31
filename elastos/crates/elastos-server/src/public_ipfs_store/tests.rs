@@ -2112,3 +2112,83 @@ async fn shutdown_and_disabled_cleanup_clear_settling_and_orphaned_kubo() {
     assert!(orphan.exit_status().is_some());
     assert_eq!(public_repo_lock_holder(&other.data_dir).unwrap(), None);
 }
+
+#[tokio::test]
+async fn public_ipfs_cat_enforces_consent_and_withdrawal_marker() {
+    let home = home();
+    let bridge = Arc::new(FakeBridge::new());
+    bridge.started.store(true, Ordering::SeqCst);
+    register_fake(&home.registry, bridge.clone()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    // 1. No consent recorded -> refused with zero runtime_public_cat dispatch.
+    assert!(!PublicIpfsStore::read_authorized(&home.data_dir));
+    assert!(PublicIpfsStore::cat(
+        &home.data_dir,
+        &home.registry,
+        "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        "metadata.json",
+        1024,
+        deadline,
+    )
+    .await
+    .is_none());
+    assert!(!bridge
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|op| op == "runtime_public_cat"));
+
+    // 2. Explicit consent enabled -> allowed to dispatch runtime_public_cat.
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+    assert!(PublicIpfsStore::read_authorized(&home.data_dir));
+    let _ = PublicIpfsStore::cat(
+        &home.data_dir,
+        &home.registry,
+        "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        "metadata.json",
+        1024,
+        deadline,
+    )
+    .await;
+    assert_eq!(
+        bridge
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| op.as_str() == "runtime_public_cat")
+            .count(),
+        1
+    );
+
+    // 3. Pending withdrawal marker blocks reads even while consent.json is still enabled.
+    create_withdrawal_marker(&home.data_dir, "principal:test").unwrap();
+    let guard = consent::acquire_public_state_lock(&home.data_dir, Duration::from_secs(5))
+        .await
+        .unwrap();
+    consent::record_withdrawal_pending(&home.data_dir, "test withdrawal", &guard).unwrap();
+    drop(guard);
+    assert!(!PublicIpfsStore::read_authorized(&home.data_dir));
+    assert!(PublicIpfsStore::cat(
+        &home.data_dir,
+        &home.registry,
+        "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        "metadata.json",
+        1024,
+        deadline,
+    )
+    .await
+    .is_none());
+    assert_eq!(
+        bridge
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| op.as_str() == "runtime_public_cat")
+            .count(),
+        1
+    );
+}

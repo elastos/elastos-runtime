@@ -61,7 +61,7 @@ const MAX_VERIFICATION_CACHE_ENTRIES: usize = MAX_OUTGOING_RECORDS
     + MAX_PENDING_INCOMING;
 pub(crate) const MAX_CONVERSATION_HISTORY_MESSAGES: usize = 200;
 pub(crate) const MAX_CONVERSATION_HISTORY_BYTES: usize = 1024 * 1024;
-pub(crate) const CONVERSATION_HISTORY_RETENTION_SECS: u64 = 24 * 60 * 60;
+pub(crate) const CONVERSATION_HISTORY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 pub(crate) struct CollaborationCore {
     authority: DefaultConversationDeviceAuthority,
@@ -790,7 +790,8 @@ impl CollaborationCore {
             if repaired {
                 self.write_history(&history)?;
             }
-            let (_, value) = self.history_projection_state(live, history, envelopes, now)?;
+            let (_, value) =
+                self.history_projection_state(live, history, envelopes, now, &mut Vec::new())?;
             Ok(Mutation {
                 value,
                 changed: false,
@@ -800,29 +801,35 @@ impl CollaborationCore {
 
     /// Product publishes only these candidates while the same Core writer lock
     /// protects their history identities. The callback may use Room, not Core.
-    pub(crate) fn with_history_projection<T>(
+    pub(crate) fn with_history_projection(
         &self,
         envelopes: &[Vec<u8>],
         now: u64,
-        project: impl FnOnce(&[Vec<u8>]) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        mut project: impl FnMut(&[Vec<u8>]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         self.with_mutation(None, |live| {
             let (history, repaired) = self.load_history_raw()?;
-            let history = history.unwrap_or_else(|| self.empty_history());
+            let mut history = history.unwrap_or_else(|| self.empty_history());
             if repaired {
                 self.write_history(&history)?;
             }
-            let before = canonical_history_bytes(&history)?;
-            let (mut history, candidates) =
-                self.history_projection_state(live, history, envelopes, now)?;
-            // Reserve signed identity before any Room row can become visible.
-            // Rewriting an existing pending reservation also proves publication
-            // after an earlier indeterminate rename/directory-sync failure.
-            if !candidates.is_empty() || canonical_history_bytes(&history)? != before {
-                self.write_history(&history)?;
-            }
-            let value = project(&candidates)?;
-            if !candidates.is_empty() {
+            let mut batch = std::borrow::Cow::Borrowed(envelopes);
+            loop {
+                let before = canonical_history_bytes(&history)?;
+                let mut deferred = Vec::new();
+                let (reserved, candidates) =
+                    self.history_projection_state(live, history, &batch, now, &mut deferred)?;
+                history = reserved;
+                // Reserve signed identity before any Room row can become visible.
+                // Rewriting an existing pending reservation also proves publication
+                // after an earlier indeterminate rename/directory-sync failure.
+                if !candidates.is_empty() || canonical_history_bytes(&history)? != before {
+                    self.write_history(&history)?;
+                }
+                if candidates.is_empty() {
+                    break;
+                }
+                project(&candidates)?;
                 let completed = candidates
                     .iter()
                     .map(|original| collaboration_message_envelope_sha256(original))
@@ -831,9 +838,15 @@ impl CollaborationCore {
                     .pending_projection_hashes
                     .retain(|hash| !completed.contains(hash));
                 self.write_history(&history)?;
+                // Cleared reservations free space for older posts. Retry only
+                // displaced originals, and only after making progress.
+                if deferred.is_empty() {
+                    break;
+                }
+                batch = std::borrow::Cow::Owned(deferred);
             }
             Ok(Mutation {
-                value,
+                value: (),
                 changed: false,
             })
         })
@@ -873,6 +886,7 @@ impl CollaborationCore {
         mut history: ConversationHistoryState,
         envelopes: &[Vec<u8>],
         now: u64,
+        deferred: &mut Vec<Vec<u8>>,
     ) -> anyhow::Result<(ConversationHistoryState, Vec<Vec<u8>>)> {
         anyhow::ensure!(
             envelopes.len() <= MAX_CONVERSATION_HISTORY_MESSAGES,
@@ -913,12 +927,32 @@ impl CollaborationCore {
                     message.envelope_sha256(),
                 )?;
                 history.envelopes.push(String::from_utf8(envelope.clone())?);
-                history
-                    .pending_projection_hashes
-                    .push(message.envelope_sha256().to_string());
             }
         }
+        // Select the retained window before allocating temporary reservations.
+        // A large batch must not evict completed originals solely for its markers.
         prune_history(&mut history, now)?;
+        let mut added = Vec::new();
+        for (index, original) in history.envelopes.iter().enumerate() {
+            let hash = collaboration_message_envelope_sha256(original.as_bytes());
+            if !prior.contains(&hash) {
+                added.push(index);
+                history.pending_projection_hashes.push(hash);
+            }
+        }
+        // Defer only new originals, in reverse index order. A single remaining
+        // reservation still has to fit the same durable byte limit as before.
+        while let Some(index) = added.pop() {
+            if canonical_history_bytes(&history)?.len() <= MAX_CONVERSATION_HISTORY_BYTES {
+                break;
+            }
+            if added.is_empty() {
+                prune_history(&mut history, now)?;
+                break;
+            }
+            history.pending_projection_hashes.pop();
+            deferred.push(history.envelopes.remove(index).into_bytes());
+        }
         self.validate_history(&history)?;
         let candidates = history
             .envelopes
@@ -6835,6 +6869,13 @@ mod tests {
         let core = fixture.core();
         let (remote, _) = generate_keypair();
         let (_, original) = remote_message(&fixture, remote, NOW);
+        let day = 24 * 60 * 60;
+        assert!(core
+            .authorize_history_message(&original, NOW + 30 * day - 1)
+            .is_ok());
+        assert!(core
+            .authorize_history_message(&original, NOW + 30 * day)
+            .is_err());
         assert!(core
             .authorize_history_message(&original, NOW + TTL + 1)
             .is_ok());
@@ -7024,6 +7065,65 @@ mod tests {
         );
         assert_eq!(fs::read(restarted.state_path()).unwrap(), saved);
         assert_eq!(restarted.pending_product_handoffs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn temporary_reservations_do_not_skip_older_posts_in_a_full_history_reply() {
+        let fixture = Fixture::new();
+        let core = fixture.core();
+        let authority = fixture.authority(generate_keypair().0);
+        // Leave room for a small reservation, but not for the entire batch's
+        // pending hashes. Measure the actual signed, serialized originals.
+        let mut history = core.empty_history();
+        for offset in 0..MAX_CONVERSATION_HISTORY_MESSAGES {
+            let message = authority
+                .prepare_outgoing(
+                    SERVICE,
+                    "elastos.chat.message/v1",
+                    serde_json::json!({"body":"🙂".repeat(1_100)}),
+                    NOW + offset as u64,
+                    TTL,
+                )
+                .unwrap();
+            history
+                .envelopes
+                .push(String::from_utf8(message.envelope_bytes().to_vec()).unwrap());
+            if canonical_history_bytes(&history).unwrap().len()
+                > MAX_CONVERSATION_HISTORY_BYTES - 1024
+            {
+                history.envelopes.pop();
+                break;
+            }
+        }
+        let originals = history
+            .envelopes
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        history.pending_projection_hashes = originals
+            .iter()
+            .map(|bytes| collaboration_message_envelope_sha256(bytes))
+            .collect();
+        assert!(canonical_history_bytes(&history).unwrap().len() > MAX_CONVERSATION_HISTORY_BYTES);
+
+        let now = NOW + MAX_CONVERSATION_HISTORY_MESSAGES as u64;
+        // The first two originals already exist here. The peer only has the
+        // second. Neither may be evicted just to reserve the rest of the batch.
+        core.with_history_projection(&originals[..2], now, |_| Ok(()))
+            .unwrap();
+        let mut projected = Vec::new();
+        core.with_history_projection(&originals[1..], now, |rows| {
+            projected.extend_from_slice(rows);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(projected, originals[2..]);
+        assert!(core.pending_history_projection(now).unwrap().is_empty());
+        assert_eq!(core.conversation_history(now).unwrap(), originals);
+        core.with_history_projection(&originals, now, |_| {
+            panic!("completed history must not be projected twice")
+        })
+        .unwrap();
     }
 
     #[test]

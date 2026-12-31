@@ -52,10 +52,44 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      rust-base: ${{ steps.rust-base.outputs.digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      # Only internal review builds may read the trusted merge parent's objects.
+      # The writer, custody build and release paths always use their own inputs.
+      - name: Identify the develop cache for this pull request
+        id: rust-base
+        if: github.event_name == 'pull_request' && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        continue-on-error: true
+        shell: python3 {0}
+        run: |
+          import hashlib, os, subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          base = os.environ["BASE_SHA"]
+          if git("rev-parse", "HEAD^1").decode().strip() != base:
+              raise SystemExit(0)
+          if git("diff", "--name-only", base, "HEAD", "--", "rust-toolchain.toml"):
+              raise SystemExit(0)
+
+          # Match the runner's lockfile and toolchain hash on the base
+          # without checking out or executing any of its files.
+          digest = hashlib.sha256()
+          paths = git("ls-tree", "-rz", "--name-only", base).split(b"\0")
+          for path in sorted(paths, key=lambda p: p.split(b"/")):
+              if path == b"rust-toolchain.toml" or os.path.basename(path) == b"Cargo.lock":
+                  blob = git("cat-file", "blob", base + ":" + os.fsdecode(path))
+                  digest.update(hashlib.sha256(blob).digest())
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("digest=" + digest.hexdigest(), file=output)
       - uses: dtolnay/rust-toolchain@72504271e02fb719eb4eb3eaece3a8e3d06f57c0 # 1.91.0
         with:
           components: rustfmt
@@ -66,15 +100,8 @@ jobs:
       - name: cargo fmt
         working-directory: elastos
         run: cargo fmt --all -- --check
-      # scripts/test-source-gate.sh owns the list; the local pre-push gate runs it too.
-      - name: product data contracts
-        run: ./scripts/test-source-gate.sh product-data
-      - name: local pre-push gate behavior
-        run: ./scripts/test-source-gate.sh prepush
-      - name: product UI source proofs
-        run: ./scripts/test-source-gate.sh product-ui
-      - name: release artifact source proofs
-        run: ./scripts/test-source-gate.sh release
+      - name: product data, pre-push, UI and release checks
+        run: ./scripts/test-source-gate.sh
 
   test-behaviour-shard:
     name: test-behaviour (shard ${{ matrix.shard }}/4)
@@ -232,6 +259,11 @@ jobs:
           done
           python3 ../scripts/check-carrier-vendor.py --audit --db "$db" || failed=1
           exit "$failed"
+      - name: enforce audit exception pins and review deadlines
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          python3 ../scripts/check-cargo-audit-policy.py --db "$RUNNER_TEMP/advisory-db"
 
   # One reviewed input per Linux architecture. PRs restore their develop base's cache;
   # only a develop push can save a verified recipe result in this namespace.
@@ -411,7 +443,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -468,7 +500,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -607,7 +639,7 @@ jobs:
         with:
           # Registry/index and sccache objects; sccache owns compilation reuse.
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-capsules-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-capsules-bd-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -1003,7 +1035,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3-${{ runner.arch == 'X64' && needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           shared-key: ${{ runner.arch == 'X64' && 'linux-x64-source-home' || '' }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
@@ -1144,22 +1176,26 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' }}
         run: scripts/ci-installed-journeys.sh prepare
-      # Only the x86-64 job proves one reply Get from a separate holder Home over Carrier.
-      - name: installed Marketplace Get and Assistant reply
-        timeout-minutes: 30
-        env:
-          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
-          CI_CARRIER_GET: ${{ matrix.os == 'ubuntu-24.04' }}
-          CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' }}
-        run: scripts/ci-installed-journeys.sh home
-      - name: installed model Stop, switch and interrupted Get recovery
+      # x64 runs the isolated relay build beside the installed model checks.
+      # The coordinator retains the 30/30/40 minute per-journey deadlines.
+      - name: installed x64 Marketplace, model recovery and two-Home messages
         if: matrix.os == 'ubuntu-24.04'
+        # Allow five minutes for the child owners to stop their Homes.
+        timeout-minutes: 105
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+          CI_CARRIER_GET: 'true'
+          CI_FINITE_MEMORY: 'true'
+          CI_MODEL_REPAIR_JOURNEY: 'true'
+        run: python3 scripts/ci-installed-journeys.py --linux-x64
+      - name: installed Marketplace Get and Assistant reply
+        if: matrix.os == 'ubuntu-22.04-arm'
         timeout-minutes: 30
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
-          CI_MODEL_REPAIR_JOURNEY: 'true'
-        run: scripts/ci-installed-journeys.sh model-repair
+        run: scripts/ci-installed-journeys.sh home
       - name: installed two-Home Community and direct messages
+        if: matrix.os == 'ubuntu-22.04-arm'
         timeout-minutes: 40
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
@@ -1340,7 +1376,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-source-home-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-source-home-registry-${{ needs.source-gate.outputs.rust-base || hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}

@@ -449,6 +449,172 @@ pub(in crate::api::gateway) async fn pending_wallet_approval_request(
         .ok_or_else(|| anyhow::anyhow!("wallet approval request not found"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api::gateway) struct WalletApprovalHistoryProjection {
+    pub(in crate::api::gateway) approval_decision: &'static str,
+    pub(in crate::api::gateway) decision_status: &'static str,
+    pub(in crate::api::gateway) outcome: &'static str,
+    pub(in crate::api::gateway) wallet_activity_outcome: Option<&'static str>,
+}
+
+/// Canonical projection shared by Inbox approval history and Wallet activity.
+/// Preserves the original approval decision independently from subsequent
+/// transaction execution, and never reports confirmation from a hash alone.
+pub(in crate::api::gateway) fn project_wallet_approval_history(
+    request: &SystemWalletApprovalSummary,
+    effect_inbox: Option<(&'static str, &'static str)>,
+    effect_wallet: Option<&'static str>,
+) -> WalletApprovalHistoryProjection {
+    let is_tx = request.intent == "transaction_intent";
+    let dismissed = request.status == "rejected"
+        && is_tx
+        && request.approved_at.is_some()
+        && request.wallet_outcome.as_deref() != Some("declined");
+    let expired_after_handoff =
+        request.status == "expired" && is_tx && request.approved_at.is_some();
+    let has_hash = request
+        .transaction_hash
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty());
+    let approval_decision = if dismissed {
+        "dismissed"
+    } else if matches!(request.status.as_str(), "rejected" | "declined") {
+        "declined"
+    } else if request.status == "expired" {
+        "expired"
+    } else if matches!(request.status.as_str(), "approved" | "completed") {
+        "approved"
+    } else {
+        "closed"
+    };
+
+    if let Some((decision_status, outcome)) = effect_inbox {
+        let (decision_status, outcome, wallet_activity_outcome) = if dismissed {
+            match effect_wallet {
+                Some("reverted") => (
+                    "failed",
+                    "Transaction reverted (request was dismissed)",
+                    Some("reverted"),
+                ),
+                Some("confirmed") => (
+                    "completed",
+                    "Transaction confirmed (request was dismissed)",
+                    Some("confirmed"),
+                ),
+                Some("submitted") => (
+                    "dismissed",
+                    "Dismissed, but your wallet reported it as sent — awaiting confirmation",
+                    Some("submitted"),
+                ),
+                Some("unknown") => (
+                    "unknown",
+                    "Dismissed, outcome unknown — check network status",
+                    Some("unknown"),
+                ),
+                _ => (decision_status, outcome, effect_wallet),
+            }
+        } else if expired_after_handoff {
+            match effect_wallet {
+                Some("reverted") => (
+                    "failed",
+                    "Transaction reverted (request expired after handoff)",
+                    Some("reverted"),
+                ),
+                Some("confirmed") => (
+                    "completed",
+                    "Transaction confirmed (request expired after handoff)",
+                    Some("confirmed"),
+                ),
+                Some("submitted") => (
+                    "expired",
+                    "Expired after handoff, but your wallet reported it as sent — awaiting confirmation",
+                    Some("submitted"),
+                ),
+                _ => (decision_status, outcome, effect_wallet),
+            }
+        } else {
+            (decision_status, outcome, effect_wallet)
+        };
+        return WalletApprovalHistoryProjection {
+            approval_decision,
+            decision_status,
+            outcome,
+            wallet_activity_outcome,
+        };
+    }
+
+    if has_hash {
+        let (decision_status, outcome) = if dismissed {
+            (
+                "dismissed",
+                "Dismissed, but your wallet reported it as sent — awaiting confirmation",
+            )
+        } else if expired_after_handoff {
+            (
+                "expired",
+                "Expired after handoff, but your wallet reported it as sent — awaiting confirmation",
+            )
+        } else {
+            ("approved", "Submitted — awaiting confirmation")
+        };
+        return WalletApprovalHistoryProjection {
+            approval_decision,
+            decision_status,
+            outcome,
+            wallet_activity_outcome: Some("submitted"),
+        };
+    }
+
+    let (decision_status, outcome, wallet_activity_outcome) = match request.status.as_str() {
+        "rejected" | "declined" => {
+            if request.wallet_outcome.as_deref() == Some("declined") {
+                ("declined", "Wallet declined — no transaction sent", None)
+            } else if dismissed {
+                (
+                    "dismissed",
+                    "Dismissed — check your wallet before retrying",
+                    None,
+                )
+            } else if is_tx {
+                ("declined", "Declined — no transaction sent", None)
+            } else {
+                ("declined", "Declined", None)
+            }
+        }
+        "expired" => {
+            if expired_after_handoff {
+                (
+                    "expired",
+                    "Expired after handoff — check your wallet before retrying",
+                    None,
+                )
+            } else if is_tx {
+                (
+                    "expired",
+                    "Expired before approval — no transaction sent",
+                    None,
+                )
+            } else {
+                ("expired", "Expired before approval", None)
+            }
+        }
+        "approved" | "completed" => {
+            if is_tx {
+                ("approved", "Signed — awaiting broadcast", Some("approved"))
+            } else {
+                ("approved", "Approved", None)
+            }
+        }
+        _ => ("failed", "Closed", None),
+    };
+    WalletApprovalHistoryProjection {
+        approval_decision,
+        decision_status,
+        outcome,
+        wallet_activity_outcome,
+    }
+}
+
 pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -462,6 +628,26 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
     .await;
     match response {
         Ok(data) => {
+            let effect_inbox_outcomes = gateway_transaction_effects::approval_effect_outcomes(
+                state,
+                authority.verified_context().principal_id(),
+            );
+            let effect_outcomes = gateway_transaction_effects::approval_wallet_activity_outcomes(
+                state,
+                authority.verified_context().principal_id(),
+            );
+            let effect_tx_hashes = gateway_transaction_effects::approval_transaction_hashes(
+                state,
+                authority.verified_context().principal_id(),
+            );
+            let product_operations = gateway_transaction_effects::approval_product_operations(
+                state,
+                authority.verified_context().principal_id(),
+            );
+            let native_send_intents = gateway_transaction_effects::approval_native_send_intents(
+                state,
+                authority.verified_context().principal_id(),
+            );
             let approval_requests = data
                 .get("approval_requests")
                 .and_then(|value| value.as_array())
@@ -469,6 +655,34 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
                 .flatten()
                 .filter_map(|record| {
                     let mut summary = system_wallet_approval_summary(record)?;
+                    if summary.transaction_hash.is_none() {
+                        summary.transaction_hash =
+                            effect_tx_hashes.get(&summary.request_id).cloned();
+                    }
+                    let effect_inbox = effect_inbox_outcomes.get(&summary.request_id).copied();
+                    let effect_wallet = effect_outcomes.get(&summary.request_id).copied();
+                    if summary.status != "pending" {
+                        let projection =
+                            project_wallet_approval_history(&summary, effect_inbox, effect_wallet);
+                        summary.effect_outcome =
+                            projection.wallet_activity_outcome.map(ToString::to_string);
+                        summary.approval_decision = Some(projection.approval_decision.to_string());
+                        summary.decision_status = Some(projection.decision_status.to_string());
+                        summary.history_outcome = Some(projection.outcome.to_string());
+                    } else {
+                        summary.effect_outcome = effect_wallet.map(ToString::to_string);
+                    }
+                    summary.product_operation =
+                        product_operations.get(&summary.request_id).cloned();
+                    summary.playback_item_title =
+                        resolve_verified_playback_item_title(&state.data_dir, record);
+                    if let Some(meta) = native_send_intents.get(&summary.request_id) {
+                        summary.client_intent_id = Some(meta.client_intent_id.clone());
+                        summary.send_to = meta.to.clone();
+                        summary.send_value_hex = meta.value_hex.clone();
+                        summary.send_network = Some(meta.network.clone());
+                        summary.resume_send_available = Some(meta.resume_send_available);
+                    }
                     let actor = authority.verified_context().actor();
                     let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
                         || (!is_managed_wallet_proof_type(&summary.proof_type)
@@ -610,6 +824,31 @@ pub(in crate::api::gateway) fn append_wallet_approval_audit(
     )
 }
 
+pub(in crate::api::gateway) fn resolve_verified_playback_item_title(
+    data_dir: &FsPath,
+    record: &serde_json::Value,
+) -> Option<String> {
+    let intent = record.get("intent").and_then(serde_json::Value::as_str);
+    let resource = record.get("resource").and_then(serde_json::Value::as_str);
+    if intent != Some(elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT)
+        && resource != Some(elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE)
+    {
+        return None;
+    }
+    let mint_hex = record
+        .get("launch_id")
+        .and_then(serde_json::Value::as_str)?
+        .strip_prefix("runtime-open-")?;
+    let bytes = hex::decode(mint_hex).ok()?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    let mint_id = elastos_protected_content_contracts::Digest32::new(arr);
+    let listing = crate::protected_content_runtime::load_runtime_custody_listing(data_dir, mint_id)
+        .ok()??;
+    super::gateway_provider_proxy::sanitize_purchase_display_title(Some(
+        listing.package.display_name.as_str(),
+    ))
+}
+
 pub(in crate::api::gateway) fn system_wallet_approval_summary(
     value: &serde_json::Value,
 ) -> Option<SystemWalletApprovalSummary> {
@@ -620,6 +859,12 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
     Some(SystemWalletApprovalSummary {
         wallet_outcome: (value["status"] == "rejected" && value["wallet_outcome"] == "declined")
             .then(|| "declined".to_string()),
+        effect_outcome: None,
+        approval_decision: None,
+        decision_status: None,
+        history_outcome: None,
+        product_operation: None,
+        playback_item_title: None,
         requesting_app_name: Some(gateway_home_runtime::app_shell_title(
             value
                 .get("requested_by_actor")
@@ -628,6 +873,11 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         )),
         requesting_origin: None,
         request_id: value.get("request_id")?.as_str()?.to_string(),
+        client_intent_id: None,
+        send_to: None,
+        send_value_hex: None,
+        send_network: None,
+        resume_send_available: None,
         status: value.get("status")?.as_str()?.to_string(),
         intent: value.get("intent")?.as_str()?.to_string(),
         capsule_id: value
@@ -1024,6 +1274,41 @@ mod wallet_display_tests {
         assert!(
             wallet_request_display_origin(&record).is_none(),
             "page_url supplies no display fallback"
+        );
+    }
+
+    #[test]
+    fn resolve_verified_playback_item_title_ignores_invalid_or_missing_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": "transaction_intent",
+                    "launch_id": format!("runtime-open-{}", "11".repeat(32)),
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                    "launch_id": "runtime-open-not-hex",
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_verified_playback_item_title(
+                dir.path(),
+                &json!({
+                    "intent": elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                    "launch_id": format!("runtime-open-{}", "22".repeat(32)),
+                })
+            ),
+            None
         );
     }
 }

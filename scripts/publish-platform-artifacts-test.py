@@ -100,6 +100,10 @@ def publication_fixture(prepared, salt=b"", version="0.7.1", channel="stable"):
     (prepared / "publish-state.json").write_bytes(state)
     served = {"release.json": release, "release-head.json": head, "install.sh": install,
               "publish-state.json": state}
+    if channel in ("stable", "canary"):
+        for name, data in (("release.json", release), ("release-head.json", head),
+                           ("install.sh", install), ("publish-state.json", state)):
+            served[f"channels/{channel}/{name}"] = data
     served.update({"artifacts/" + name: data for name, data in files.items()})
     return served
 
@@ -141,6 +145,11 @@ def snapshot(root):
 
 def served_view(files):
     view = {"artifacts": ("dir",)}
+    for name in files:
+        if name.startswith("channels/"):
+            parts = Path(name).parts
+            view[parts[0]] = ("dir",)
+            view[f"{parts[0]}/{parts[1]}"] = ("dir",)
     view.update({name: ("file", data) for name, data in files.items()})
     return view
 
@@ -556,6 +565,7 @@ export_release_publication "$1" "$2/release-head.json" "$2/release.json" "$2/ins
             prepared = root / "prepared"
             publication_fixture(prepared, salt=b" next")
             required = sum(path.stat().st_size for path in prepared.rglob("*") if path.is_file())
+            required += sum((prepared / n).stat().st_size for n in ("release-head.json", "release.json", "install.sh", "publish-state.json"))
             required += (publisher / "release-head.json").stat().st_size
             # Staging only has to fit: one byte short refuses, an exact fit passes.
             for free in (0, required // 2, required - 1):
@@ -588,7 +598,24 @@ export_release_publication "$1" "$2/release-head.json" "$2/release.json" "$2/ins
                     self.assertEqual(snapshot(publisher), served_view(expected))
                     order = [os.path.relpath(line, publisher) for line in moves.read_text().splitlines()]
                     artifacts = sorted(name for name in expected if name.startswith("artifacts/"))
-                    self.assertEqual(order, artifacts + ["install.sh", "release.json", "publish-state.json", "release-head.json"])
+                    self.assertEqual(order, artifacts + [
+                        "install.sh", "release.json", "publish-state.json",
+                        "channels/stable/install.sh", "channels/stable/release.json",
+                        "channels/stable/publish-state.json", "channels/stable/release-head.json",
+                        "release-head.json"])
+
+    def test_publication_export_keeps_other_channel_head_when_publishing_canary(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            publisher = root / "publisher"
+            stable = publication_fixture(root / "stable", salt=b" stable", version="2.0.2", channel="stable")
+            self.assertEqual(self.run_publication_export(root / "stable", publisher).returncode, 0)
+            canary = publication_fixture(root / "canary", salt=b" canary", version="2.1.0-rc.5", channel="canary")
+            result = self.run_publication_export(root / "canary", publisher)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((publisher / "channels/stable/release-head.json").read_bytes(), stable["release-head.json"])
+            self.assertEqual((publisher / "channels/canary/release-head.json").read_bytes(), canary["release-head.json"])
+            self.assertEqual((publisher / "release-head.json").read_bytes(), canary["release-head.json"])
 
     def test_publication_export_rejects_incomplete_or_mismatched_sets_before_mutation(self):
         def replace(name, data):
@@ -812,7 +839,10 @@ export_release_publication "$1" "$2/release-head.json" "$2/release.json" "$2/ins
             before = snapshot(publisher)
             expected = served_view(publication_fixture(root / "prepared", salt=b" next"))
             boundaries = sorted(key for key in expected if key.startswith("artifacts/")) + [
-                "install.sh", "release.json", "publish-state.json", "release-head.json"]
+                "install.sh", "release.json", "publish-state.json",
+                "channels/stable/install.sh", "channels/stable/release.json",
+                "channels/stable/publish-state.json", "channels/stable/release-head.json",
+                "release-head.json"]
             for boundary in boundaries:
                 with self.subTest(boundary=boundary):
                     head_before = publication_stamp(publisher / "release-head.json")
@@ -988,7 +1018,10 @@ with open(os.environ["TEST_EVENTS"], "a") as log: log.write("complete restore be
             previous = served_view(publication_fixture(root / "previous", salt=b" previous"))
             expected = served_view(publication_fixture(root / "prepared", salt=b" next"))
             order = sorted(name for name in expected if name.startswith("artifacts/")) + [
-                "install.sh", "release.json", "publish-state.json", "release-head.json"]
+                "install.sh", "release.json", "publish-state.json",
+                "channels/stable/install.sh", "channels/stable/release.json",
+                "channels/stable/publish-state.json", "channels/stable/release-head.json",
+                "release-head.json"]
             for boundary in ("artifacts/elastos-aarch64-linux", "release-head.json"):
                 with self.subTest(boundary=boundary):
                     shutil.rmtree(publisher, ignore_errors=True)

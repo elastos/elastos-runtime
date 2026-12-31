@@ -1,11 +1,12 @@
 //! Plan B T4.3: where this Home finds an item's pool, and how it calls a
 //! pool member.
 //!
-//! The resolver reads three sources, in this order:
+//! The resolver reads four sources, in this order:
 //! - **own**: this Home's own pool descriptor (T3.3, owner);
 //! - **served**: the descriptors this Home keeps as a pool member (T3.3);
 //! - **known**: pools the admin added by address in Custody, kept in
 //!   `protected-content/custody-known-pools.json`.
+//! - **resolved**: read-only discovery for item adoption and release.
 //!
 //! A known pool is added only after a passkey step-up: its address names a
 //! pool and a bootstrap member; the member's `describe` answer must verify
@@ -55,6 +56,10 @@ use crate::protected_content_runtime::{
     protected_content_root, write_owner_only_bytes, RUNTIME_PROVIDER_ID,
 };
 
+mod discover;
+pub(crate) use discover::*;
+mod resolved;
+pub(crate) use resolved::*;
 pub(crate) const KNOWN_POOLS_FILE: &str = "custody-known-pools.json";
 pub(crate) const KNOWN_POOLS_SCHEMA: &str = "elastos.protected-content.custody-known-pools/v1";
 pub(crate) const MAX_KNOWN_POOLS: usize = 32;
@@ -376,6 +381,7 @@ pub(crate) fn known_pool_member_peer_dids_for(
                 verified
                     .members()
                     .iter()
+                    .filter(|member| member.roles().hold)
                     .map(|member| member.route().peer_did().to_string())
                     .collect::<Vec<_>>()
             }),
@@ -535,7 +541,7 @@ fn position_of_pool(
 /// Bounded by the descriptor's member limit, without the bootstrap.
 fn member_hints(
     kept: &SignedPoolDescriptorAnyV1,
-    bootstrap: &PoolMemberRouteV2,
+    bootstrap: Option<&PoolMemberRouteV2>,
 ) -> Vec<PoolMemberRouteV2> {
     let peer_dids: Vec<&str> = match kept {
         SignedPoolDescriptorAnyV1::V1(descriptor) => descriptor
@@ -562,7 +568,7 @@ fn member_hints(
         let Ok(route) = PoolMemberRouteV2::new(peer_did.to_string()) else {
             continue;
         };
-        if &route != bootstrap && !hints.contains(&route) {
+        if Some(&route) != bootstrap && !hints.contains(&route) {
             hints.push(route);
         }
     }
@@ -763,6 +769,66 @@ async fn resolve_saved_mint_descriptor_with<T: PoolSessionTransport>(
         .then_some(newest))
 }
 
+async fn refreshed_descriptor<T: PoolSessionTransport>(
+    client: &PoolSessionClient<T>,
+    kept: &SignedPoolDescriptorAnyV1,
+    bootstrap: Option<PoolMemberRouteV2>,
+    key_envelope: Option<&KeyEnvelopeIdentityV1>,
+    now: u64,
+) -> Option<SignedPoolDescriptorAnyV1> {
+    use futures_util::{stream::FuturesUnordered, StreamExt as _};
+
+    let mut routes: Vec<PoolMemberRouteV2> = Vec::new();
+    for route in bootstrap
+        .clone()
+        .into_iter()
+        .chain(member_hints(kept, bootstrap.as_ref()))
+    {
+        if !routes.iter().any(|r| r.peer_did() == route.peer_did()) {
+            routes.push(route);
+        }
+    }
+    if routes.is_empty() {
+        return None;
+    }
+    let kept_valid = kept.verify(now).is_ok();
+    let confirm_quorum = if routes.len() <= 2 {
+        1
+    } else {
+        (routes.len() / 2) + 1
+    };
+    let mut confirmed_current = 0usize;
+    let mut replies: FuturesUnordered<_> = routes
+        .iter()
+        .map(|route| client.describe(route, kept.pool()))
+        .collect();
+    while let Some(reply) = replies.next().await {
+        let Ok(newer) = reply else {
+            continue;
+        };
+        let pool_matches = newer.verify(now).is_ok_and(|verified| {
+            verified.pool() == kept.pool()
+                && key_envelope.is_none_or(|key_envelope| {
+                    verified.admits_new_release().is_ok()
+                        && verified.epoch_for(key_envelope).is_some()
+                })
+        });
+        if !pool_matches || !preserves_serving_history(kept, &newer) {
+            continue;
+        }
+        if newer.sequence() > kept.sequence() {
+            return Some(newer);
+        }
+        if kept_valid && newer.sequence() == kept.sequence() {
+            confirmed_current += 1;
+            if confirmed_current >= confirm_quorum {
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// The shared describe/verify/monotonic-store path. A release refresh must
 /// answer with the item's exact envelope bundle. Expiry maintenance can
 /// renew a descriptor without looking for a particular asset.
@@ -789,25 +855,10 @@ async fn refresh_known_pool_entries<T: PoolSessionTransport>(
         let Ok(bootstrap) = PoolMemberRouteV2::new(address.peer_did().to_string()) else {
             continue;
         };
-        let hints = member_hints(&kept, &bootstrap);
-        for route in std::iter::once(bootstrap).chain(hints) {
-            let Ok(newer) = client.describe(&route, address.pool()).await else {
-                continue;
-            };
-            let pool_matches = newer.verify(now).is_ok_and(|verified| {
-                verified.pool() == address.pool()
-                    && key_envelope.is_none_or(|key_envelope| {
-                        verified.admits_new_release().is_ok()
-                            && verified.epoch_for(key_envelope).is_some()
-                    })
-            });
-            if pool_matches
-                && newer.sequence() > kept.sequence()
-                && preserves_serving_history(&kept, &newer)
-            {
-                fresh.push(newer);
-                break;
-            }
+        if let Some(newer) =
+            refreshed_descriptor(client, &kept, Some(bootstrap), key_envelope, now).await
+        {
+            fresh.push(newer);
         }
         if key_envelope.is_some() && !fresh.is_empty() {
             break;
@@ -952,86 +1003,106 @@ impl PoolResolverSource for KnownPoolSource {
         &self,
         key_envelope: &KeyEnvelopeIdentityV1,
     ) -> Vec<SignedPoolDescriptorAnyV1> {
-        let mut file = match load_known_pools(&self.data_dir) {
-            Ok(file) => file,
-            Err(error) => {
-                tracing::debug!(error = %format!("{error:#}"), "known pools unavailable");
-                return Vec::new();
-            }
-        };
         let now = crate::auth::now_ts();
-        // A known epoch can refresh only its matching pool. A new epoch
-        // may also have a different signed pool statement hash, so its
-        // envelope alone cannot identify the stable pool DID. Ask only
-        // previously verified authorities in that case, within the same
-        // aggregate budget. Describe carries only each known pool's DID.
-        let mut targets = Vec::new();
-        for entry in &file.pools {
-            let Some(signed) = entry.descriptor() else {
-                continue;
-            };
-            // Expired v3 descriptors keep continuity metadata/hints so the first open
-            // after a lapse can renew directly from the pool before failing (#692).
-            let Some(verified) = signed
-                .verify(now)
-                .ok()
-                .or_else(|| signed.verify_for_release_continuity(now).ok())
-            else {
-                continue;
-            };
-            if verified.admits_new_release().is_err() {
-                continue;
-            }
-            if verified.epoch_for(key_envelope).is_some() {
-                targets.clear();
-                targets.push(entry.clone());
-                break;
-            }
-            targets.push(entry.clone());
-        }
-        if !targets.is_empty() {
-            let client = PoolSessionClient::new(self.transport.clone());
-            // One existing epoch-node round (5 s connect + 15 s answer)
-            // bounds the entire refresh, including all fallback peers.
-            // An unresponsive first peer can consume this whole budget.
-            let budget = std::time::Duration::from_millis(
-                POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS,
-            );
-            match tokio::time::timeout(
-                budget,
-                refresh_known_pool_entries(
-                    &self.data_dir,
-                    &client,
-                    targets,
-                    Some(key_envelope),
-                    now,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    if let Ok(current) = load_known_pools(&self.data_dir) {
-                        file = current;
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(error = %format!("{error:#}"), "the item's known pool was not refreshed")
-                }
-                Err(_) => tracing::debug!("the item's known pool refresh wait passed"),
-            }
-        }
-        // An unreachable or invalid answer leaves the verified cached
-        // descriptor available. Node high-water protection still decides
-        // whether that descriptor can participate in a release.
-        self.refresh_in_background(&file.pools, now);
-        file.pools
+        let client = PoolSessionClient::new(self.transport.clone());
+        let pools = known_pool_candidates(&self.data_dir, &client, key_envelope, now).await;
+        self.refresh_in_background(&pools, now);
+        pools
             .iter()
             .filter_map(KnownPoolEntry::descriptor)
             .collect()
     }
 }
 
-/// The sources in resolve order: own, served, known.
+/// The known pools the resolver may use for the item, after refreshing the
+/// item's pool within one epoch-node round when that is needed.
+async fn known_pool_candidates<T: PoolSessionTransport>(
+    data_dir: &Path,
+    client: &PoolSessionClient<T>,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> Vec<KnownPoolEntry> {
+    let mut file = match load_known_pools(data_dir) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::debug!(error = %format!("{error:#}"), "known pools unavailable");
+            return Vec::new();
+        }
+    };
+    // A known epoch can refresh only its matching pool. A new epoch
+    // may also have a different signed pool statement hash, so its
+    // envelope alone cannot identify the stable pool DID. Ask only
+    // previously verified authorities in that case, within the same
+    // aggregate budget. Describe carries only each known pool's DID.
+    let mut targets = Vec::new();
+    let mut matched = false;
+    for entry in &file.pools {
+        let Some(signed) = entry.descriptor() else {
+            continue;
+        };
+        // Expired v3 descriptors keep continuity metadata/hints so the first open
+        // after a lapse can renew directly from the pool before failing (#692).
+        let Some(verified) = signed
+            .verify(now)
+            .ok()
+            .or_else(|| signed.verify_for_release_continuity(now).ok())
+        else {
+            continue;
+        };
+        if verified.admits_new_release().is_err() {
+            continue;
+        }
+        if verified.epoch_for(key_envelope).is_some() {
+            matched = true;
+            targets.clear();
+            targets.push(entry.clone());
+            break;
+        }
+        targets.push(entry.clone());
+    }
+    // No known pool holds the item's epoch, and what this Home keeps (own,
+    // served or resolved pools) already resolves it: the open uses that
+    // without first waiting on unrelated known pools.
+    if !matched
+        && crate::protected_content_runtime::runtime_custody_pool_for_key_envelope_cached(
+            data_dir,
+            key_envelope,
+            now,
+        )
+        .is_ok()
+    {
+        targets.clear();
+    }
+    if !targets.is_empty() {
+        // One existing epoch-node round (5 s connect + 15 s answer)
+        // bounds the entire refresh, including all fallback peers.
+        // An unresponsive first peer can consume this whole budget.
+        let budget =
+            std::time::Duration::from_millis(POOL_CONNECT_TIMEOUT_MS + POOL_RELEASE_REPLY_WAIT_MS);
+        match tokio::time::timeout(
+            budget,
+            refresh_known_pool_entries(data_dir, client, targets, Some(key_envelope), now),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                if let Ok(current) = load_known_pools(data_dir) {
+                    file = current;
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(error = %format!("{error:#}"), "the item's known pool was not refreshed")
+            }
+            Err(_) => tracing::debug!("the item's known pool refresh wait passed"),
+        }
+    }
+    // An unreachable or invalid answer leaves the verified cached
+    // descriptor available. Node high-water protection still decides
+    // whether that descriptor can participate in a release.
+    file.pools
+}
+
+/// The sources in resolve order: own, served, known, resolved.
 pub(crate) fn home_pool_sources(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -1043,14 +1114,95 @@ pub(crate) fn home_pool_sources(
         Box::new(ServedPoolSource {
             data_dir: data_dir.to_path_buf(),
         }),
-        Box::new(KnownPoolSource::new(data_dir.to_path_buf(), registry)),
+        Box::new(KnownPoolSource::new(
+            data_dir.to_path_buf(),
+            registry.clone(),
+        )),
+        Box::new(ResolvedPoolSource::new(data_dir, registry)),
     ]
 }
 
-/// This Home's resolver over its own, served and known pools. T4.4 and T4.6
+/// This Home's resolver over its own, served, known and resolved pools. T4.4 and T4.6
 /// resolve through it.
 pub(crate) fn home_pool_resolver(data_dir: &Path, registry: Arc<ProviderRegistry>) -> PoolResolver {
     PoolResolver::new(home_pool_sources(data_dir, registry))
+}
+
+/// Probes the target pool's active committee members before publishing and
+/// fails closed when any responding member lacks `LocalProviderV1`, so new
+/// publications never silently downgrade to `PoolServedV2`.
+pub(crate) async fn require_pool_supports_local_provider_v1(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    descriptor: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<()> {
+    let client = PoolSessionClient::new(RegistryPoolSessionTransport::new(data_dir, registry));
+    require_pool_supports_local_provider_v1_with(&client, descriptor, key_envelope, now).await
+}
+
+pub(crate) async fn require_pool_supports_local_provider_v1_with<T: PoolSessionTransport>(
+    client: &PoolSessionClient<T>,
+    descriptor: &SignedPoolDescriptorAnyV1,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    now: u64,
+) -> anyhow::Result<()> {
+    use futures_util::{stream::FuturesUnordered, StreamExt as _};
+
+    let Ok(verified) = descriptor
+        .verify(now)
+        .or_else(|_| descriptor.verify_for_release_continuity(now))
+    else {
+        return Ok(());
+    };
+    let Some(epoch) = verified.epoch_for(key_envelope) else {
+        return Ok(());
+    };
+    let routes: Vec<PoolMemberRouteV2> = epoch
+        .signed_epoch()
+        .statement()
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            verified
+                .member(node.node_public_key())
+                .map(|m| m.route().clone())
+        })
+        .collect();
+    if routes.is_empty() {
+        return Ok(());
+    }
+    let pool = descriptor.pool();
+    let mut saw_legacy_node = false;
+    let mut probes: FuturesUnordered<_> = routes
+        .iter()
+        .map(|route| client.describe_with_capability(route, pool))
+        .collect();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(reply) = probes.next().await {
+            if let Ok((_desc, supports_local)) = reply {
+                if !supports_local {
+                    saw_legacy_node = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    if saw_legacy_node {
+        let pool_did = pool.to_did_key().ok();
+        tracing::warn!(
+            pool = %pool_did.as_deref().unwrap_or_default(),
+            "mixed-version custody pool detected (member lacks LocalProviderV1); refusing new publish without silent downgrade"
+        );
+        return Err(anyhow::Error::new(
+            crate::protected_content_runtime::RuntimeCustodyMintPoolNodeRefused::pool_upgrade_required(
+                pool_did,
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

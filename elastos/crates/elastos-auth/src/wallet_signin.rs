@@ -220,7 +220,7 @@ impl WalletProofChallenge {
             return Err(Expired);
         }
         let parsed = Signature::try_from(&signature[..64]).map_err(|_| InvalidSignature)?;
-        if parsed.normalize_s().is_some() {
+        if parsed.normalize_s() != parsed {
             return Err(InvalidSignature);
         }
         // Wallet linking and account access use this one recovery implementation.

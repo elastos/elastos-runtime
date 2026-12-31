@@ -542,6 +542,10 @@ export function showWalletRail(options = {}) {
   rail.inert = false;
   rail.setAttribute("aria-hidden", "false");
   barButton?.setAttribute("aria-expanded", "true");
+  // Dismiss any visible notification banner via its canonical handler so it never covers the rail header.
+  if (document.querySelector("#home-notification-toast:not([hidden])")) {
+    document.querySelector("#home-notification-dismiss")?.click();
+  }
   // Retrigger the enter motion when reopening after a leave (or mid-leave cancel).
   rail.classList.remove("wallet-rail-leaving");
   rail.style.animation = "none";
@@ -727,7 +731,8 @@ function bindOutsideDismiss() {
   }
   outsideDismissBound = true;
   document.addEventListener("pointerdown", (event) => {
-    if (!walletRailOpen() || rail.contains(event.target)) {
+    // Let the Inbox switch remember the open panel before closing it.
+    if (!walletRailOpen() || rail.contains(event.target) || event.target.closest?.("#toolbar-inbox, #home-notification-action")) {
       return;
     }
     openedByEdgeHover = false;

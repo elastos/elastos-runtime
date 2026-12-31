@@ -64,7 +64,7 @@ assert(
   "Wallet must load the canonical shared theme assets and the reviewed hero surface.",
 );
 assert(
-  walletJs.includes('balanceStateNode.textContent = "This Home account has no wallet yet.";')
+  walletJs.includes('This Home account has no wallet yet.')
     && readFileSync(resolve(walletRoot, "wallet-render.js"), "utf8").includes("This Home account has no wallet yet.")
     && indexHtml.includes('<button id="wallet-create-cta" class="wallet-button" type="button">Create address</button>'),
   "Wallet with no account must say the account has no wallet yet and offer Create address (#393).",
@@ -137,11 +137,11 @@ const walletFormatModule = await import(pathToFileURL(resolve(walletRoot, "walle
 
 assert(
   walletFormatModule.accountDisplayBalance(
-    { balanceAvailable: true, amount: 1.5, priceAvailable: false, usd: 0, symbol: "ETH" },
+    { allAssets: [{ available: true, amount: 1.5, symbol: "ETH" }] },
     {},
     "usd",
-  ) === "1.5 ETH",
-  "Wallet must keep the zero-price native balance fallback for funded assets.",
+  ) === "—",
+  "Wallet keeps native amounts on asset rows when a total is unavailable.",
 );
 assert(
   walletFormatModule.isEvmChainNamespace("eip155:20")

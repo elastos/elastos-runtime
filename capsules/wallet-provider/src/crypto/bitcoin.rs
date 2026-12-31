@@ -12,7 +12,7 @@ pub(crate) fn btc_p2wpkh_address_for_signing_key(
     signing_key: &SigningKey,
 ) -> Result<String, String> {
     let verifying_key = signing_key.verifying_key();
-    let encoded = verifying_key.to_encoded_point(true);
+    let encoded = verifying_key.to_sec1_point(true);
     let secp_pubkey = ::bitcoin::secp256k1::PublicKey::from_slice(encoded.as_bytes())
         .map_err(|err| format!("invalid managed Bitcoin public key: {err}"))?;
     Ok(::bitcoin::Address::p2wpkh(
@@ -62,12 +62,10 @@ pub(crate) fn sign_bip322_simple_p2wpkh_approval(
     let sighash = SighashCache::new(&mut to_sign)
         .p2wpkh_signature_hash(0, &script_pubkey, Amount::ZERO, EcdsaSighashType::All)
         .map_err(|err| format!("BIP-322 sighash failed: {err}"))?;
-    let (signature, _) = signing_key
-        .sign_prehash_recoverable(sighash.as_byte_array())
-        .map_err(|err| format!("BIP-322 signing failed: {err}"))?;
+    let (signature, _) = signing_key.sign_prehash_recoverable(sighash.as_byte_array());
     let mut signature_der = signature.to_der().as_bytes().to_vec();
     signature_der.push(EcdsaSighashType::All as u8);
-    let pubkey = signing_key.verifying_key().to_encoded_point(true);
+    let pubkey = signing_key.verifying_key().to_sec1_point(true);
     let mut witness = Witness::new();
     witness.push(signature_der);
     witness.push(pubkey.as_bytes());

@@ -23,6 +23,9 @@ The first honest Windows product should run the Linux Runtime locally inside
 WSL2.
 
 - Package the Runtime as a signed or importable ElastOS WSL distribution.
+- Pin the Ubuntu WSL rootfs alongside the signed `x86_64-linux` Runtime in
+  `scripts/wsl-ubuntu-image.json` (`ubuntu-22.04-amd64`, SHA-256
+  `1483cc5c1dce13064f774834cbffdff226559fd522a67a381a8ea77d63fb4109`).
 - Provide a small Windows launcher that starts, stops, updates, health-checks,
   and opens `http://localhost:61180/apps/home/`.
 - Keep Runtime state in the Linux filesystem, not in mixed host paths.

@@ -196,6 +196,7 @@ fn public_store_items_are_pending_173() {
                 "public-ipfs"
             ),
             kind("public_metadata_consent"),
+            kind("public_metadata_off"),
             kind("public_metadata_sharing"),
             kind("public_metadata_paused"),
             kind("public_metadata_stopping"),

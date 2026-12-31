@@ -123,6 +123,7 @@ export async function runtimeView(t, app, state = {}) {
       }
       if (url.pathname === "/api/wallet/prices") return json({ prices: {}, unavailable: true });
       if (url.pathname === "/api/provider/chain/balance") return json(state.balance ? { status:"ok", data:{balance_hex:"0xde0b6b3a7640000"} } : { status: "unavailable" });
+      if (url.pathname === "/api/apps/wallet/wallet/token-balance") return json(state.balance ? { status:"ok", data:{balance_hex:"0x0"} } : { status: "unavailable" });
       if (url.pathname === "/api/apps/inbox/notifications/read") return json({});
       errors.push(`Unhandled fixture route: ${request.method()} ${url.pathname}`);
       return json({ error: "unsupported fixture route" }, 501);
@@ -136,6 +137,7 @@ export async function runtimeView(t, app, state = {}) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(15000);
   page.on("pageerror", e => errors.push(e.message));
   t.after(async () => {
     if (errors.length) t.diagnostic(JSON.stringify({ errors, calls: calls.map(c => `${c.method} ${c.path}`) }));

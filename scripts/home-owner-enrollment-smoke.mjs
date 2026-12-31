@@ -695,7 +695,9 @@ const section = (text, start, end) => {
   const focused = [];
   const context = vm.createContext({ requestedSettingsActionFocused: false, requestedSettingsTab: "security",
     readQueryParam: () => "import", readText: value => value,
+    recoveryProfileRequired: false,
     recoveryImportInput: { disabled: false, focus() { focused.push("import"); } },
+    recoveryPasswordInput: { disabled: false, focus() { focused.push("password"); } },
     recoveryDownloadButton: { disabled: false, focus() { focused.push("download"); } },
     document: { querySelector: () => ({ dataset: { settings: "security" } }) },
   });

@@ -47,7 +47,7 @@ const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_LOCAL_MODEL_SLOTS: usize = 64;
 
 #[cfg(target_os = "macos")]
-fn seatbelt_path(path: &Path) -> Result<String, BridgeError> {
+pub(super) fn seatbelt_path(path: &Path) -> Result<String, BridgeError> {
     let value = path
         .to_str()
         .filter(|value| !value.chars().any(char::is_control))
@@ -628,6 +628,7 @@ pub struct ProviderBridge {
     _local_provider_birth: Arc<AtomicU64>,
     #[cfg(target_os = "macos")]
     hosted_run_bindings: Arc<StdMutex<BTreeMap<String, HostedRunBinding>>>,
+    confined_decrypt_mode: Option<&'static str>,
 }
 
 async fn wait_caller_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1019,6 +1020,34 @@ impl ProviderBridge {
             .then_some((pid, birth))
     }
 
+    /// Spawn `protected-content-decrypt-provider` inside a fail-closed OS sandbox.
+    pub async fn spawn_confined_decrypt(
+        binary_path: &Path,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let (command, mode) = super::decrypt_sandbox::build_confined_command(binary_path)
+            .map_err(BridgeError::Spawn)?;
+        let mut bridge = Self::spawn_command(
+            command,
+            config,
+            INIT_TIMEOUT,
+            SHUTDOWN_TIMEOUT,
+            std::process::Stdio::null(),
+            false,
+        )
+        .await?;
+        bridge.confined_decrypt_mode = Some(mode);
+        Ok(bridge)
+    }
+
+    pub fn is_confined_decrypt(&self) -> bool {
+        self.confined_decrypt_mode.is_some()
+    }
+
+    pub fn confined_decrypt_mode(&self) -> Option<&'static str> {
+        self.confined_decrypt_mode
+    }
+
     async fn spawn_with_timeouts(
         binary_path: &Path,
         config: ProviderConfig,
@@ -1121,6 +1150,7 @@ impl ProviderBridge {
             _local_provider_birth: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "macos")]
             hosted_run_bindings: Arc::new(StdMutex::new(BTreeMap::new())),
+            confined_decrypt_mode: None,
         };
 
         // Send Init request
@@ -1191,6 +1221,7 @@ impl ProviderBridge {
             _local_provider_birth: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "macos")]
             hosted_run_bindings: Arc::new(StdMutex::new(BTreeMap::new())),
+            confined_decrypt_mode: None,
         }
     }
 

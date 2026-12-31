@@ -4,8 +4,8 @@ use super::{carrier_peer_refusal, now_secs, validate_content_cid, MemberCopyAsk}
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use elastos_protected_content_contracts::{
-    CanonicalContract, Digest32, NodePublicKey, SignedPoolDescriptorAnyV1, SignedPoolMintHandoffV1,
-    SignedPoolMintShareAnyV1,
+    CanonicalContract, Digest32, NodePublicKey, SignedPoolDescriptorAnyV1,
+    SignedPoolMintHandoffAnyV1, SignedPoolMintShareAnyV1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,7 +39,7 @@ struct Payload {
 struct VerifiedGrant {
     share: SignedPoolMintShareAnyV1,
     expiry: u64,
-    handoff: Option<SignedPoolMintHandoffV1>,
+    handoff: Option<SignedPoolMintHandoffAnyV1>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -72,7 +72,7 @@ impl MintReplicaScope {
         descriptor: &SignedPoolDescriptorAnyV1,
         share: &SignedPoolMintShareAnyV1,
         require_enrolled_owner_copy: bool,
-        handoffs: &[SignedPoolMintHandoffV1],
+        handoffs: &[SignedPoolMintHandoffAnyV1],
     ) -> Result<Self> {
         validate_content_cid(cid).map_err(anyhow::Error::msg)?;
         let now = now_secs();
@@ -237,8 +237,9 @@ impl MintReplicaScope {
             .lock()
             .map_err(|_| anyhow::anyhow!("mint acknowledgments unavailable"))?;
         ensure!(confirmations.len() == 2);
-        let make_copy = |ticket: &SignedPoolMintHandoffV1| -> Result<_> {
-            let holder = ticket.verify_at(now_secs())?.holder();
+        let make_copy = |ticket: &SignedPoolMintHandoffAnyV1| -> Result<_> {
+            ticket.verify_at(now_secs())?;
+            let holder = ticket.holder();
             let confirmed = confirmations
                 .get(&holder)
                 .context("custody holder did not acknowledge the transfer")?;
@@ -257,11 +258,10 @@ impl MintReplicaScope {
             )?)
         };
         let [first, second] = pair.tickets();
-        let delivery = first.statement();
         Ok(RuntimeMintVerifiedQuorumEvidence::new(
-            delivery.record().selected_node_public_key(),
-            delivery.provisioning_id(),
-            delivery.record().record_identity()?,
+            first.record().selected_node_public_key(),
+            first.provisioning_id(),
+            first.record().record_identity()?,
             content.receipt_digest(),
             [make_copy(first)?, make_copy(second)?],
         )?)
@@ -269,7 +269,7 @@ impl MintReplicaScope {
 }
 
 fn handoff_grants(
-    handoffs: &[SignedPoolMintHandoffV1],
+    handoffs: &[SignedPoolMintHandoffAnyV1],
     share: &SignedPoolMintShareAnyV1,
     epoch: &elastos_protected_content_contracts::PoolEpochBundleV1,
     now: u64,
@@ -283,9 +283,10 @@ fn handoff_grants(
         handoffs.len() == 2,
         "two custody Homes must hold the pending delivery"
     );
-    let mut records = handoffs.iter().map(|handoff| handoff.verify_at(now));
-    let first = records.next().context("first handoff is absent")??;
-    let second = records.next().context("second handoff is absent")??;
+    for handoff in handoffs {
+        handoff.verify_at(now)?;
+    }
+    let [first, second] = [&handoffs[0], &handoffs[1]];
     ensure!(
         first.record() == second.record()
             && first.provisioning_id() == second.provisioning_id()
@@ -296,17 +297,17 @@ fn handoff_grants(
     ensure!(nodes
         .iter()
         .any(|node| node.node_public_key() == first.record().selected_node_public_key()));
-    for (signed, statement) in handoffs.iter().zip([first, second]) {
+    for signed in handoffs {
         ensure!(
             nodes
                 .iter()
-                .any(|node| node.node_public_key() == statement.holder())
-                && SignedPoolMintShareAnyV1::from(statement.mint_share().clone()) == *share,
+                .any(|node| node.node_public_key() == signed.holder())
+                && signed.mint_share_any() == *share,
             "handoff is for another mint or pool"
         );
         let encoded = STANDARD.encode(signed.canonical_bytes()?);
         ensure!(encoded.len() <= handoff::MAX_ENCODED_HANDOFF_BYTES);
-        by_holder.insert(statement.holder(), encoded);
+        by_holder.insert(signed.holder(), encoded);
     }
     Ok(by_holder)
 }
@@ -455,10 +456,11 @@ fn verify_grant(
         .handoff
         .map(|encoded| {
             ensure!(encoded.len() <= handoff::MAX_ENCODED_HANDOFF_BYTES);
-            let signed = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
-            let statement = signed.verify_at(now)?;
+            let signed =
+                SignedPoolMintHandoffAnyV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
+            signed.verify_at(now)?;
             ensure!(
-                SignedPoolMintShareAnyV1::from(statement.mint_share().clone()) == share,
+                signed.mint_share_any() == share,
                 "handoff belongs to a different mint"
             );
             Ok::<_, anyhow::Error>(signed)
@@ -554,9 +556,10 @@ pub(super) fn confirm_handoff(
         return Ok(());
     };
     ensure!(encoded.len() <= handoff::MAX_ENCODED_HANDOFF_BYTES);
-    let ticket = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
+    let ticket = SignedPoolMintHandoffAnyV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
     let now = now_secs();
-    let holder = ticket.verify_at(now)?.holder();
+    ticket.verify_at(now)?;
+    let holder = ticket.holder();
     let active = ACTIVE
         .lock()
         .map_err(|_| anyhow::anyhow!("mint transfers unavailable"))?;
@@ -703,7 +706,8 @@ mod tests {
         };
         use elastos_protected_content_contracts::{
             PoolMintHandoffStatementV1, RuntimeCustodyProvisioningIdV1,
-            RuntimeCustodyProvisioningStatementV1, SignedRuntimeCustodyProvisioningV1,
+            RuntimeCustodyProvisioningStatementV1, SignedPoolMintHandoffV1,
+            SignedRuntimeCustodyProvisioningV1,
         };
 
         let now = now_secs();
@@ -735,7 +739,7 @@ mod tests {
             .sign(&statement.canonical_bytes().unwrap())
             .to_bytes();
         let share = SignedPoolMintShareV2::new(statement, signature.to_vec()).unwrap();
-        let make_handoff = |holder, operation_seed| {
+        let make_handoff = |holder, operation_seed| -> SignedPoolMintHandoffAnyV1 {
             let provision = RuntimeCustodyProvisioningStatementV1::new(
                 issuer,
                 record.record_identity().unwrap(),
@@ -759,7 +763,9 @@ mod tests {
             let signature = minter
                 .sign(&statement.canonical_bytes().unwrap())
                 .to_bytes();
-            SignedPoolMintHandoffV1::new(statement, signature.to_vec()).unwrap()
+            SignedPoolMintHandoffV1::new(statement, signature.to_vec())
+                .unwrap()
+                .into()
         };
         let first = make_handoff(1, 0x81);
         let second = make_handoff(2, 0x81);

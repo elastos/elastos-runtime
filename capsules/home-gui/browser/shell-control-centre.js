@@ -19,9 +19,9 @@ import {
 import { uiSoundsEnabled, playUiSound } from "./shell-sounds.js?v=home-20261101d";
 import {
   dockAutoHideEnabled,
-} from "./shell-surface.js?v=home-20261101d";
-import { showWalletRail, walletRailAvailable } from "./shell-wallet-rail.js?v=home-20261101d";
-import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+} from "./shell-surface.js?v=home-20261226a";
+import { showWalletRail, walletRailAvailable } from "./shell-wallet-rail.js?v=home-20261226a";
+import { showInboxRail } from "./shell-inbox-rail.js?v=home-20261226a";
 import { showSpotlight } from "./shell-spotlight.js?v=home-20261101d";
 import { openTarget } from "./shell-windows.js?v=home-20261101d";
 import { openExpose } from "./shell-expose.js?v=home-20261101d";
@@ -442,13 +442,55 @@ function pendingApprovalEntries(summary) {
   const entries = Array.isArray(summary?.notifications?.entries)
     ? summary.notifications.entries
     : [];
+  const nonPendingKinds = new Set([
+    "home_update_available",
+    "service_access_grant",
+    "service_access_decision",
+    "service_access_history",
+    "wallet_approval_history",
+    "walletconnect_internet_decision",
+    "browser_internet_decision",
+    "hosted_route_history",
+    "public_metadata_off",
+    "public_metadata_sharing",
+    "public_metadata_paused",
+    "public_metadata_unreadable",
+  ]);
+  const knownPendingKinds = new Set([
+    "wallet_approval_request",
+    "service_access_request",
+    "capability_request",
+    "inspect_action_request",
+    "external_http_request",
+    "hosted_route_decision",
+    "contact_request",
+    "browser_internet_request",
+    "walletconnect_internet_request",
+    "community_presence_request",
+    "public_metadata_consent",
+    "public_metadata_stopping",
+    "custody_node_request",
+    "custody_node_approving",
+    "custody_node_resumable",
+    "custody_node_taken",
+    "custody_node_incomplete",
+  ]);
   return entries.filter((entry) => {
-    if (entry?.kind === "home_update_available") return false;
-    const status = String(entry?.status || "").toLowerCase();
+    if (!entry) return false;
+    if (typeof entry.approval_section === "string" && entry.approval_section.length > 0) {
+      return entry.approval_section === "pending";
+    }
+    if (nonPendingKinds.has(entry.kind)) return false;
+    const status = String(entry.status || "").toLowerCase();
     if (status && status !== "pending" && status !== "open" && status !== "unread") {
       return false;
     }
-    return Boolean(entry?.action_ref?.action_id || entry?.kind);
+    const decisionStatus = String(entry.decision_status || "").toLowerCase();
+    if (decisionStatus && decisionStatus !== "pending") {
+      return false;
+    }
+    if (knownPendingKinds.has(entry.kind)) return true;
+    return entry.severity === "attention" && Boolean(entry?.action_ref?.action_id);
   });
 }
 
@@ -517,10 +559,7 @@ function syncQuickOpen(summary) {
     if (!inboxTarget) {
       quickInboxDetail.textContent = "Unavailable";
     } else {
-      const notifications = summary?.notifications || {};
-      const semanticCount =
-        Number(notifications.attention_count || 0) || Number(notifications.unread_count || 0);
-      const badgeCount = Math.max(0, semanticCount);
+      const badgeCount = pendingApprovalEntries(summary).length;
       quickInboxDetail.textContent =
         badgeCount > 0 ? `${formatBadgeCount(badgeCount)} pending` : "Open";
     }

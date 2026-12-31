@@ -19,9 +19,7 @@ fn signed_rights(seed: u8) -> WalletSignedRightsRequestV1 {
     )
     .unwrap();
     let key = WalletSigningKey::from_slice(&[seed; 32]).unwrap();
-    let (signature, recovery_id) = key
-        .sign_prehash_recoverable(&request.signing_hash().unwrap())
-        .unwrap();
+    let (signature, recovery_id) = key.sign_prehash_recoverable(&request.signing_hash().unwrap());
     let mut signature_bytes = signature.to_bytes().to_vec();
     signature_bytes.push(recovery_id.to_byte());
     WalletSignedRightsRequestV1::new(request, signature_bytes).unwrap()

@@ -83,6 +83,7 @@ function finalRefusal(message) {
 
 /** Wire identity of the state Runtime answers an unfinished open with. */
 export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1";
+const VIEWER_APPROVAL_ID = /^(?:wallet-request:[a-f0-9]{32}|[a-zA-Z0-9._-]{1,128})$/;
 
 /**
  * Plan B T4.5 (C3): a read answered at the end of a pool session, when the
@@ -202,11 +203,16 @@ export function readOpenProgress(payload) {
   const stage = String(value.stage || "");
   if (!stage) return null;
   const connectorId = typeof value.connector_id === "string" ? value.connector_id.trim() : "";
+  const approvalRequestId = typeof value.approval_request_id === "string"
+    && VIEWER_APPROVAL_ID.test(value.approval_request_id.trim())
+    ? value.approval_request_id.trim()
+    : "";
   return {
     stage,
     resumable: value.resumable === true && RESUME_POLICY.has(stage),
     awaitsPerson: value.awaits_person === true,
     connectorId,
+    approvalRequestId,
     expiresAt: Number.isInteger(value.expires_at) && value.expires_at > 0 ? value.expires_at : 0,
     readyAt: Number.isInteger(value.ready_at) && value.ready_at > 0 ? value.ready_at : 0,
   };
@@ -245,7 +251,7 @@ function approvalMessage(progress) {
   }
   return progress.connectorId
     ? `Approve opening this file in ${progress.connectorId}. It opens on its own once you do.`
-    : "Approve opening this file in your wallet. It opens on its own once you do.";
+    : "Approve opening this file in Inbox or Wallet. It opens on its own once you do.";
 }
 
 /**
@@ -261,12 +267,22 @@ function hasExactKeys(value, keys, optionalKeys = []) {
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
-/** Pacing hint a pool open adds: absent, or a whole number from 1 to 65535. */
-const OPTIONAL_OPEN_KEYS = ["read_ahead_segments"];
+/** Optional metadata Runtime may add to an authorized viewer open reply. */
+const OPTIONAL_OPEN_KEYS = ["read_ahead_segments", "display_title"];
+const MAX_DISPLAY_TITLE_CHARS = 120;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 function hasValidReadAhead(data) {
   if (!Object.hasOwn(data, "read_ahead_segments")) return true;
   const value = data.read_ahead_segments;
   return Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+function hasValidDisplayTitle(data) {
+  if (!Object.hasOwn(data, "display_title")) return true;
+  const value = data.display_title;
+  return typeof value === "string"
+    && value.trim().length > 0
+    && [...value].length <= MAX_DISPLAY_TITLE_CHARS
+    && !CONTROL_CHAR_RE.test(value);
 }
 
 function readSearchParam(locationLike, key) {
@@ -284,6 +300,22 @@ export function readLaunchContext(locationLike) {
     mintId: readSearchParam(locationLike, "mint_id").trim(),
     homeToken: readHashParam(locationLike, "home_token").trim(),
   };
+}
+
+export function buildInboxOpenMessage({ homeToken, approvalRequestId = "" }) {
+  const cleanId = typeof approvalRequestId === "string" ? approvalRequestId.trim() : "";
+  const query = VIEWER_APPROVAL_ID.test(cleanId)
+    ? { notification_id: `wallet-approval-request:${cleanId}` }
+    : {};
+  return { type: "home:open-target", target: "inbox", query, homeToken };
+}
+
+function requestOpenInbox({ windowObject, locationObject, homeToken, approvalRequestId = "" }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage(buildInboxOpenMessage({ homeToken, approvalRequestId }), homeOrigin);
+  }
 }
 
 function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
@@ -323,6 +355,19 @@ function providerError(message, progress, code) {
 function providerRefusalMessage(payload, fallback, progress) {
   const terminal = terminalOpenDetail(progress);
   if (terminal) return terminal;
+  if (progress?.stage === "denied") {
+    // Runtime decides whether access ended. Display only its public
+    // explanations here. Other provider details can contain diagnostics.
+    switch (payload?.detail) {
+      case "This account no longer holds access to this item":
+      case "Open this item in Elacity Player":
+      case "Open this item in Elacity Reader":
+      case "This item belongs to a different account":
+        return payload.detail;
+      default:
+        return "This account cannot open this item.";
+    }
+  }
   if (typeof payload?.message === "string" && payload.message.trim()) {
     return payload.message.trim();
   }
@@ -395,7 +440,7 @@ export function closableSession(data, expectedMintId) {
  * read around.
  */
 export function parseViewerOpenData(data, expectedMintId) {
-  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
+  if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data) || !hasValidDisplayTitle(data)) {
     throw new Error(FILE_UNAVAILABLE);
   }
   const mintId = String(data.mint_id || "");
@@ -457,6 +502,7 @@ export function parseViewerOpenData(data, expectedMintId) {
     chunkCount,
     chunkBytes,
     expiresAt,
+    ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
 
@@ -520,6 +566,25 @@ export function chunkByteLength(session, index) {
   return Math.min(session.chunkBytes, session.plaintextBytes - start);
 }
 
+/**
+ * Formats the visual page/chapter counter and its full accessible status.
+ * Keeps full wording for short page counts and EPUB chapters, and uses the
+ * compact counter (`888 / 990`) once page counts reach two or more digits so
+ * narrow toolbars stay on-screen without shrinking 44px phone hit targets.
+ */
+export function formatPosition(pager, index) {
+  const unit = pager.unit || "Page";
+  const current = index + 1;
+  const total = pager.count;
+  const label = `${unit} ${current} of ${total}`;
+  const compact = unit === "Page" && total >= 10;
+  return {
+    text: compact ? `${current} / ${total}` : label,
+    label,
+    compact,
+  };
+}
+
 function responseFallback(op) {
   if (op === "open_viewer") return FILE_UNAVAILABLE;
   if (op === "read_viewer") return PART_UNAVAILABLE;
@@ -545,11 +610,33 @@ export function createReaderController({
   const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
+  const formatBadge = documentObject.getElementById("reader-format");
   const controls = documentObject.getElementById("reader-controls");
+  const readerActions = documentObject.getElementById("reader-actions");
   const previousButton = documentObject.getElementById("reader-previous");
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
+  const viewTools = documentObject.getElementById("reader-view-tools");
+  const zoomOutButton = documentObject.getElementById("reader-zoom-out");
+  const zoomInButton = documentObject.getElementById("reader-zoom-in");
+  const zoomValueLabel = documentObject.getElementById("reader-zoom-value");
+  const fullscreenButton = documentObject.getElementById("reader-fullscreen");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const homeOrigin = (() => {
+    const raw = readSearchParam(locationObject, "home_origin").trim();
+    if (!/^https?:\/\//.test(raw)) return "";
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const rawTitle = (
+    readSearchParam(locationObject, "title") ||
+    readSearchParam(locationObject, "name") ||
+    ""
+  ).trim().slice(0, 120);
+  let activeZoom = 1;
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -567,7 +654,20 @@ export function createReaderController({
   // inheriting a count from the stage before it.
   let resumeTimer = null;
   let resumeStage = "";
+  let announcedApproval = "";
+
+  // Only a presentation hint. Runtime still decides whether this viewer may open.
+  function announceApproval(progress) {
+    const requestId = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? progress.approvalRequestId : "";
+    if (!homeToken || !windowObject.parent || windowObject.parent === windowObject.top ||
+        requestId === announcedApproval) return;
+    announcedApproval = requestId;
+    windowObject.parent.postMessage({ type: "viewer:approval-pending", requestId, expiresAt: progress.expiresAt }, "*");
+  }
+
   let attempts = 0;
+  let rightsApprovalWakeQueued = false;
   let disposed = false;
   let retryButton = null;
   // Plan B T4.5: lets a reopen waiting on the Wallet go when the page does.
@@ -585,8 +685,51 @@ export function createReaderController({
     } catch {}
     view = null;
     pager = null;
+    activeZoom = 1;
     controls.hidden = true;
+    if (viewTools) viewTools.hidden = true;
+    if (readerActions) readerActions.hidden = true;
+    if (formatBadge) formatBadge.hidden = true;
+    if (zoomValueLabel) zoomValueLabel.textContent = "100%";
   }
+
+  function formatLabelForContentType(contentType) {
+    const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+    const map = {
+      "application/pdf": "PDF",
+      "text/csv": "CSV",
+      "application/json": "JSON",
+      "text/markdown": "MD",
+      "text/plain": "TXT",
+      "image/png": "PNG",
+      "image/jpeg": "JPEG",
+      "image/webp": "WEBP",
+      "image/gif": "GIF",
+      "image/bmp": "BMP",
+      "image/avif": "AVIF",
+      "application/epub+zip": "EPUB",
+      "application/vnd.comicbook+zip": "CBZ",
+      "application/x-cbz": "CBZ",
+    };
+    return map[type] || "";
+  }
+
+  function applyZoom(delta) {
+    if (!view || typeof view.setZoom !== "function") return;
+    activeZoom = view.setZoom(activeZoom + delta);
+    if (zoomValueLabel) zoomValueLabel.textContent = `${Math.round(activeZoom * 100)}%`;
+  }
+
+  zoomOutButton?.addEventListener("click", () => applyZoom(-0.25));
+  zoomInButton?.addEventListener("click", () => applyZoom(0.25));
+  fullscreenButton?.addEventListener("click", () => {
+    const target = documentObject.querySelector?.(".reader-shell") || stage;
+    if (documentObject.fullscreenElement) {
+      void documentObject.exitFullscreen?.().catch?.(() => {});
+    } else {
+      void target?.requestFullscreen?.().catch?.(() => {});
+    }
+  });
 
   /** Stops the waiting. Called wherever the reader stops caring about it. */
   function cancelResume() {
@@ -644,7 +787,17 @@ export function createReaderController({
   }
 
   function paintPosition() {
-    position.textContent = `${pager.unit} ${index + 1} of ${pager.count}`;
+    const display = formatPosition(pager, index);
+    position.textContent = display.text;
+    position.setAttribute?.("aria-label", display.label);
+    position.title = display.label;
+    const stepUnit = String(pager.unit || "Page").toLowerCase();
+    const previousLabel = `Previous ${stepUnit}`;
+    const nextLabel = `Next ${stepUnit}`;
+    previousButton.setAttribute?.("aria-label", previousLabel);
+    previousButton.title = previousLabel;
+    nextButton.setAttribute?.("aria-label", nextLabel);
+    nextButton.title = nextLabel;
     previousButton.disabled = index === 0;
     nextButton.disabled = index + 1 >= pager.count;
   }
@@ -660,10 +813,12 @@ export function createReaderController({
     nextButton.disabled = true;
     try {
       await pager.show(target);
+      if (disposed || closed || failed) return;
       index = target;
       paintPosition();
       setStatus("");
     } catch (error) {
+      if (disposed || closed || error?.name === "RenderingCancelledException") return;
       await fail(messageOf(error, PART_UNAVAILABLE));
     } finally {
       moving = false;
@@ -744,12 +899,21 @@ export function createReaderController({
     session = null;
     attempts = 0;
     resumeStage = "";
+    rightsApprovalWakeQueued = false;
     retryButton = null;
     try {
       await attemptOpen();
     } finally {
       restartInFlight = false;
     }
+  }
+
+  // A trusted Wallet event can arrive while Runtime is answering an open.
+  // Consume it once, only for the approval stage that was in flight.
+  function resumeDelay(stage, intervalMs) {
+    const immediate = stage === "rights_approval" && rightsApprovalWakeQueued;
+    rightsApprovalWakeQueued = false;
+    return immediate ? 0 : intervalMs;
   }
 
   /**
@@ -773,13 +937,25 @@ export function createReaderController({
     // Runtime says when the wallet request lapses. Stopping with it means the
     // reader stops asking at the moment there is nothing left to answer.
     if (progress.expiresAt && nowSeconds() >= progress.expiresAt) return false;
+    announceApproval(progress);
+    const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+      ? {
+          label: "Open Inbox",
+          run: () => requestOpenInbox({
+            windowObject,
+            locationObject,
+            homeToken,
+            approvalRequestId: progress.approvalRequestId,
+          }),
+        }
+      : null;
     setStatus(waitingMessage(progress, nowSeconds()));
-    showEmpty(waitingMessage(progress, nowSeconds()));
+    showEmpty(waitingMessage(progress, nowSeconds()), approvalAction);
     cancelResume();
     resumeTimer = setTimeoutImpl(() => {
       resumeTimer = null;
       void attemptOpen();
-    }, policy.intervalMs);
+    }, resumeDelay(progress.stage, policy.intervalMs));
     return true;
   }
 
@@ -861,6 +1037,7 @@ export function createReaderController({
         cancelResume();
         resumeStage = "";
         attempts = 0;
+        rightsApprovalWakeQueued = false;
         const next = parseViewerOpenData(reply, mintId);
         session = next;
         if (!sameShape(next, stale)) throw new Error(FILE_UNAVAILABLE);
@@ -878,13 +1055,27 @@ export function createReaderController({
         if (tries > policy.maxAttempts || (progress.expiresAt && nowSeconds() >= progress.expiresAt)) {
           throw renewalFailure(error);
         }
+        announceApproval(progress);
         resumeStage = progress.stage;
         attempts = tries;
         const waiting = waitingMessage(progress, nowSeconds());
         setStatus(waiting);
         // Mid-read renewal: keep an active rendered document on the stage.
-        if (!view) showEmpty(waiting);
-        await waitBeforeReopen(policy.intervalMs);
+        if (!view) {
+          const approvalAction = progress.stage === "rights_approval" && progress.awaitsPerson && !progress.connectorId
+            ? {
+                label: "Open Inbox",
+                run: () => requestOpenInbox({
+                  windowObject,
+                  locationObject,
+                  homeToken,
+                  approvalRequestId: progress.approvalRequestId,
+                }),
+              }
+            : null;
+          showEmpty(waiting, approvalAction);
+        }
+        await waitBeforeReopen(resumeDelay(progress.stage, policy.intervalMs));
       }
     }
   }
@@ -1049,11 +1240,19 @@ export function createReaderController({
       cancelResume();
       resumeStage = "";
       attempts = 0;
+      rightsApprovalWakeQueued = false;
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
-      kindLabel.textContent = describeKind(kind);
+      const displayTitle = session.displayTitle || rawTitle || describeKind(kind);
+      kindLabel.textContent = displayTitle;
+      kindLabel.title = displayTitle;
       setStatus("Downloading your file...");
       showEmpty("Downloading your file...");
+      const badge = formatLabelForContentType(session.contentType);
+      if (formatBadge) {
+        formatBadge.textContent = badge;
+        formatBadge.hidden = !badge;
+      }
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({
@@ -1062,7 +1261,18 @@ export function createReaderController({
         contentType: session.contentType,
         urlObject,
         setStatus: (message) => setStatus(message),
+        onError: (error) => {
+          if (!disposed && !closed && !failed) {
+            void fail(messageOf(error, PART_UNAVAILABLE));
+          }
+        },
       });
+      if (viewTools) {
+        const canZoom = typeof view?.setZoom === "function";
+        viewTools.hidden = !canZoom;
+        activeZoom = 1;
+        if (zoomValueLabel) zoomValueLabel.textContent = "100%";
+      }
       if (view.pager) {
         pager = view.pager;
         index = 0;
@@ -1072,6 +1282,9 @@ export function createReaderController({
         controls.dir = pager.rightToLeft ? "rtl" : "ltr";
         await pager.show(0);
         paintPosition();
+      }
+      if (readerActions) {
+        readerActions.hidden = (!viewTools || viewTools.hidden) && controls.hidden;
       }
       setStatus("");
     } catch (error) {
@@ -1098,14 +1311,78 @@ export function createReaderController({
    * place the timer, the renderer's resources and the session are released
    * together.
    */
+  function isTrustedHomeRuntimeMessage(event) {
+    const parentWindow = windowObject?.parent;
+    const topWindow = windowObject?.top;
+    const openerWindow = windowObject?.opener;
+    const hasHomeOrigin = Boolean(homeOrigin);
+    if (topWindow && event?.source === topWindow && hasHomeOrigin && event?.origin === homeOrigin) {
+      return true;
+    }
+    if (
+      parentWindow &&
+      parentWindow !== windowObject &&
+      event?.source === parentWindow &&
+      (event?.origin === "null" || (hasHomeOrigin && event?.origin === homeOrigin))
+    ) {
+      return true;
+    }
+    if (
+      openerWindow &&
+      event?.source === openerWindow &&
+      hasHomeOrigin &&
+      event?.origin === homeOrigin
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function onHomeRuntimeMessage(event) {
+    if (disposed || failed || !isTrustedHomeRuntimeMessage(event)) {
+      return;
+    }
+    const message = event.data;
+    if (
+      message?.type !== "elastos:runtime-events" ||
+      message?.schema !== "elastos.home.runtime-events/v1" ||
+      !Array.isArray(message.events)
+    ) {
+      return;
+    }
+    const relevant = message.events.some(
+      (entry) =>
+        entry?.kind === "wallet.approvals.changed" ||
+        entry?.kind === "wallet.requests.changed" ||
+        entry?.kind === "wallet.accounts.changed",
+    );
+    if (!relevant || resumeStage !== "rights_approval") {
+      return;
+    }
+    if (resumeTimer === null) {
+      rightsApprovalWakeQueued = true;
+      return;
+    }
+    cancelResume();
+    rightsApprovalWakeQueued = false;
+    if (reopenWake) {
+      wakeReopen();
+    } else {
+      void attemptOpen();
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    windowObject.removeEventListener?.("message", onHomeRuntimeMessage);
     cancelResume();
     wakeReopen();
     releaseView();
     void closeViewer({ keepalive: true, quiet: true });
   }
+
+  windowObject.addEventListener?.("message", onHomeRuntimeMessage);
 
   previousButton.addEventListener("click", () => {
     void goTo(index - 1);

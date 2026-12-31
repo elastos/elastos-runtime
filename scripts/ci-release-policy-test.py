@@ -361,6 +361,8 @@ CASES = [
 SAVING_REFS = {"refs/heads/develop", "refs/heads/main"}
 CACHE_SAVING_REF = "refs/heads/develop"
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
+PR_CACHE_KEY = RUST_CACHE_KEY.replace("hashFiles(", "needs.source-gate.outputs.rust-base || hashFiles(")
+LINUX_CACHE_KEY = PR_CACHE_KEY.replace("needs.", "runner.arch == 'X64' && needs.")
 # rustsec/rustsec release cargo-audit/v0.22.2, x86_64-unknown-linux-musl archive.
 AUDIT_ARCHIVE_SHA256 = "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
 # A restored non-Rust input and the step that checks it against its pinned hash.
@@ -630,7 +632,7 @@ def validate_cache_writers(source):
 
 
 def validate_rust_cache_keys(source):
-    """A Rust cache restores only under the same lockfiles and toolchain, even by prefix."""
+    """Bind reads to a complete lock set and keep every writer on its own inputs."""
     workflow_jobs = jobs(source)
     caches = [(job, step) for job in workflow_jobs for step in steps(job, workflow_jobs)
               if "Swatinem/rust-cache@" in step]
@@ -640,7 +642,12 @@ def validate_rust_cache_keys(source):
     for job, step in caches:
         # rust-cache's fallback restore key is prefix-key, job/shared-key, OS and the rustc
         # environment hash; its lockfile hash covers only the named workspace.
-        if not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
+        key = RUST_CACHE_KEY
+        if job in ("source-home-linux", "source-home-linux-arm64"):
+            key = LINUX_CACHE_KEY
+        elif job in UNIT_CACHE_JOBS | {"source-home-macos"}:
+            key = PR_CACHE_KEY
+        if not field(step, "prefix-key").endswith(key):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
         if re.search(r"(?m)^\s+(?:add-rust-environment-hash-key|add-job-id-key|key):", step):
             raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
@@ -735,8 +742,15 @@ def validate_dependency_audit(source):
     job_steps = steps("cargo-audit", workflow_jobs)
     install, = [step for step in job_steps if step.startswith("name: install checksummed cargo-audit\n")]
     audit, = [step for step in job_steps if step.startswith("name: audit every Cargo.lock\n")]
+    policy, = [step for step in job_steps if step.startswith("name: enforce audit exception pins and review deadlines\n")]
     if job_steps.index(install) >= job_steps.index(audit):
         raise AssertionError("cargo-audit is installed before the audit")
+    if job_steps.index(audit) >= job_steps.index(policy):
+        raise AssertionError("audit exception policy runs after the advisory database fetch")
+    if field(policy, "working-directory") != "elastos" or "../scripts/check-cargo-audit-policy.py" not in policy:
+        raise AssertionError("cargo-audit enforces version pins and review deadlines via check-cargo-audit-policy.py")
+    if '--db "$RUNNER_TEMP/advisory-db"' not in policy:
+        raise AssertionError("audit exception policy reuses the fresh advisory database")
     digest = '| sha256sum -c -'
     if not (f"{AUDIT_ARCHIVE_SHA256}  " in install and digest in install
             and install.index(digest) < install.index("tar -xzf") < install.index("GITHUB_PATH")):
@@ -1154,7 +1168,10 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
         self.assertNotRegex(source_gate, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
-        self.assertIn("run: ./scripts/test-source-gate.sh release", source_gate)
+        invocations = [step for step in steps("source-gate") if "run: ./scripts/test-source-gate.sh" in step]
+        self.assertEqual(len(invocations), 1)
+        self.assertEqual(field(invocations[0], "run"), "./scripts/test-source-gate.sh")
+        self.assertNotRegex(invocations[0], r"(?m)^\s*(if|continue-on-error):")
         self.assertNotIn("python3 scripts/install-bootstrap-test.py", SOURCE_GATE)
         self.assertEqual(SOURCE_GATE.count("python3 scripts/release-platform-input-test.py"), 1)
         nested = (WORKFLOW.parents[2] / "scripts/release-platform-input-test.py").read_text()
@@ -1277,6 +1294,38 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertFalse(target.exists() or target.is_symlink())
                         self.assertFalse(build_dir.exists() or build_dir.is_symlink())
 
+    def test_wsl_ubuntu_image_pin_and_macos_signing_workflow(self):
+        pin = json.loads((WORKFLOW.parents[2] / "scripts/wsl-ubuntu-image.json").read_text())
+        self.assertEqual(pin["schema"], "elastos.wsl-ubuntu-image/v1")
+        self.assertEqual(pin["runtime_platform"], "x86_64-linux")
+        self.assertEqual(pin["distribution"], "ubuntu-22.04-amd64")
+        self.assertTrue(pin["url"].startswith("https://"))
+        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
+
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release = jobs(source)
+        environment = field(release["mac"], "environment")
+        self.assertEqual(evaluate(environment, {"inputs.build_only": True}), "macos-build-only")
+        self.assertEqual(evaluate(environment, {"inputs.build_only": False}), "macos-signing")
+        self.assertEqual(source.count("macos-signing"), 1)
+        mac_steps = steps("mac", release)
+        configure, = [s for s in mac_steps if s.startswith("name: configure macOS Developer ID signing\n")]
+        build_idx = next(i for i, s in enumerate(mac_steps)
+                         if s.startswith("name: build N, then N+1 with N's support, each in fresh Cargo directories\n"))
+        parity_idx = next(i for i, s in enumerate(mac_steps)
+                          if s.startswith("name: check native versions, source and support parity\n"))
+        cleanup, = [s for s in mac_steps if s.startswith("name: remove temporary macOS signing keychain\n")]
+        self.assertLess(mac_steps.index(configure), build_idx)
+        self.assertGreater(mac_steps.index(cleanup), parity_idx)
+        self.assertEqual(field(cleanup, "if"), "always() && env.ELASTOS_MACOS_SIGN_KEYCHAIN != ''")
+        self.assertEqual(field(configure, "if"), "${{ !inputs.build_only }}")
+        for suffix in ("P12_BASE64", "P12_PASSWORD", "IDENTITY"):
+            ref = "secrets.APPLE_DEVELOPER_ID_" + suffix
+            self.assertIn(ref, configure)
+            self.assertEqual(source.count(ref), 1, ref)
+        self.assertIn("ELASTOS_MACOS_SIGN_REQUIRED=1", configure)
+        self.assertIn("/usr/bin/codesign --verify --strict --verbose=2", mac_steps[parity_idx])
+
     def test_release_policy_rejects_compiler_cache_profile_changes_and_target_reuse(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
         toolchain = "      - uses: dtolnay/rust-toolchain@"
@@ -1387,15 +1436,15 @@ class ReleasePolicyTests(unittest.TestCase):
         """
         # Maps (job, prefix-key) -> (expected cache-targets, expected cache-directories, non-sccache baseline MiB)
         expected_rust_cache_writers = {
-            ("lint", "${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
-            ("test-elastos", "${{ runner.os }}-elastos-test-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
-            ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("lint", "${{ runner.os }}-elastos-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-elastos", "${{ runner.os }}-elastos-test-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("test-capsules-rust", "${{ runner.os }}-capsules-bd" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("custody-harness-smoke", "${{ runner.os }}-custody-smoke-bd" + RUST_CACHE_KEY): (None, "target-build", 140 + 750),
-            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+            ("source-home-linux", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + LINUX_CACHE_KEY):
                 ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
-            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
+            ("source-home-linux-arm64", "${{ matrix.os }}-${{ runner.arch }}-source-home-registry-v3" + LINUX_CACHE_KEY):
                 ("false", "${{ runner.arch == 'X64' && env.SCCACHE_DIR || '' }}", 140),
-            ("source-home-macos", "${{ runner.os }}-source-home-registry" + RUST_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
+            ("source-home-macos", "${{ runner.os }}-source-home-registry" + PR_CACHE_KEY): ("false", "${{ env.SCCACHE_DIR }}", 140),
             ("update-hop-linux", "ubuntu-24.04-${{ runner.arch }}-source-home-registry-v3" + RUST_CACHE_KEY):
                 ("false", "${{ env.SCCACHE_DIR }}", 0),
         }
@@ -2002,7 +2051,8 @@ class ReleasePolicyTests(unittest.TestCase):
                 ("| sha256sum -c -", "| cat", "pinned digest"),
                 (' || failed=1', '', "every tracked Cargo.lock"),
                 ('exit "$failed"', 'exit 0', "result ignores Cargo.lock"),
-                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked")):
+                ('audit --db "$db" --file', 'audit --db "$db" --no-fetch --file', "online yanked"),
+                ('python3 ../scripts/check-cargo-audit-policy.py --db "$RUNNER_TEMP/advisory-db"', 'true', "check-cargo-audit-policy.py")):
             with self.subTest(new=new):
                 self.assertIn(old, SOURCE)
                 with self.assertRaisesRegex(AssertionError, message):
@@ -2251,10 +2301,92 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_cache_writers(changed)
 
+    def test_rust_pr_cache_uses_only_the_verified_develop_parent(self):
+        gate = JOBS["source-gate"]
+        self.assertEqual(field(gate, "rust-base"), "${{ steps.rust-base.outputs.digest }}")
+        checkout, = [s for s in steps("source-gate") if "actions/checkout@" in s]
+        self.assertEqual(field(checkout, "fetch-depth"), "${{ github.event_name == 'pull_request' && 2 || 1 }}")
+        base, = [s for s in steps("source-gate") if "id: rust-base" in s]
+        self.assertEqual(field(base, "continue-on-error"), "true")
+        self.assertEqual(field(base, "BASE_SHA"), "${{ github.event.pull_request.base.sha }}")
+        for event, branch, same_repo, expected in (
+            ("pull_request", "develop", True, True),
+            ("pull_request", "develop", False, False),
+            ("pull_request", "main", True, False),
+            ("push", "develop", True, False),
+            ("merge_group", "develop", True, False),
+            ("workflow_dispatch", "develop", True, False),
+        ):
+            with self.subTest(event=event, branch=branch, same_repo=same_repo):
+                self.assertEqual(evaluate(field(base, "if"), {
+                    "github.event_name": event, "github.base_ref": branch,
+                    "github.event.pull_request.head.repo.full_name": "local" if same_repo else "fork",
+                    "github.repository": "local",
+                }), expected)
+        code = textwrap.dedent(base.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+            def commit(name):
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+
+            def output(sha):
+                path = root / ".git/result"
+                path.write_text("")
+                subprocess.run([sys.executable, "-c", code], cwd=root, check=True,
+                               env=dict(os.environ, BASE_SHA=sha, GITHUB_OUTPUT=str(path)))
+                return path.read_text().strip()
+
+            git("init", "-q")
+            files = {"a b/Cargo.lock": "one", "a b-more/Cargo.lock": "other",
+                     "elastos/Cargo.lock": "two", "rust-toolchain.toml": "tool"}
+            for name, value in files.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(value)
+            parent = commit("base")
+            (root / "a b/Cargo.lock").write_text("changed")
+            head = commit("dependency change")
+            expected = hashlib.sha256(b"".join(hashlib.sha256(v.encode()).digest() for v in files.values()))
+            self.assertEqual(output(parent), "digest=" + expected.hexdigest())
+            self.assertEqual(output(head), "")
+            (root / "rust-toolchain.toml").write_text("other")
+            commit("changed compiler")
+            self.assertEqual(output(head), "")
+
+    def test_only_read_only_compiler_jobs_can_use_the_pr_base(self):
+        for job in RUST_CACHE_JOBS:
+            cache, = [s for s in steps(job) if "Swatinem/rust-cache@" in s]
+            key = field(cache, "prefix-key")
+            if job in {"custody-harness-smoke", "update-hop-linux"}:
+                self.assertNotIn("rust-base", key)
+                continue
+            self.assertIn("needs.source-gate.outputs.rust-base", key, job)
+            self.assertIn("source-gate", field(JOBS[job], "needs"), job)
+            self.assertEqual(field(cache, "cache-targets"), "false", job)
+            # Keep the existing archive path list. A different list changes
+            # the GitHub cache version even when the key is identical.
+            if job in UNIT_CACHE_JOBS:
+                self.assertEqual(field(cache, "cache-bin"), "false", job)
+            else:
+                self.assertNotIn("cache-bin:", cache)
+            tail = key[key.rindex("${{"):].replace(
+                "hashFiles('**/Cargo.lock', 'rust-toolchain.toml')", "'current'")
+            for base in ("", "base"):
+                result = evaluate(tail, {"needs.source-gate.outputs.rust-base": base,
+                                         "runner.arch": "ARM64" if job.endswith("arm64") else "X64"})
+                expected = "base" if base and job in SCCACHE_SAVED_JOBS else "current"
+                self.assertEqual(result, expected, job)
+
     def test_rust_cache_keys_bind_every_lockfile_and_the_toolchain(self):
         validate_rust_cache_keys(SOURCE)
         mutations = {
-            "a prefix drops the lockfiles": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY,
+            "a prefix drops the lockfiles": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + PR_CACHE_KEY,
                                                            "prefix-key: ${{ runner.os }}-capsules-bd", 1),
             "a prefix hashes one lockfile": SOURCE.replace("hashFiles('**/Cargo.lock', 'rust-toolchain.toml')",
                                                            "hashFiles('elastos/Cargo.lock', 'rust-toolchain.toml')", 1),
@@ -2920,7 +3052,7 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None):
+                finite=None, cleanup=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
         child.poll.return_value = None
@@ -2955,13 +3087,33 @@ class InstalledJourneyTests(unittest.TestCase):
                 mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
                     "capacity_bytes": 100 * 1024 ** 3, "available_bytes": available},
                     "process_rows": lambda: {},
-                    "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {}, "after": {}},
-                    "start_holder": self.holder, "FiniteRuntime": self.finite}):
+                    "cleanup_runtime": cleanup or (lambda *_, **__: {"status": "passed", "before": {}, "after": {}}),
+                    "start_holder": self.holder, "FiniteRuntime": self.finite, "run_home_browser": node}):
             try:
-                journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
+                with journey["message_termination"]():
+                    journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
             finally:
                 self.gateway, self.node, self.stop = gateway, node, stop
         return child
+
+    def test_cancellation_during_cleanup_stops_both_homes_and_records_the_result(self):
+        stopped = []
+        def cleanup(child, data, **kwargs):
+            if not stopped:
+                signal.raise_signal(signal.SIGTERM)
+            stopped.append(child.pid)
+            return {"status": "passed", "before": {}, "after": {}}
+
+        with tempfile.TemporaryDirectory() as temp:
+            home, data, evidence, _ = self.fixture(Path(temp), "linux")
+            previous = signal.getsignal(signal.SIGTERM)
+            with self.assertRaisesRegex(BaseException, "received SIGTERM"):
+                self.execute(home, data, evidence, carrier=True, cleanup=cleanup)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+            self.assertEqual(stopped, [12345, 23456])
+            receipt = json.loads((evidence / "installed-journeys.json").read_text())
+            self.assertEqual(receipt["process_cleanup"]["holder"]["status"], "passed")
+            self.assertEqual(receipt["results"]["process_cleanup"], "passed")
 
     def test_stale_ui_receipt_is_refused_before_fixture_or_runtime_start(self):
         for kind in ("receipt", "dangling_link"):
@@ -3159,7 +3311,7 @@ class InstalledJourneyTests(unittest.TestCase):
                         mock.patch("urllib.request.urlopen", return_value=response), \
                         mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
                             "capacity_bytes": 100 * 1024 ** 3, "available_bytes": 20 * 1024 ** 3},
-                            "process_rows": lambda: {},
+                            "process_rows": lambda: {}, "run_home_browser": node_journey,
                             "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {"llama_server": 1 if appeared == "engine_process" else 0}, "after": {"llama_server": 0}}}):
                     if appeared:
                         with self.assertRaises((AssertionError, RuntimeError, subprocess.CalledProcessError)):
@@ -3278,7 +3430,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
         workflow = steps("source-home-linux")
         prepare, = [step for step in workflow if step.startswith("name: prepare signed SmolLM2 fixture\n")]
         home, = [step for step in workflow if step.startswith("name: installed Marketplace Get and Assistant reply\n")]
-        repair, = [step for step in workflow if "run: scripts/ci-installed-journeys.sh model-repair\n" in step]
+        repair, = [step for step in workflow if "run: python3 scripts/ci-installed-journeys.py --linux-x64\n" in step]
         summary, = [step for step in workflow if step.startswith("name: summarize installed model journey\n")]
         browser, = [step for step in workflow if step.startswith("name: prepare installed Home browser\n")]
         self.assertIn("npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine", browser)
@@ -3289,6 +3441,8 @@ class ModelRepairJourneyTests(unittest.TestCase):
         self.assertEqual(field(after_browser, "node-version"), "'26'")
         self.assertEqual(field(prepare, "CI_MODEL_REPAIR_JOURNEY"), "${{ matrix.os == 'ubuntu-24.04' }}")
         self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04'")
+        cleanup = runpy.run_path(str(WORKFLOW.parents[2]/"scripts/ci-installed-journeys.py"))["JOURNEY_CLEANUP"]
+        self.assertGreater(int(field(repair, "timeout-minutes")) * 60, (40 + 30 + 30) * 60 + cleanup)
         self.assertEqual(field(repair, "CI_MODEL_REPAIR_JOURNEY"), "'true'")
         self.assertEqual(field(repair, "CI_SOURCE_HOME"), field(prepare, "CI_SOURCE_HOME"))
         self.assertEqual(field(summary, "CI_SOURCE_HOME"), field(repair, "CI_SOURCE_HOME"))
@@ -3297,8 +3451,10 @@ class ModelRepairJourneyTests(unittest.TestCase):
         for step in (prepare, repair, summary):
             self.assertNotIn("continue-on-error:", step)
         self.assertLess(workflow.index(browser), workflow.index(prepare))
+        self.assertEqual(field(home, "if"), "matrix.os == 'ubuntu-22.04-arm'")
+        self.assertEqual(field(home, "run"), "scripts/ci-installed-journeys.sh home")
         self.assertLess(workflow.index(prepare), workflow.index(home))
-        self.assertLess(workflow.index(home), workflow.index(repair))
+        self.assertLess(workflow.index(prepare), workflow.index(repair))
         self.assertLess(workflow.index(repair), workflow.index(summary))
         shell = (WORKFLOW.parents[2] / "scripts/ci-installed-journeys.sh").read_text()
         self.assertIn('CI_MODEL_REPAIR_JOURNEY:-false', shell)
@@ -3582,6 +3738,67 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 with mock.patch.dict(self.globals, {"select": selector}), \
                         self.assertRaisesRegex(RuntimeError, "exit is unavailable"):
                     self.journey["pidfd_exited"](45)
+
+    def test_confined_decrypt_provider_identity_requires_sandbox_and_runtime_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / "data"
+            bin_dir = data / "bin"
+            bin_dir.mkdir(parents=True)
+            decrypt = bin_dir / "protected-content-decrypt-provider"
+            decrypt.write_bytes(b"fixture decrypt provider")
+            model_provider = bin_dir / "model-provider"
+            model_provider.write_bytes(b"fixture model provider")
+            expected = decrypt.resolve(strict=True)
+            expected_stat = expected.stat()
+            proc = root / "proc"
+
+            def write_proc(parent=100, uid=1001, no_new_privs="1", seccomp="2", argv0=str(expected)):
+                directory = self.proc_process(proc, pid=105, ticks=91, parent=parent, executable=None)
+                (directory / "status").write_text(
+                    f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+                    f"NoNewPrivs:\t{no_new_privs}\n"
+                    f"Seccomp:\t{seccomp}\n"
+                )
+                (directory / "cmdline").write_bytes((argv0 + "\0").encode())
+
+            with mock.patch.object(os, "getuid", return_value=1001):
+                write_proc()
+                identity = self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                self.assertEqual(identity["executable"], str(expected))
+                self.assertEqual(identity["device"], expected_stat.st_dev)
+                self.assertEqual(identity["inode"], expected_stat.st_ino)
+                self.assertEqual(identity["parent"], 100)
+                self.assertEqual(identity["start_ticks"], 91)
+
+                write_proc(parent=200)
+                secondary = self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                self.assertEqual(secondary["parent"], 200)
+                self.assertEqual(secondary["executable"], str(expected))
+                write_proc(parent=999)
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, {100, 200}, proc)
+                )
+
+                for label, overrides in (
+                    ("no_new_privs_0", {"no_new_privs": "0"}),
+                    ("seccomp_0", {"seccomp": "0"}),
+                    ("wrong_parent", {"parent": 999}),
+                    ("wrong_uid", {"uid": 1002}),
+                    ("model_provider", {"argv0": str(model_provider.resolve(strict=True))}),
+                    ("shell", {"argv0": "/bin/sh"}),
+                ):
+                    with self.subTest(case=label):
+                        write_proc(**overrides)
+                        self.assertIsNone(
+                            self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                        )
+
+                decrypt.unlink()
+                write_proc()
+                self.assertIsNone(
+                    self.journey["confined_decrypt_provider_identity"](105, data, 100, proc)
+                )
 
     def test_finite_preflight_requires_global_v2_visibility_and_explicit_platform(self):
         for fault in (None, "platform", "hidden_root", "subtree_type", "root_max", "root_current", "v1",
@@ -5074,10 +5291,14 @@ class InstalledModelTimingTests(unittest.TestCase):
                     self.assertNotIn("carrier_get", summary)
 
     def test_only_the_linux_x86_job_gets_the_reply_package_from_a_holder(self):
+        x64, = [step for step in steps("source-home-linux") if "run: python3 scripts/ci-installed-journeys.py --linux-x64\n" in step]
+        self.assertEqual(field(x64, "if"), "matrix.os == 'ubuntu-24.04'")
+        self.assertEqual(field(x64, "CI_CARRIER_GET"), "'true'")
+        self.assertEqual(field(x64, "CI_FINITE_MEMORY"), "'true'")
         for job in ("source-home-linux", "source-home-macos"):
             for name in ("installed Marketplace Get and Assistant reply", "summarize installed model journey"):
                 step, = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
-                if job == "source-home-linux":
+                if job == "source-home-linux" and name == "summarize installed model journey":
                     self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04' }}")
                     self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04' }}")
                 else:

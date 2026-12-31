@@ -16,6 +16,7 @@ pub enum PublicWebViewerError {
     /// Prepare named an item this Home holds no listing for. Still a 404,
     /// with a stable code and a short hint; it names nothing beyond that.
     NotListedHere,
+    PoolUnresolved,
     /// Prepare named this Home's own item while the network is still
     /// finalizing its mint. A 409 with when it should be ready.
     PendingFinality {
@@ -37,6 +38,7 @@ impl fmt::Display for PublicWebViewerError {
             Self::Unauthorized => formatter.write_str("authentication required"),
             Self::Forbidden | Self::AccessEnded => formatter.write_str("access denied"),
             Self::NotFound | Self::NotListedHere => formatter.write_str("not found"),
+            Self::PoolUnresolved => formatter.write_str("hosting pool unavailable"),
             Self::PendingFinality { minutes, .. } => write!(
                 formatter,
                 "still finalizing on the network, ready in about {minutes} minute{}",
@@ -80,7 +82,7 @@ impl PublicWebViewerError {
         }
     }
 
-    pub(super) fn response(&self) -> Response {
+    pub(in crate::api) fn response(&self) -> Response {
         let (status, message) = match self {
             Self::InvalidConfig(_) | Self::BadRequest(_) => {
                 (StatusCode::BAD_REQUEST, self.to_string())
@@ -88,6 +90,7 @@ impl PublicWebViewerError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
             Self::Forbidden | Self::AccessEnded => (StatusCode::FORBIDDEN, self.to_string()),
             Self::NotFound | Self::NotListedHere => (StatusCode::NOT_FOUND, self.to_string()),
+            Self::PoolUnresolved => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             Self::PendingFinality { .. } => (StatusCode::CONFLICT, self.to_string()),
             Self::TooManyRequests(_) | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
@@ -105,6 +108,9 @@ impl PublicWebViewerError {
                 "hint": "This Home does not list this item yet. Its owner can add it in \
                          Marketplace with Add listing, using the item's listing link.",
             }),
+            Self::PoolUnresolved => {
+                json!({"error": message,"code":"pool_unresolved","hint":"Try again in one minute."})
+            }
             Self::AccessEnded => json!({ "error": message, "code": "access_ended" }),
             Self::PendingFinality { ready_at, .. } => json!({
                 "error": message,
@@ -117,6 +123,7 @@ impl PublicWebViewerError {
         let retry_after = match self {
             Self::TooManyRequests(seconds) => Some((*seconds).max(1)),
             Self::Capacity => Some(1),
+            Self::PoolUnresolved => Some(60),
             _ => None,
         };
         if let Some(seconds) = retry_after {

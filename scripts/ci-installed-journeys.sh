@@ -37,21 +37,26 @@ PY
         fi
         ;;
     model-repair)
-        python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
+        exec python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
         ;;
     two-home-messages)
         if [[ "${CI_TWO_HOME_NETWORK_MATRIX:-false}" == true ]]; then
             bash scripts/ci-two-home-namespace-preflight.sh
-            scripts/test-behaviour.sh inputs
+            if [[ "${2:-}" != --prepared ]]; then
+                scripts/test-behaviour.sh inputs
+                [[ "${2:-}" != --prepare-only ]] || exit 0
+            fi
             inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
             export NODE_PATH="$inputs/browser/node_modules"
             export BROWSER_OPERATOR_PLAYWRIGHT_CORE="$inputs/core/node_modules/playwright-core"
-            python3 scripts/ci-installed-journeys.py --two-home-matrix --evidence-dir "$EVIDENCE/two-home-messages"
+            exec python3 scripts/ci-installed-journeys.py --two-home-matrix --evidence-dir "$EVIDENCE/two-home-messages"
         else
             python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/two-home-messages" --two-home-messages
         fi
         ;;
     home)
+        # Stay with the current child until its signal handler stops its Home.
+        trap 'exit 143' TERM
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/engine-absent-home" --home-only
         if [[ "${CI_FINITE_MEMORY:-false}" == true ]]; then
             python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/memory-refusal-home" --finite-memory 1

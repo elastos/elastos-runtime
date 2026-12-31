@@ -254,6 +254,19 @@ function stlBytes() {
   return bytes;
 }
 
+/** A real CSV table with >50 data rows, quoted commas, and a searchable entry. */
+function csvBytes() {
+  const lines = ["Title,Location,Notes"];
+  for (let i = 1; i <= 75; i += 1) {
+    if (i === 62) {
+      lines.push('"Dawn chorus","Forest, north","Recorded ""early"""');
+    } else {
+      lines.push(`Track ${i},"Studio, room ${i}",Sample row ${i}`);
+    }
+  }
+  return Buffer.from(`${lines.join("\r\n")}\r\n`, "utf8");
+}
+
 const FIXTURES = new Map([
   [
     "11".repeat(32),
@@ -290,6 +303,14 @@ const FIXTURES = new Map([
   [
     "88".repeat(32),
     { label: "book right to left", contentType: "application/epub+zip", bytes: bookBytes({ direction: "rtl" }) },
+  ],
+  [
+    "aa".repeat(32),
+    { label: "table", contentType: "text/csv", bytes: csvBytes() },
+  ],
+  [
+    "bb".repeat(32),
+    { label: "long document", contentType: "application/pdf", bytes: pdfBytes(990) },
   ],
 ]);
 
@@ -369,11 +390,17 @@ function startServer() {
         const path = join(browserRoot, relative);
         assert(path === join(browserRoot, "index.html") || path.startsWith(`${browserRoot}/`), "unsafe asset path", { path });
         const body = await readFile(path);
-        response.writeHead(200, {
+        const headers = {
           ...ASSET_HEADERS,
           "content-length": body.length,
           "content-type": CONTENT_TYPES[extname(path)] || "application/octet-stream",
-        });
+        };
+        if (relative === "index.html") {
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          headers["content-security-policy"] =
+            `default-src ${origin}; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM=' ${origin}; style-src ${origin}; img-src ${origin} data: blob:; connect-src ${origin}; worker-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+        }
+        response.writeHead(200, headers);
         response.end(body);
         return;
       }
@@ -466,6 +493,140 @@ async function readerFrame(page) {
     await page.waitForTimeout(50);
   }
   throw new Error("the reader frame never appeared");
+}
+
+async function assertToolbarLayout(page, frame, widths, expected) {
+  const original = page.viewportSize() || { width: 1280, height: 720 };
+  try {
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 700 });
+      await frame.waitForFunction((expectedWidth) => window.innerWidth === expectedWidth, width);
+      const metrics = await frame.evaluate(() => {
+        const viewportWidth = window.innerWidth;
+        const actions = document.getElementById("reader-actions");
+        const controls = document.getElementById("reader-controls");
+        const viewTools = document.getElementById("reader-view-tools");
+        const pos = document.getElementById("reader-position");
+        const prev = document.getElementById("reader-previous");
+        const next = document.getElementById("reader-next");
+        const range = document.createRange();
+        range.selectNodeContents(pos);
+        const textRect = range.getBoundingClientRect();
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            id: el.id,
+            left: +r.left.toFixed(2),
+            right: +r.right.toFixed(2),
+            top: +r.top.toFixed(2),
+            bottom: +r.bottom.toFixed(2),
+            width: +r.width.toFixed(2),
+            height: +r.height.toFixed(2),
+          };
+        };
+        const visibleButtons = Array.from(actions.querySelectorAll("button")).filter(
+          (btn) => !btn.hidden && !btn.closest("[hidden]"),
+        );
+        const visibleItems = [
+          ...visibleButtons,
+          pos,
+          ...(viewTools && !viewTools.hidden ? [document.getElementById("reader-zoom-value")] : []),
+        ].filter(Boolean);
+        return {
+          viewportWidth,
+          actionsHidden: actions.hidden,
+          controlsHidden: controls.hidden,
+          controlsDir: controls.getAttribute("dir") || "ltr",
+          text: pos.textContent,
+          ariaLabel: pos.getAttribute("aria-label"),
+          title: pos.title,
+          role: pos.getAttribute("role"),
+          ariaLive: pos.getAttribute("aria-live"),
+          previousLabel: prev.getAttribute("aria-label"),
+          nextLabel: next.getAttribute("aria-label"),
+          posScrollWidth: pos.scrollWidth,
+          posClientWidth: pos.clientWidth,
+          posRect: box(pos),
+          prevRect: box(prev),
+          nextRect: box(next),
+          textRect: {
+            left: +textRect.left.toFixed(2),
+            right: +textRect.right.toFixed(2),
+            width: +textRect.width.toFixed(2),
+          },
+          buttons: visibleButtons.map(box),
+          items: visibleItems.map(box).sort((a, b) => a.left - b.left),
+        };
+      });
+      const tag = `${expected.name} @${width}px`;
+      assert(metrics.viewportWidth === width, `${tag}: measured frame width must match requested width`, {
+        expectedWidth: width,
+        metrics,
+      });
+      assert(!metrics.actionsHidden && !metrics.controlsHidden, `${tag}: toolbar and pager must be visible`, metrics);
+      assert(metrics.text === expected.text, `${tag}: visual counter mismatch`, { expected: expected.text, metrics });
+      assert(
+        metrics.ariaLabel === expected.accessibleLabel && metrics.title === expected.accessibleLabel,
+        `${tag}: full accessible status must be preserved`,
+        { expected: expected.accessibleLabel, metrics },
+      );
+      assert(
+        metrics.role === "status" && metrics.ariaLive === "polite",
+        `${tag}: position counter must expose a polite status role`,
+        metrics,
+      );
+      assert(
+        metrics.previousLabel === expected.previousLabel && metrics.nextLabel === expected.nextLabel,
+        `${tag}: step button semantics must match the document unit`,
+        { expected, metrics },
+      );
+      assert(
+        metrics.textRect.width > 0 && metrics.posScrollWidth <= metrics.posClientWidth + 0.5,
+        `${tag}: position text must not overflow its container`,
+        metrics,
+      );
+      if (metrics.controlsDir === "rtl") {
+        assert(
+          metrics.nextRect.right <= metrics.textRect.left + 0.5 &&
+            metrics.textRect.right <= metrics.prevRect.left + 0.5,
+          `${tag}: position text must not collide with step buttons (RTL)`,
+          metrics,
+        );
+      } else {
+        assert(
+          metrics.prevRect.right <= metrics.textRect.left + 0.5 &&
+            metrics.textRect.right <= metrics.nextRect.left + 0.5,
+          `${tag}: position text must not collide with Previous/Next`,
+          metrics,
+        );
+      }
+      const minTarget = width <= 720 ? 44 : 40;
+      for (const button of metrics.buttons) {
+        assert(
+          button.width >= minTarget && button.height >= minTarget,
+          `${tag}: ${button.id} must keep ${minTarget}px touch target`,
+          { button, metrics },
+        );
+      }
+      for (const item of metrics.items) {
+        assert(
+          item.left >= -0.5 && item.right <= metrics.viewportWidth + 0.5,
+          `${tag}: ${item.id} must stay inside viewport [0, ${metrics.viewportWidth}]`,
+          { item, metrics },
+        );
+      }
+      for (let i = 1; i < metrics.items.length; i += 1) {
+        assert(
+          metrics.items[i - 1].right <= metrics.items[i].left + 0.5,
+          `${tag}: toolbar items must not overlap (${metrics.items[i - 1].id} vs ${metrics.items[i].id})`,
+          metrics.items,
+        );
+      }
+    }
+  } finally {
+    await page.setViewportSize(original);
+    await frame.waitForFunction((expectedWidth) => window.innerWidth === expectedWidth, original.width);
+  }
 }
 
 async function openCase(page, mintId, port) {
@@ -586,15 +747,36 @@ async function run() {
     let frame = await openCase(page, "11".repeat(32), port);
     let state = await frame.evaluate(() => ({
       kind: document.getElementById("reader-kind").textContent,
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      toolsHidden: document.getElementById("reader-view-tools").hidden,
+      zoomValue: document.getElementById("reader-zoom-value").textContent,
+      fullscreenDisabled: document.getElementById("reader-fullscreen").disabled,
+      fullscreenVisible: !document.getElementById("reader-fullscreen").hidden,
       status: document.getElementById("reader-status").textContent,
       controlsHidden: document.getElementById("reader-controls").hidden,
       source: document.querySelector(".image-sheet")?.getAttribute("src") || "",
       width: document.querySelector(".image-sheet")?.naturalWidth || 0,
+      renderedWidth: document.querySelector(".image-sheet")?.getBoundingClientRect().width || 0,
     }));
     assert(state.kind === "Picture", "a picture must be named a picture", state);
+    assert(!state.formatHidden && state.format === "PNG", "a PNG picture must show its PNG format badge", state);
+    assert(!state.toolsHidden && state.zoomValue === "100%", "a picture must expose zoom controls at 100%", state);
+    assert(state.fullscreenVisible && !state.fullscreenDisabled, "a picture must expose an enabled Fullscreen control", state);
     assert(state.source.startsWith("blob:"), "a picture must be drawn from a source this page minted", state);
     assert(state.width === 24, "the picture the reader drew must be the picture that was sent", state);
     assert(state.controlsHidden, "a picture has no pages to step through", state);
+    await frame.click("#reader-zoom-in");
+    const zoomedPic = await frame.evaluate(() => ({
+      zoomValue: document.getElementById("reader-zoom-value").textContent,
+      renderedWidth: document.querySelector(".image-sheet")?.getBoundingClientRect().width || 0,
+    }));
+    assert(zoomedPic.zoomValue === "125%", "clicking zoom in must show 125% for a picture", zoomedPic);
+    assert(
+      zoomedPic.renderedWidth > state.renderedWidth,
+      "zooming in a picture must increase its rendered width",
+      { before: state.renderedWidth, after: zoomedPic.renderedWidth },
+    );
 
     // --- words over more than one part ------------------------------------
     frame = await openCase(page, "22".repeat(32), port);
@@ -626,9 +808,13 @@ async function run() {
     frame = await openCase(page, "33".repeat(32), port);
     state = await frame.evaluate(() => ({
       kind: document.getElementById("reader-kind").textContent,
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      toolsHidden: document.getElementById("reader-view-tools").hidden,
       position: document.getElementById("reader-position").textContent,
       width: document.querySelector(".page-sheet")?.width || 0,
       height: document.querySelector(".page-sheet")?.height || 0,
+      renderedWidth: document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0,
       previousDisabled: document.getElementById("reader-previous").disabled,
       nextDisabled: document.getElementById("reader-next").disabled,
       drawn: (() => {
@@ -643,10 +829,36 @@ async function run() {
       })(),
     }));
     assert(state.kind === "Document", "a document must be named a document", state);
+    assert(!state.formatHidden && state.format === "PDF", "a PDF document must show its PDF format badge", state);
+    assert(!state.toolsHidden, "a PDF document must expose zoom controls", state);
     assert(state.position === "Page 1 of 2", "a two-page document opens on its first page", state);
     assert(state.width > 0 && state.height > 0, "a document page must be drawn at a real size", state);
     assert(state.drawn > 0, "a document page must actually have something drawn on it", state);
     assert(state.previousDisabled && !state.nextDisabled, "the first page steps forward only", state);
+    await assertToolbarLayout(page, frame, [320, 390, 1040], {
+      name: "normal 2-page PDF page 1",
+      text: "Page 1 of 2",
+      accessibleLabel: "Page 1 of 2",
+      previousLabel: "Previous page",
+      nextLabel: "Next page",
+    });
+    await frame.click("#reader-zoom-in");
+    await frame.waitForFunction(() => document.getElementById("reader-zoom-value")?.textContent === "125%");
+    const pdfZoomIn = await frame.evaluate(() => document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0);
+    assert(
+      pdfZoomIn > state.renderedWidth,
+      "zooming in a PDF must increase its rendered width",
+      { before: state.renderedWidth, after: pdfZoomIn },
+    );
+    await frame.click("#reader-zoom-out");
+    await frame.click("#reader-zoom-out");
+    await frame.waitForFunction(() => document.getElementById("reader-zoom-value")?.textContent === "75%");
+    const pdfZoomOut = await frame.evaluate(() => document.querySelector(".page-sheet")?.getBoundingClientRect().width || 0);
+    assert(
+      pdfZoomOut < state.renderedWidth,
+      "zooming out a PDF to 75% must decrease its rendered width",
+      { before: state.renderedWidth, after: pdfZoomOut },
+    );
     await frame.click("#reader-next");
     await frame.waitForFunction(
       () => document.getElementById("reader-position").textContent === "Page 2 of 2",
@@ -657,6 +869,116 @@ async function run() {
       nextDisabled: document.getElementById("reader-next").disabled,
     }));
     assert(!state.previousDisabled && state.nextDisabled, "the last page steps back only", state);
+    await frame.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
+    });
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "Page 1 of 2",
+    );
+    await frame.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    });
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "Page 2 of 2",
+    );
+
+    // --- a long 990-page PDF, narrow phone and desktop layout --------------
+    frame = await openCase(page, "bb".repeat(32), port);
+    await assertToolbarLayout(page, frame, [320, 390, 1040], {
+      name: "long 990-page PDF page 1",
+      text: "1 / 990",
+      accessibleLabel: "Page 1 of 990",
+      previousLabel: "Previous page",
+      nextLabel: "Next page",
+    });
+    await frame.click("#reader-zoom-in");
+    await frame.waitForFunction(() => document.getElementById("reader-zoom-value")?.textContent === "125%");
+    await frame.click("#reader-next");
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "2 / 990",
+    );
+    await assertToolbarLayout(page, frame, [320, 390, 1040], {
+      name: "long 990-page PDF page 2 at 125% zoom",
+      text: "2 / 990",
+      accessibleLabel: "Page 2 of 990",
+      previousLabel: "Previous page",
+      nextLabel: "Next page",
+    });
+    await frame.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    });
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "3 / 990",
+    );
+    await frame.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
+    });
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "2 / 990",
+    );
+
+    // Check a representative 3-digit counter (`888 / 990`) in the live 990-page
+    // toolbar using the reader's own `formatPosition`, then restore page 2.
+    const savedPosition = await frame.evaluate(async () => {
+      const moduleUrl = document.querySelector('script[type="module"]').src;
+      const { formatPosition } = await import(moduleUrl);
+      const pos = document.getElementById("reader-position");
+      const previous = {
+        text: pos.textContent,
+        ariaLabel: pos.getAttribute("aria-label"),
+        title: pos.title,
+      };
+      const display = formatPosition({ unit: "Page", count: 990 }, 887);
+      pos.textContent = display.text;
+      pos.setAttribute("aria-label", display.label);
+      pos.title = display.label;
+      return previous;
+    });
+    await assertToolbarLayout(page, frame, [320, 390, 1040], {
+      name: "long 990-page PDF page 888",
+      text: "888 / 990",
+      accessibleLabel: "Page 888 of 990",
+      previousLabel: "Previous page",
+      nextLabel: "Next page",
+    });
+    await frame.evaluate((previous) => {
+      const pos = document.getElementById("reader-position");
+      pos.textContent = previous.text;
+      pos.setAttribute("aria-label", previous.ariaLabel);
+      pos.title = previous.title;
+    }, savedPosition);
+
+    // --- a CSV table with pagination and search ---------------------------
+    frame = await openCase(page, "aa".repeat(32), port);
+    state = await frame.evaluate(() => ({
+      format: document.getElementById("reader-format").textContent,
+      formatHidden: document.getElementById("reader-format").hidden,
+      headers: Array.from(document.querySelectorAll(".csv-table thead th")).map((th) => th.textContent),
+      rowCount: document.querySelectorAll(".csv-table tbody tr").length,
+      summary: document.querySelector(".csv-summary")?.textContent || "",
+      pageStatus: document.querySelector(".csv-page-status")?.textContent || "",
+      nextDisabled: document.querySelector(".csv-pager button:last-of-type")?.disabled ?? true,
+    }));
+    assert(!state.formatHidden && state.format === "CSV", "a CSV file must show its CSV format badge", state);
+    assert(state.headers.join(",") === "Title,Location,Notes", "CSV headers must match the first row", state);
+    assert(state.rowCount === 50, "CSV page 1 must render 50 paginated rows", state);
+    assert(state.summary.includes("75 rows"), "CSV summary must report total row count", state);
+    assert(state.pageStatus === "Page 1 of 2" && !state.nextDisabled, "CSV pager must enable Next on page 1 of 2", state);
+    await frame.fill(".csv-search", "Dawn chorus");
+    const csvFiltered = await frame.evaluate(() => ({
+      rowCount: document.querySelectorAll(".csv-table tbody tr").length,
+      cells: Array.from(document.querySelectorAll(".csv-table tbody tr td")).map((td) => td.textContent),
+      summary: document.querySelector(".csv-summary")?.textContent || "",
+    }));
+    assert(csvFiltered.rowCount === 1, "CSV search must filter across all pages down to Dawn chorus", csvFiltered);
+    assert(
+      csvFiltered.cells[0] === "Dawn chorus" &&
+        csvFiltered.cells[1] === "Forest, north" &&
+        csvFiltered.cells[2] === 'Recorded "early"',
+      "CSV quoted commas and escaped quotes must round-trip cleanly",
+      csvFiltered,
+    );
+    assert(csvFiltered.summary.includes("1 match"), "CSV summary must show match count after search", csvFiltered);
 
     // --- a comic, in reading order ----------------------------------------
     frame = await openCase(page, "44".repeat(32), port);
@@ -702,6 +1024,13 @@ async function run() {
       bookCalls,
     );
     assert(state.controlsDirection === "ltr", "a left-to-right book steps left to right", state);
+    await assertToolbarLayout(page, frame, [320, 390, 1040], {
+      name: "EPUB book chapter 1",
+      text: "Chapter 1 of 3",
+      accessibleLabel: "Chapter 1 of 3",
+      previousLabel: "Previous chapter",
+      nextLabel: "Next chapter",
+    });
 
     let audit = await frame.evaluate(CHAPTER_AUDIT);
     auditChapter(audit, "chapter one");

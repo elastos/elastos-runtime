@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { uint256Decimal } from "./listing.js";
 import { catalogCardControl } from "./market-card.js";
+import { isSubscribedShop, shopActionMarkup, shopFromAnswer } from "./shop-card.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
+const PAGE_HTML = readFileSync(here("../index.html"), "utf8");
 
 function pageFunction(name) {
   let start = PAGE_JS.indexOf(`function ${name}(`);
@@ -23,39 +24,6 @@ function pageFunction(name) {
   }
   throw new Error(`unbalanced ${name}`);
 }
-
-test("loadShopAccess settles unavailable or omitted channels to unknown instead of Checking…", async () => {
-  const SHOP_ACCESS_STATES = ["administrator", "subscribed", "none", "unknown"];
-  const state = { shopAccess: new Map() };
-  let fetchResult;
-  const fetchWithTimeout = async () => fetchResult;
-  const loadShopAccess = new Function(
-    "state",
-    "SHOP_ACCESS_STATES",
-    "homeToken",
-    "fetchWithTimeout",
-    `${pageFunction("loadShopAccess")}\nreturn loadShopAccess;`,
-  )(state, SHOP_ACCESS_STATES, "tok", fetchWithTimeout);
-
-  fetchResult = {
-    ok: true,
-    json: async () => ({ unavailable: true, channels: [] }),
-  };
-  await loadShopAccess(["0xaaa", "0xbbb"]);
-  assert.equal(state.shopAccess.get("0xaaa"), "unknown");
-  assert.equal(state.shopAccess.get("0xbbb"), "unknown");
-
-  fetchResult = {
-    ok: true,
-    json: async () => ({
-      unavailable: false,
-      channels: [{ channel: "0xaaa", state: "subscribed" }],
-    }),
-  };
-  await loadShopAccess(["0xaaa", "0xbbb"]);
-  assert.equal(state.shopAccess.get("0xaaa"), "subscribed");
-  assert.equal(state.shopAccess.get("0xbbb"), "unknown");
-});
 
 test("fetchWithTimeout aborts stalled reads so refresh controls recover cleanly", async () => {
   const stalledFetch = (_url, init) =>
@@ -83,6 +51,9 @@ test("syncMediaChrome hides Explore link bar and toolbar on both Shops and My li
         toggle(name, force) {
           if (force) classes.add(name);
           else classes.delete(name);
+        },
+        remove(name) {
+          classes.delete(name);
         },
         contains(name) {
           return classes.has(name);
@@ -115,7 +86,7 @@ test("syncMediaChrome hides Explore link bar and toolbar on both Shops and My li
 });
 
 test("Free no-sale listings (quantity=0x0, price=0x0) render Free / Channel access instead of Sold out", () => {
-  const isSoldOut = new Function("uint256Decimal", `${pageFunction("isSoldOut")}\nreturn isSoldOut;`)(uint256Decimal);
+  const isSoldOut = new Function(`${pageFunction("isChannelAccess")}\n${pageFunction("isSoldOut")}\nreturn isSoldOut;`)();
   assert.equal(isSoldOut({ quantity: "0x0", price: "0x0" }), false);
   assert.equal(isSoldOut({ quantity: "0x0", price: "0x1" }), true);
   assert.equal(isSoldOut({ quantity: "0x1", price: "0x1" }), false);
@@ -125,87 +96,18 @@ test("Free no-sale listings (quantity=0x0, price=0x0) render Free / Channel acce
     "escapeHtml",
     "formatMoney",
     "escapeAttr",
-    `${pageFunction("priceBlock")}\nreturn priceBlock;`,
+    `${pageFunction("isChannelAccess")}\n${pageFunction("priceBlock")}\nreturn priceBlock;`,
   )(() => "Owned", String, () => ({ value: "Ξ0", unit: "", title: "0 ETH" }), String);
   assert.match(priceBlock({ catalogOnly: false, quantity: "0x0", price: "0x0", accessState: "available" }, "default"), />Free</);
   assert.match(priceBlock({ catalogOnly: true, quantity: "0x0", price: "0x0", accessState: "available" }, "default"), />Free</);
   assert.doesNotMatch(priceBlock({ catalogOnly: true, quantity: "1", price: "0", accessState: "available" }, "default"), />Free</);
 
-  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x2", accessState: "available", price: "0x0", quantity: "0x0" };
-  const checkingHtml = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess: "" });
-  assert.match(checkingHtml, />Checking…</);
-  assert.doesNotMatch(checkingHtml, /data-access-key=/);
-
-  for (const channelAccess of ["none", "unknown"]) {
-    const html = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(html, />Channel access</);
-    assert.doesNotMatch(html, /data-action="buy-media"/);
-    assert.doesNotMatch(html, /data-action="buy-listing"/);
-  }
-
-  for (const channelAccess of ["subscribed", "administrator"]) {
-    const localHeld = catalogCardControl(listing, { key: "k", mint: "m".repeat(64), freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(localHeld, /data-action="open-media"/);
-    assert.match(localHeld, />Open</);
-
-    const catalogHeldWithItem = catalogCardControl(listing, { key: "k", mint: "", hasItem: true, freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(catalogHeldWithItem, /data-action="open-market-item"/);
-    assert.match(catalogHeldWithItem, />Open</);
-
-    const catalogHeldWithoutItem = catalogCardControl(listing, { key: "k", mint: "", hasItem: false, freeNoSale: true, access: "unavailable", channelAccess });
-    assert.match(catalogHeldWithoutItem, />Channel access</);
-    assert.doesNotMatch(catalogHeldWithoutItem, /data-action="open-market-item"/);
-    assert.doesNotMatch(catalogHeldWithoutItem, /data-access-key=/);
-  }
-
-  const pendingFree = catalogCardControl(listing, { key: "k", mint: "", freeNoSale: true, finalityPending: true, access: "unavailable", channelAccess: "none" });
-  assert.match(pendingFree, />Channel access</);
-  assert.doesNotMatch(pendingFree, /data-finality-key=/);
-  assert.doesNotMatch(pendingFree, /data-access-key=/);
-});
-
-test("readCatalogOnce skips finalityWatch for recent Free no-sale items and estimates Paid items only", async () => {
-  const estimates = [];
-  const ledger = "0x" + "ab".repeat(20);
-  const state = { catalog: [], catalogNeedsApproval: false, catalogReady: false, catalogReadAt: 0 };
-  const readCatalogOnce = new Function(
-    "state",
-    "fetchWithTimeout",
-    "homeToken",
-    "estimatedReadyAt",
-    "finalityWatch",
-    "catalogLedgerKey",
-    "ensureFreeChannelAccess",
-    "catalogMimeType",
-    "cidOrEmpty",
-    "ACCESS_STATES",
-    "uint256Decimal",
-    `${pageFunction("catalogItemFromAnswer")}\n${pageFunction("readCatalogOnce")}\nreturn readCatalogOnce;`,
-  )(
-    state,
-    async () => ({
-      ok: true,
-      json: async () => ({
-        finalityLagSecs: 60,
-        items: [
-          { ledger, tokenId: "0x1", displayName: "Free Primer", quantity: 0, price: "0", accessState: "available", publishedAt: 1800000000 },
-          { ledger, tokenId: "0x2", displayName: "Paid Guide", quantity: 1, price: "100", accessState: "available", publishedAt: 1800000000 },
-        ],
-      }),
-    }),
-    "token",
-    (publishedAt) => publishedAt + 60,
-    { estimate: (key, readyAt) => estimates.push({ key, readyAt }) },
-    (item) => `${item.ledger}|${item.tokenId}`,
-    () => {},
-    () => "application/pdf",
-    (v) => v || "",
-    ["available", "purchased", "creator"],
-    uint256Decimal,
-  );
-  const ok = await readCatalogOnce(() => true);
-  assert.equal(ok, true);
-  assert.deepEqual(estimates, [{ key: `${ledger}|0x2`, readyAt: 1800000060 }]);
+  // #781: a free item follows its cardAction like every card: Buy or Open.
+  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x2", price: "0x0", quantity: "0x0" };
+  const buy = catalogCardControl(listing, { action: "buy" });
+  assert.match(buy, /data-action="buy-listing"[^>]*>Buy</);
+  assert.doesNotMatch(buy, /channel-access|>Get<|Checking…|data-access-key=|data-finality-key=/);
+  assert.match(catalogCardControl(listing, { action: "open" }), /data-action="open-catalog-item"[^>]*>Open</);
 });
 
 test("loadMediaData aborts timed-out list_runtime_custody fetches cleanly", async () => {
@@ -240,7 +142,7 @@ test("loadMediaData aborts timed-out list_runtime_custody fetches cleanly", asyn
     "publicError",
     "providerFailure",
     "parseRuntimeCustodyListings",
-    `${pageFunction("fetchWithTimeout")}\n${pageFunction("postObjectProvider")}\n${pageFunction("loadMediaData")}\nreturn loadMediaData;`,
+    `let mediaReadSeq = 0;\n${pageFunction("fetchWithTimeout")}\n${pageFunction("postObjectProvider")}\n${pageFunction("loadMediaData")}\nreturn loadMediaData;`,
   )(
     state,
     fetch,
@@ -258,4 +160,242 @@ test("loadMediaData aborts timed-out list_runtime_custody fetches cleanly", asyn
   assert.equal(state.mediaRejected, 0);
   assert.equal(state.mediaLoading, false);
   assert.equal(state.mediaLoadError, "Couldn’t load your items.");
+});
+
+test("My Library shortcut requires Home authorization, protected content, and a launchable installed library capsule", () => {
+  assert.match(PAGE_HTML, /id="media-library-shortcut"[\s\S]*?hidden[^>]*>[\s\S]*?My Library/);
+  assert.match(PAGE_HTML, /id="media-view-library"[^>]*hidden[^>]*>My Library</);
+  assert.match(PAGE_HTML, /id="media-subscriptions-shortcut"[\s\S]*?hidden[^>]*>[\s\S]*?Subscriptions/);
+  assert.match(PAGE_HTML, /id="media-view-subscriptions"[^>]*data-media-view="subscriptions"/);
+
+  const makeHarness = ({
+    protectedContent = true,
+    appLoading = false,
+    appLoadError = null,
+    apps = [{ id: "library", installed: true, launchable: true, launchTarget: "library" }],
+    homeToken = "tok-home-123",
+    homeParentOrigin = "http://127.0.0.1:8080",
+    inIframe = true,
+  } = {}) => {
+    const posted = [];
+    const topWindow = {
+      postMessage(msg, origin) {
+        posted.push({ msg, origin });
+      },
+    };
+    const win = inIframe ? { top: topWindow } : {};
+    if (!inIframe) win.top = win;
+    const state = { protectedContent, appLoading, appLoadError, apps };
+    const api = new Function(
+      "state",
+      "homeToken",
+      "homeParentOrigin",
+      "window",
+      "LIBRARY_CAPSULE_ID",
+      "showToast",
+      "closeMediaPopovers",
+      `${pageFunction("canLaunchHomeTarget")}\n${pageFunction("canOpenLibrary")}\n${pageFunction("openApp")}\n${pageFunction("openLibrary")}\nreturn { canLaunchHomeTarget, canOpenLibrary, openLibrary };`,
+    )(state, homeToken, homeParentOrigin, win, "library", () => {}, () => {});
+    return { ...api, posted };
+  };
+
+  const ready = makeHarness();
+  assert.equal(ready.canOpenLibrary(), true);
+  ready.openLibrary();
+  assert.equal(ready.posted.length, 1);
+  assert.deepEqual(ready.posted[0], {
+    msg: { type: "home:open-target", target: "library", homeToken: "tok-home-123" },
+    origin: "http://127.0.0.1:8080",
+  });
+
+  const deniedCases = [
+    ["protectedContent disabled", { protectedContent: false }],
+    ["catalog still loading", { appLoading: true }],
+    ["catalog load failed", { appLoadError: "Couldn’t load apps." }],
+    ["library capsule absent", { apps: [] }],
+    ["library not installed", { apps: [{ id: "library", installed: false, launchable: true, launchTarget: "library" }] }],
+    ["library not launchable", { apps: [{ id: "library", installed: true, launchable: false, launchTarget: "library" }] }],
+    ["library missing launchTarget", { apps: [{ id: "library", installed: true, launchable: true, launchTarget: "" }] }],
+    ["signed out / empty homeToken", { homeToken: "" }],
+    ["whitespace homeToken", { homeToken: "   " }],
+    ["missing homeParentOrigin", { homeParentOrigin: "" }],
+    ["standalone window (not in Home)", { inIframe: false }],
+  ];
+  for (const [label, opts] of deniedCases) {
+    const denied = makeHarness(opts);
+    assert.equal(denied.canOpenLibrary(), false, `canOpenLibrary must be false when ${label}`);
+    denied.openLibrary();
+    assert.equal(denied.posted.length, 0, `openLibrary must not post when ${label}`);
+  }
+});
+
+test("Channels subscribed filter reuses shop.state === subscribed and preserves search, grants, empty and detail back states", () => {
+  const subscribedShop = shopFromAnswer({
+    address: "0x1234567890abcdef1234567890abcdef12345678",
+    name: "Studio Signals",
+    description: "Weekly dispatches",
+    categories: ["audio"],
+    itemsCount: 3,
+    state: "subscribed",
+    plans: [],
+  });
+  const ownedShop = shopFromAnswer({
+    address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
+    name: "My Own Channel",
+    description: "Owned by creator",
+    categories: ["video"],
+    itemsCount: 2,
+    state: "owned",
+    plans: [],
+  });
+  const unsubscribedShop = shopFromAnswer({
+    address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+    name: "Open Signals",
+    description: "Public channel",
+    categories: ["audio"],
+    itemsCount: 5,
+    state: "none",
+    plans: [],
+  });
+
+  const makeShopsHarness = (overrides = {}) => {
+    const state = {
+      destination: "media",
+      mediaTab: "shops",
+      shops: [subscribedShop, ownedShop, unsubscribedShop],
+      shopsFilter: "all",
+      shopsNeedsApproval: false,
+      shopsUnavailable: false,
+      shopsAwaitingApproval: false,
+      selectedShop: "",
+      search: "",
+      catalog: [],
+      mediaListings: [],
+      ...overrides,
+    };
+    const els = {
+      storeSections: { innerHTML: "" },
+      storeTitle: { textContent: "" },
+      searchInput: { value: state.search },
+    };
+    const api = new Function(
+      "state",
+      "els",
+      "isSubscribedShop",
+      "shopActionMarkup",
+      "formatMoney",
+      "icons",
+      "emptyState",
+      "escapeHtml",
+      "escapeAttr",
+      "abbreviateAddress",
+      "titleCase",
+      "bindAppActions",
+      "requestListingMetadata",
+      "itemKey",
+      "sortExploreListings",
+      "renderMediaCard",
+      "mediaViewLabel",
+      "syncMediaTabSelection",
+      `${pageFunction("filteredShops")}\n${pageFunction("renderShopsFilterBar")}\n${pageFunction("channelItemsFor")}\n${pageFunction("channelCategoryLabel")}\n${pageFunction("shopIconHtml")}\n${pageFunction("renderShopRow")}\n${pageFunction("renderChannelDetail")}\n${pageFunction("renderShopsSections")}\n${pageFunction("refreshSummary")}\nconst renderSections = () => renderShopsSections();\n${pageFunction("applyShopsFilter")}\nreturn { filteredShops, renderShopsSections, refreshSummary, applyShopsFilter };`,
+    )(
+      state,
+      els,
+      isSubscribedShop,
+      shopActionMarkup,
+      () => null,
+      { package: "<svg/>", media: "<svg/>" },
+      (title, body) => `<div class="empty-state"><h3>${title}</h3><p>${body}</p></div>`,
+      (v) => String(v || ""),
+      (v) => String(v || ""),
+      (addr) => `${addr.slice(0, 6)}…${addr.slice(-4)}`,
+      (v) => String(v || ""),
+      () => {},
+      () => {},
+      (x) => x.mintId || x.catalogId || "",
+      (x) => x,
+      () => "",
+      () => (state.shopsFilter === "subscribed" ? "Subscriptions" : "Channels"),
+      () => {},
+    );
+    return { ...api, state, els };
+  };
+
+  const h = makeShopsHarness();
+  assert.equal(h.filteredShops().length, 3);
+  h.renderShopsSections();
+  assert.doesNotMatch(h.els.storeSections.innerHTML, /data-shops-scope-note/);
+
+  h.state.shopsFilter = "subscribed";
+  assert.deepEqual(
+    h.filteredShops().map((s) => s.address),
+    [subscribedShop.address],
+    "subscribed filter must include only state === subscribed and exclude owned and none",
+  );
+  h.renderShopsSections();
+  assert.match(h.els.storeSections.innerHTML, /data-shops-scope-note[^>]*>Showing subscriptions in this channel list\.</);
+  assert.equal(h.refreshSummary(), "1 subscription in this list.");
+
+  h.state.search = "signals";
+  h.els.searchInput.value = "signals";
+  assert.deepEqual(h.filteredShops().map((s) => s.address), [subscribedShop.address]);
+  h.state.search = "open";
+  h.els.searchInput.value = "open";
+  assert.deepEqual(h.filteredShops(), []);
+  h.renderShopsSections();
+  assert.match(h.els.storeSections.innerHTML, /data-shops-filter="subscribed"[^>]*aria-pressed="true"/);
+  assert.match(h.els.storeSections.innerHTML, /No results/);
+  assert.match(h.els.storeSections.innerHTML, /data-shops-filter="all" data-clear-search="true">Show all channels</);
+
+  // Top All chip keeps the active search query; empty-state Show all channels clears it.
+  h.applyShopsFilter("all");
+  assert.equal(h.state.search, "open");
+  assert.equal(h.els.searchInput.value, "open");
+  assert.deepEqual(h.filteredShops().map((s) => s.address), [unsubscribedShop.address]);
+  h.state.shopsFilter = "subscribed";
+  h.state.search = "nomatch";
+  h.els.searchInput.value = "nomatch";
+  h.applyShopsFilter("all", { clearSearch: true });
+  assert.equal(h.state.search, "");
+  assert.equal(h.els.searchInput.value, "");
+  assert.equal(h.filteredShops().length, 3);
+
+  // Signed-out / no subscriptions in loaded list case
+  const signedOut = makeShopsHarness({
+    shops: [ownedShop, unsubscribedShop],
+    shopsFilter: "subscribed",
+  });
+  signedOut.renderShopsSections();
+  assert.match(signedOut.els.storeSections.innerHTML, /No subscriptions found in this list/);
+  assert.match(signedOut.els.storeSections.innerHTML, /Only channels in this list can appear here\. Check your active wallet or browse all channels\./);
+  assert.match(signedOut.els.storeSections.innerHTML, /data-shops-filter="all" data-clear-search="true">Show all channels</);
+  assert.equal(signedOut.refreshSummary(), "0 subscriptions in this list.");
+
+  // Approval and unavailable gates stay distinct under subscribed filter
+  const unapproved = makeShopsHarness({
+    shops: [],
+    shopsFilter: "subscribed",
+    shopsNeedsApproval: true,
+  });
+  unapproved.renderShopsSections();
+  assert.match(unapproved.els.storeSections.innerHTML, /Channels need your approval/);
+  assert.doesNotMatch(unapproved.els.storeSections.innerHTML, /No subscriptions found in this list/);
+  assert.equal(unapproved.refreshSummary(), "Channels need your approval.");
+
+  const unavailable = makeShopsHarness({
+    shops: [],
+    shopsFilter: "subscribed",
+    shopsUnavailable: true,
+  });
+  unavailable.renderShopsSections();
+  assert.match(unavailable.els.storeSections.innerHTML, /Channel list unavailable/);
+  assert.equal(unavailable.refreshSummary(), "Channel list unavailable.");
+
+  // Channel detail back link reflects active filter
+  h.state.shopsFilter = "subscribed";
+  h.state.search = "";
+  h.state.selectedShop = subscribedShop.address;
+  h.renderShopsSections();
+  assert.match(h.els.storeSections.innerHTML, /data-action="all-channels"[^>]*>&larr; Subscribed channels</);
+  assert.equal(h.refreshSummary(), "1 subscription in this list.");
 });

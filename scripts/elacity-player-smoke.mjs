@@ -431,8 +431,8 @@ test("player opens, reads ordered media parts, and closes once on ended", async 
   await flushMicrotasks();
 
   assert.deepEqual(recordedBuffers, [[1, 2, 3], [4, 5], [6, 7]]);
-  assert.equal(dom.overlay.hidden, true);
-  assert.equal(dom.status.textContent, "Playing");
+  assert.equal(dom.overlay.hidden, false);
+  assert.equal(dom.status.textContent, "Playback ended");
   assert.equal(dom.video.playCalls, 1);
   assert.deepEqual(
     fetchHarness.requests.map(({ op, body }) => ({ op, body })),

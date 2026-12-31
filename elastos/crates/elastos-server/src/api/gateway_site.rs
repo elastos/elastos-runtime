@@ -609,6 +609,11 @@ pub(super) fn sniffed_cid_content_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"%PDF-") {
         return "application/pdf";
     }
+    if bytes.starts_with(b"PK\x03\x04")
+        && bytes.get(30..58) == Some(b"mimetypeapplication/epub+zip")
+    {
+        return "application/epub+zip";
+    }
     // ISO base media: `ftyp` at offset 4, with the brand deciding which.
     if &bytes[4..8] == b"ftyp" {
         return match &bytes[8..11] {

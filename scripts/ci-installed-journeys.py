@@ -245,6 +245,50 @@ def linux_process_identity(pid, proc=Path("/proc"), retained=None):
     return identity
 
 
+def confined_decrypt_provider_identity(pid, data, runtime_pids, proc=Path("/proc")):
+    """Read identity only for a confined decrypt-provider child when /proc/exe is EACCES."""
+    allowed_parents = {runtime_pids} if isinstance(runtime_pids, int) else set(runtime_pids)
+    try:
+        bin_dir = (Path(data) / "bin").resolve(strict=True)
+        expected = (Path(data) / "bin/protected-content-decrypt-provider").resolve(strict=True)
+    except OSError:
+        return None
+    if not expected.is_relative_to(bin_dir):
+        return None
+    directory = proc / str(pid)
+    try:
+        stat = bounded_text(directory / "stat", 4096)
+        status = bounded_text(directory / "status")
+        cmdline = bounded_text(directory / "cmdline", 8192)
+    except (OSError, RuntimeError):
+        return None
+    fields = stat[stat.rfind(")") + 2:].split()
+    uid = next((line.split()[1:] for line in status.splitlines() if line.startswith("Uid:")), [])
+    if len(fields) < 20 or len(uid) != 4 or len(set(uid)) != 1 or int(uid[0]) != os.getuid():
+        return None
+    if int(fields[1]) not in allowed_parents:
+        return None
+    status_fields = {}
+    for line in status.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status_fields[key.strip()] = value.strip()
+    if status_fields.get("NoNewPrivs") != "1" or status_fields.get("Seccomp") != "2":
+        return None
+    argv0 = cmdline.split("\0", 1)[0]
+    if not argv0:
+        return None
+    try:
+        if Path(argv0).resolve(strict=True) != expected:
+            return None
+        metadata = expected.stat()
+    except OSError:
+        return None
+    return {"pid": int(pid), "uid": int(uid[0]), "start_ticks": int(fields[19]),
+            "parent": int(fields[1]), "group": int(fields[2]), "state": fields[0],
+            "executable": str(expected), "device": metadata.st_dev, "inode": metadata.st_ino}
+
+
 def same_birth(left, right):
     return all(left.get(key) == right.get(key) for key in ("pid", "uid", "start_ticks"))
 
@@ -423,7 +467,7 @@ class FiniteRuntime:
 
     def command(self, *args):
         result = subprocess.run(["sudo", "-n", *args], check=True, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40, start_new_session=True)
         if len(result.stdout) > 65536:
             raise RuntimeError("finite journey service observation exceeds its bound")
         return result.stdout
@@ -494,6 +538,55 @@ class FiniteRuntime:
 
     def poll(self):
         return 1 if self.error or self.pid in self.fds and pidfd_exited(self.fds[self.pid]) else None
+
+    def _runtime_pids(self):
+        pids = {self.pid}
+        try:
+            runtime_exe = str((self.data / "bin/elastos").resolve(strict=True))
+        except OSError:
+            return pids
+        uid = os.getuid()
+        for known_pid, row in self.known.items():
+            if row.get("executable") == runtime_exe and row.get("uid") == uid:
+                pids.add(known_pid)
+        return pids
+
+    def _read_process_identity(self, pid, retained=None):
+        try:
+            return linux_process_identity(pid, retained=retained)
+        except PermissionError:
+            if pid in (self.pid, int(self.binding["MainPID"])):
+                raise
+            runtime_pids = self._runtime_pids()
+            ppid = None
+            try:
+                stat = bounded_text(Path("/proc") / str(pid) / "stat", 4096)
+                fields = stat[stat.rfind(")") + 2:].split()
+                if len(fields) >= 20:
+                    ppid = int(fields[1])
+            except (OSError, RuntimeError, ValueError, IndexError):
+                ppid = None
+            if ppid is not None and ppid not in runtime_pids:
+                try:
+                    runtime_exe = str((self.data / "bin/elastos").resolve(strict=True))
+                    parent_id = linux_process_identity(ppid)
+                    if parent_id.get("uid") == os.getuid() and parent_id.get("executable") == runtime_exe:
+                        runtime_pids.add(ppid)
+                except (OSError, RuntimeError, ValueError, IndexError):
+                    pass
+            confined = confined_decrypt_provider_identity(pid, self.data, runtime_pids)
+            if confined is not None:
+                return confined
+            if ppid in runtime_pids:
+                time.sleep(0.05)
+                try:
+                    return linux_process_identity(pid, retained=retained)
+                except PermissionError:
+                    confined = confined_decrypt_provider_identity(pid, self.data, runtime_pids)
+                    if confined is not None:
+                        return confined
+                    raise
+            raise
 
     def record_census_gap(self, pid, fd):
         """Capture the failed sample before cleanup, without changing its verdict."""
@@ -602,10 +695,10 @@ class FiniteRuntime:
             if membership == self.binding["ControlGroup"] or membership.startswith(self.binding["ControlGroup"] + "/"):
                 raise RuntimeError("finite journey observer, holder or browser entered the unit")
         current = {}
-        for pid in pids:
+        for pid in sorted(pids):
             retained = self.known.get(pid)
             try:
-                identity = linux_process_identity(pid, retained=retained)
+                identity = self._read_process_identity(pid, retained=retained)
             except FileNotFoundError:
                 if pid in self.fds and pidfd_exited(self.fds[pid]):
                     continue
@@ -635,7 +728,7 @@ class FiniteRuntime:
                         os.close(fd)
                         continue
                     try:
-                        rebound = linux_process_identity(pid, retained=identity)
+                        rebound = self._read_process_identity(pid, retained=identity)
                     except FileNotFoundError:
                         if pidfd_exited(fd):
                             os.close(fd)
@@ -1064,7 +1157,10 @@ def engine_receipt(data):
 
 
 def process_rows():
-    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+    # The owner defers group TERM during cleanup. Its bounded census and
+    # service commands also need to survive that signal to verify ownership.
+    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True,
+                                     timeout=5, start_new_session=True)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
@@ -1467,6 +1563,32 @@ class RepairRuntime:
                 "admitted_weights_sha256": expected_sha, "retained_prefix_matches_admitted": True}
 
 
+def run_home_browser(command, env, finite=None):
+    # Only this owner stops the browser driver. An outer group cancellation
+    # must leave the driver's asynchronous browser.close() time to finish.
+    owner = None
+    try:
+        with message_termination(defer=True):
+            owner = subprocess.Popen(command, env=env, start_new_session=True)
+            if finite:
+                finite.outside.append(owner.pid)
+        if finite:
+            deadline = time.monotonic() + 1500
+            while owner.poll() is None and time.monotonic() < deadline and not finite.error:
+                time.sleep(.1)
+            if owner.poll() != 0 or finite.error:
+                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure))
+        elif owner.wait():
+            raise subprocess.CalledProcessError(owner.returncode, command)
+    finally:
+        with message_termination(defer=True):
+            if owner is not None:
+                if owner.poll() is None:
+                    stop_journey_groups([owner], 5)
+                if finite:
+                    finite.outside.remove(owner.pid)
+
+
 def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=False):
     if (evidence / "home-journey.json").exists() or (evidence / "home-journey.json").is_symlink():
         raise RuntimeError("installed journey requires fresh UI evidence")
@@ -1572,30 +1694,11 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             observer = TIMING["ModelTimingObserver"](child, data, started)
             try:
                 with observer:
-                    if finite:
-                        browser_owner = subprocess.Popen(command, env=environment)
-                        finite.outside.append(browser_owner.pid)
-                        try:
-                            deadline = time.monotonic() + 1500
-                            while browser_owner.poll() is None and time.monotonic() < deadline and not finite.error:
-                                time.sleep(.1)
-                            if browser_owner.poll() != 0 or finite.error:
-                                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure))
-                        finally:
-                            if browser_owner.poll() is None:
-                                browser_owner.terminate()
-                                try:
-                                    browser_owner.wait(timeout=5)
-                                except subprocess.TimeoutExpired:
-                                    browser_owner.kill()
-                                    browser_owner.wait(timeout=5)
-                            finite.outside.remove(browser_owner.pid)
-                    else:
-                        subprocess.run(command, env=environment, check=True)
+                    run_home_browser(command, env=environment, finite=finite)
             finally:
                 record["model_timing"] = observer.receipt()
         else:
-            subprocess.run([*command, "--home-only"], env=environment, check=True)
+            run_home_browser([*command, "--home-only"], env=environment)
         ui = json.loads((evidence / "home-journey.json").read_text())
         record["results"].update(ui["results"])
         if repair:
@@ -1612,69 +1715,72 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             assert record["results"]["home_screenshots"] == "passed"
             record["results"]["engine_absent_home"] = "passed"
     finally:
-        try:
-            observer_complete = not model or record.get("model_timing", {}).get("observer_complete") is True
-            if repair_runtime:
-                record["process_cleanup"] = repair_runtime.finish()
-                record.setdefault("model_repair", {}).update(repair_runtime.record)
-            elif finite:
-                record["finite_memory"] = finite.finish()
-                try:
-                    record["finite_memory"]["browser_closed"] = private_json(finite.control / "browser-stopped.json") == {"closed": True}
-                except (OSError, ValueError, RuntimeError):
-                    record["finite_memory"]["browser_closed"] = False
-                if not record["finite_memory"]["browser_closed"]:
-                    record["finite_memory"]["status"] = "failed"
-                record["process_cleanup"] = {"status": record["finite_memory"]["status"],
-                                             "before": {role: sum(row["role"] == role for row in finite.known.values())
-                                                        for role in ("runtime", "model_provider", "guard", "llama_server", "other")}}
-                if record["finite_memory"].get("cgroup_empty") and record["finite_memory"].get("whole_process_exit"):
-                    record["process_cleanup"]["after"] = {role: 0 for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
-                record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
-            else:
-                record["process_cleanup"] = cleanup_runtime(child, data, allow_group=observer_complete)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            record["process_cleanup"] = {"status": "failed", "reason": "process census unavailable"}
-        finally:
+        # A sibling can fail while this Home is already stopping. Finish the
+        # receipt and both cleanups, then propagate cancellation to the runner.
+        with message_termination(defer=True):
+            try:
+                observer_complete = not model or record.get("model_timing", {}).get("observer_complete") is True
+                if repair_runtime:
+                    record["process_cleanup"] = repair_runtime.finish()
+                    record.setdefault("model_repair", {}).update(repair_runtime.record)
+                elif finite:
+                    record["finite_memory"] = finite.finish()
+                    try:
+                        record["finite_memory"]["browser_closed"] = private_json(finite.control / "browser-stopped.json") == {"closed": True}
+                    except (OSError, ValueError, RuntimeError):
+                        record["finite_memory"]["browser_closed"] = False
+                    if not record["finite_memory"]["browser_closed"]:
+                        record["finite_memory"]["status"] = "failed"
+                    record["process_cleanup"] = {"status": record["finite_memory"]["status"],
+                                                 "before": {role: sum(row["role"] == role for row in finite.known.values())
+                                                            for role in ("runtime", "model_provider", "guard", "llama_server", "other")}}
+                    if record["finite_memory"].get("cgroup_empty") and record["finite_memory"].get("whole_process_exit"):
+                        record["process_cleanup"]["after"] = {role: 0 for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
+                    record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
+                else:
+                    record["process_cleanup"] = cleanup_runtime(child, data, allow_group=observer_complete)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                record["process_cleanup"] = {"status": "failed", "reason": "process census unavailable"}
+            finally:
+                if holder:
+                    try:
+                        holder_cleanup = cleanup_runtime(holder, holder_data)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        holder_cleanup = {"status": "failed", "reason": "process census unavailable"}
+                if log:
+                    log.close()
+                if model:
+                    timing = record.setdefault("model_timing", {})
+                    timing["provider_stages"] = TIMING["stage_timings"](home / "journey-runtime.private.log")
+                    timing["acknowledgements"] = TIMING["acknowledgement_timings"](home / "journey-runtime.private.log")
+                    timing["durations"] = (TIMING["run_metrics"](timing["provider_stages"], timing["acknowledgements"])
+                                           if sys.platform == "darwin" else
+                                           {"status": "unavailable_with_confined_provider_stderr"})
+                    record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
             if holder:
-                try:
-                    holder_cleanup = cleanup_runtime(holder, holder_data)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    holder_cleanup = {"status": "failed", "reason": "process census unavailable"}
-            if log:
-                log.close()
-            if model:
-                timing = record.setdefault("model_timing", {})
-                timing["provider_stages"] = TIMING["stage_timings"](home / "journey-runtime.private.log")
-                timing["acknowledgements"] = TIMING["acknowledgement_timings"](home / "journey-runtime.private.log")
-                timing["durations"] = (TIMING["run_metrics"](timing["provider_stages"], timing["acknowledgements"])
-                                       if sys.platform == "darwin" else
-                                       {"status": "unavailable_with_confined_provider_stderr"})
-                record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
-        if holder:
-            record["process_cleanup"]["holder"] = holder_cleanup
-            if holder_cleanup["status"] != "passed":
-                record["process_cleanup"]["status"] = "failed"
-        record["results"]["process_cleanup"] = record["process_cleanup"]["status"]
-        record["disk_after"] = disk_observation(data)
-        record["results"]["disk_reserve"] = ("passed" if record["disk_after"]["available_bytes"] >= DISK_RESERVE_BYTES else "failed")
-        record["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        if (evidence / "home-journey.json").exists():
-            ui = json.loads((evidence / "home-journey.json").read_text())
-            record["results"].update(ui["results"])
-        if carrier:
-            admitted = record["results"].get("model_package_admission" if model else "engine_absent_refusal") == "passed"
-            record["consumer_package_root_block"] = consumer_root_block(data, cid)
-            record["results"]["carrier_get"] = ("passed" if admitted and record["consumer_package_root_block"] == "absent"
-                                                else "failed")
-        if not model:
-            record["results"]["engine_absent_refusal"] = (
-                "passed" if record.get("dispatch_unavailable_reason") == "source_engine_required"
-                and record["engine_absent_after_ui"] and record["results"].get("engine_absent_refusal") == "passed"
-                and record["process_cleanup"].get("before", {}).get("llama_server") == 0
-                else "failed")
-            record["results"]["engine_absent_home"] = "passed" if record["engine_absent_after_ui"] else "failed"
-        (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
+                record["process_cleanup"]["holder"] = holder_cleanup
+                if holder_cleanup["status"] != "passed":
+                    record["process_cleanup"]["status"] = "failed"
+            record["results"]["process_cleanup"] = record["process_cleanup"]["status"]
+            record["disk_after"] = disk_observation(data)
+            record["results"]["disk_reserve"] = ("passed" if record["disk_after"]["available_bytes"] >= DISK_RESERVE_BYTES else "failed")
+            record["elapsed_seconds"] = round(time.monotonic() - started, 2)
+            if (evidence / "home-journey.json").exists():
+                ui = json.loads((evidence / "home-journey.json").read_text())
+                record["results"].update(ui["results"])
+            if carrier:
+                admitted = record["results"].get("model_package_admission" if model else "engine_absent_refusal") == "passed"
+                record["consumer_package_root_block"] = consumer_root_block(data, cid)
+                record["results"]["carrier_get"] = ("passed" if admitted and record["consumer_package_root_block"] == "absent"
+                                                    else "failed")
+            if not model:
+                record["results"]["engine_absent_refusal"] = (
+                    "passed" if record.get("dispatch_unavailable_reason") == "source_engine_required"
+                    and record["engine_absent_after_ui"] and record["results"].get("engine_absent_refusal") == "passed"
+                    and record["process_cleanup"].get("before", {}).get("llama_server") == 0
+                    else "failed")
+                record["results"]["engine_absent_home"] = "passed" if record["engine_absent_after_ui"] else "failed"
+            (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
 
     if record["process_cleanup"]["status"] != "passed":
         raise RuntimeError("installed journey left owned processes running")
@@ -1806,14 +1912,20 @@ class MessageTermination(BaseException):
 
 
 @contextmanager
-def message_termination():
+def message_termination(*, defer=False):
+    pending = False
     def terminated(_signum, _frame):
-        raise MessageTermination("two-Home journey received SIGTERM")
+        nonlocal pending
+        if not defer:
+            raise MessageTermination("installed journey received SIGTERM")
+        pending = True
     previous = signal.signal(signal.SIGTERM, terminated)
     try:
         yield
     finally:
         signal.signal(signal.SIGTERM, previous)
+    if pending:
+        raise MessageTermination("installed journey received SIGTERM")
 
 
 def remember_message_processes(child, known, marker=None):
@@ -2349,12 +2461,13 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         record["failure"] = observer_failure("two_home_messages", error, [str(root), str(home_build.home), str(node_build.home)])
         raise
     finally:
-        record["process_cleanup"] = cleanup
-        try:
-            finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)
-        finally:
-            if topology:
-                topology.close()
+        with message_termination(defer=True):
+            record["process_cleanup"] = cleanup
+            try:
+                finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)
+            finally:
+                if topology:
+                    topology.close()
 
 
 def repeat(home, data, evidence, count):
@@ -2429,6 +2542,43 @@ def require_message_receipt(path):
     return json.loads(encoded)
 
 
+# finish_message_fixture reserves 195s for processes and 30s for its receipt.
+# The matrix also needs time to remove the shared fixture after its child exits.
+ARRANGEMENT_CLEANUP = 240
+JOURNEY_CLEANUP = ARRANGEMENT_CLEANUP + 30
+
+
+def stop_journey_groups(processes, grace):
+    """Signal each owned group once, then reap them against one deadline."""
+    deadline = time.monotonic() + grace
+    for process in processes:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+def run_message_arrangement(command, environment):
+    # A subprocess.run interrupted by SIGTERM kills the arrangement before
+    # it can stop the detached Homes it owns. Give it a separate signal group.
+    child = subprocess.Popen(command, env=environment, start_new_session=True)
+    try:
+        return child.wait(timeout=1020)
+    finally:
+        if child.returncode is None:
+            stop_journey_groups([child], ARRANGEMENT_CLEANUP)
+
+
 def two_home_message_matrix(arguments, platform=sys.platform):
     parser = argparse.ArgumentParser()
     parser.add_argument("--evidence-dir", type=Path)
@@ -2484,22 +2634,22 @@ def two_home_message_matrix(arguments, platform=sys.platform):
             command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", setup, "journey",
                        "python3", "scripts/ci-installed-journeys.py", str(home), str(data), str(evidence),
                        "--two-home-messages", "--network-arrangement", arrangement]
-            result = subprocess.run(command, env=fixture_environment, timeout=1020, check=False)
+            status = run_message_arrangement(command, fixture_environment)
             receipt_path = evidence / "installed-journeys.json"
             record = {}
-            if result.returncode == 0 or receipt_path.exists():
+            if status == 0 or receipt_path.exists():
                 record = require_message_receipt(receipt_path)
                 print(json.dumps({key: record.get(key) for key in (
                     "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                     "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                     "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
                     "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
-                if result.returncode == 0:
+                if status == 0:
                     assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                     if arrangement != "same-host":
                         assert record["relay_selection"] == "compiled_release_default"
             records[arrangement] = record
-            if result.returncode:
+            if status:
                 raise RuntimeError("installed message journey failed: " + arrangement)
             if args.evidence_dir:
                 destination = args.evidence_dir.resolve() / arrangement
@@ -2513,12 +2663,59 @@ def two_home_message_matrix(arguments, platform=sys.platform):
             (args.evidence_dir / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
     finally:
         # The shared removal guard checks parent links and live fixture processes.
-        journey["remove_message_fixture"](work)
+        with message_termination(defer=True):
+            journey["remove_message_fixture"](work)
+
+
+@message_termination()
+def linux_x64_journeys():
+    """Only the relay matrix builds. The model checks use independent installed copies."""
+    for flag in ("CI_TWO_HOME_NETWORK_MATRIX", "CI_CARRIER_GET", "CI_FINITE_MEMORY", "CI_MODEL_REPAIR_JOURNEY"):
+        if os.environ.get(flag) != "true":
+            raise RuntimeError("x64 installed checks require " + flag)
+    script = "scripts/ci-installed-journeys.sh"
+    matrix_env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(Path(os.environ["RUNNER_TEMP"]) / "matrix-browser"))
+    matrix_start = time.monotonic()
+    active = {}
+
+    def launch(name, start, seconds, *command, env=None):
+        process = subprocess.Popen([script, *(command or (name,))], env=env, start_new_session=True)
+        active[name] = (process, start, seconds)
+
+    try:
+        # Finish system package installation before launching any browsers.
+        # The 40 minute matrix deadline includes its preparation.
+        launch("inputs", matrix_start, 2400, "two-home-messages", "--prepare-only", env=matrix_env)
+        while active:
+            for name, (process, start, seconds) in list(active.items()):
+                elapsed = time.monotonic() - start
+                if elapsed >= seconds:
+                    raise TimeoutError(f"{name} exceeded {seconds}s")
+                status = process.poll()
+                if status is None:
+                    continue
+                del active[name]
+                if status:
+                    raise SystemExit(f"{name} exited {status}")
+                print(f"{name} passed after {elapsed:.1f}s", flush=True)
+                if name == "inputs":
+                    launch("two-home-messages", matrix_start, 2400, "two-home-messages", "--prepared", env=matrix_env)
+                    launch("home", time.monotonic(), 1800)
+                elif name == "home":
+                    launch("model-repair", time.monotonic(), 1800)
+            if active:
+                time.sleep(.2)
+    finally:
+        stop_journey_groups([worker for worker, _, _ in active.values()], JOURNEY_CLEANUP)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--linux-x64"]:
+        linux_x64_journeys()
+        raise SystemExit(0)
     if sys.argv[1:2] == ["--two-home-matrix"]:
-        two_home_message_matrix(sys.argv[2:])
+        with message_termination():
+            two_home_message_matrix(sys.argv[2:])
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-unit-helper":
         runtime_unit_helper(Path(sys.argv[2]).resolve())
@@ -2572,4 +2769,5 @@ if __name__ == "__main__":
         home, data, evidence = arguments
         destination = home.parent / ("model-repair-home" if args.model_repair else "memory-refusal-home" if args.finite_memory == 1 else "reply-home")
         arguments = [destination, fresh_fixture(home, data, destination), evidence, True, args.carrier_get or args.model_repair, args.finite_memory or 0, args.model_repair]
-    operation(*arguments)
+    with message_termination():
+        operation(*arguments)

@@ -351,12 +351,18 @@ async function handleApi(req, res, url) {
     });
     return true;
   }
-  if (connectReturn && url.pathname === '/api/provider/chain/balance') {
+  if (req.method === "POST" && url.pathname === "/api/provider/chain/balance") {
+    if (!requireToken(req, walletToken, res)) return true;
     const input = await readBody(req);
     state.balanceReads.push({address:input.address,network:input.network});
     const value = {status:'ok',data:{balance_hex:state.balanceHex}};
     if (state.holdMarket === 'balances') state.heldMarket.push(()=>json(res,200,value));
     else json(res,200,value);
+    return true;
+  }
+  if (url.pathname === "/api/apps/wallet/wallet/token-balance" && req.method === "POST") {
+    await readBody(req);
+    json(res, 200, { status: "ok", data: { balance_hex: "0x0" } });
     return true;
   }
   if (url.pathname === "/api/wallet/prices" && req.method === "GET") {
@@ -658,7 +664,7 @@ async function checkMarketplaceOpen(page, homeGui, pageErrors) {
       // Desktop also proves Open works with Home's hidden Wallet rail mounted.
       // Coarse pointers use a full Wallet window instead of this rail.
       await homeGui.evaluate(async () => {
-        const {preloadWalletRail} = await import("./shell-wallet-rail.js?v=home-20261101d");
+        const {preloadWalletRail} = await import("./shell-wallet-rail.js?v=home-20261226a");
         preloadWalletRail();
       });
       await waitFor(() => frameFor(page, "wallet"), 5000, "Home preloads Wallet rail");
@@ -1036,7 +1042,7 @@ try {
     return;
   }
   if (process.env.WALLET_SIGNIN_ENTRY === "1") {
-    await homeGui.evaluate(async()=>{const rail=await import('./shell-wallet-rail.js?v=home-20261101d');rail.preloadWalletRail();});
+    await homeGui.evaluate(async()=>{const rail=await import('./shell-wallet-rail.js?v=home-20261226a');rail.preloadWalletRail();});
     await waitFor(()=>frameFor(page,'wallet'),15000,'preloaded hidden Wallet rail');
     const railRoute=await homeGui.locator('#wallet-rail-frame').getAttribute('data-route');
     const railToken=new URLSearchParams(new URL(railRoute,origin).hash.slice(1)).get('home_token');
@@ -1301,6 +1307,11 @@ try {
         const frames = await Promise.all([page.mainFrame(),homeGui,wallet].map(frame=>frame.evaluate(()=>({hints:window.fixtureAccountHints,label:document.querySelector("#wallet-account-state")?.textContent,status:document.querySelector("#wallet-status")?.textContent}))));
         throw new Error("Account refresh failed: "+JSON.stringify({readsBefore:readsBeforeSibling,readsAfter:state.walletSummaryReads,frames}),{cause});
       }
+      // The account label appears before the balance response. Finish that
+      // refresh before removing the only linked account.
+      await wallet.locator("#wallet-assets .wallet-asset-values b")
+        .filter({ hasText: /^0 ETH$/ })
+        .waitFor({ state: "attached", timeout: 4000 });
       state.walletAccounts = [];
       await notify();
       await wallet.waitForFunction(() => document.querySelector("#wallet-account-state")?.textContent.trim() === "0 addresses", null, {timeout:4000});

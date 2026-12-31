@@ -5,7 +5,7 @@ import {
   setHomeSetupNotificationHandler,
 } from "./shell-notifications.js?v=home-20261101d";
 import { registerStageLayer, registerSetupOverlayYielder } from "./shell-popovers.js?v=home-20261101d";
-import { openTarget, openSystemRecoverySave } from "./shell-windows.js?v=home-20261101d";
+import { openTarget } from "./shell-windows.js?v=home-20261101d";
 
 const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";
 const RECOVERY_READINESS_SCHEMA = "elastos.recovery.readiness/v1";
@@ -23,7 +23,6 @@ let closeButton = null;
 let goalSteps = [];
 let bound = false;
 let dismissedThisSession = false;
-let recoveryActBusy = false;
 let drag = null;
 
 export function bindSetupSheet() {
@@ -221,13 +220,12 @@ function renderSetupSheet(summary) {
   if (recoveryBody) recoveryBody.textContent = unavailable
     ? "Open System to check setup."
     : complete ? "Profile and Recovery Kit are ready."
-    : profileReady ? "Your Profile is ready. Save the kit somewhere safe and offline."
+    : profileReady ? "Your Profile is ready. Open System to protect and save your Recovery Kit offline."
     : "Confirm your name and save the kit offline.";
   if (recoveryButton) {
     recoveryButton.textContent = complete ? "Ready" : unavailable ? "Open System"
       : profileReady ? "Save Recovery Kit" : "Finish setup";
-    recoveryButton.disabled = recoveryActBusy || complete || !targetById(summary, "system");
-    recoveryButton.setAttribute("aria-busy", String(recoveryActBusy));
+    recoveryButton.disabled = complete || !targetById(summary, "system");
     recoveryButton.classList.toggle("el-button-primary", !complete);
   }
   let index = 1;
@@ -250,32 +248,12 @@ function openGoal(targetId, settings) {
   else openTarget(targetId);
 }
 
-async function openRecoveryAct() {
-  if (recoveryActBusy) return;
-  const profileStatus = homeSetupStatus(shellState.currentSummary);
-  const unavailable = profileStatus === "unavailable" || homeRecoveryStatus(shellState.currentSummary) === "unavailable";
+function openRecoveryAct() {
   if (!targetById(shellState.currentSummary, "system")) {
     return;
   }
   yieldSetupSheet();
-  if (profileStatus !== "ready" || unavailable) {
-    const query = { settings: "security" };
-    openTarget("system", { query });
-    return;
-  }
-  recoveryActBusy = true;
-  renderSetupSheet(shellState.currentSummary);
-  let saved = false;
-  try {
-    saved = await openSystemRecoverySave();
-  } finally {
-    recoveryActBusy = false;
-    renderSetupSheet(shellState.currentSummary);
-    if (sheet && !sheet.hidden) {
-      if (!saved && recoveryBody) recoveryBody.textContent = "Recovery Kit was not saved. Try again, or choose Later.";
-      returnSetupSheet();
-    }
-  }
+  openTarget("system", { query: { settings: "security" } });
 }
 
 function yieldSetupSheet() {

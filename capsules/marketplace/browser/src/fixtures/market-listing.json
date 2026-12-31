@@ -44,6 +44,7 @@
       "seller": "0x34daf31b99b5a59ceb18e424dbc112fa6e5f3dc3"
     }
   ],
+  "playback_compatibility": "elastos",
   "schema": "elastos.marketplace.listing/v1",
   "source": {
     "read_at_block": "0x225517b",

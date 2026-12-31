@@ -189,7 +189,7 @@ export function createLibraryRuntime({ getHomeToken }) {
   function uploadFailureMessage(xhr, envelope) {
     const body = String(envelope.message || envelope.error || xhr.responseText || "");
     if (xhr.status === 413 || /request entity too large|nginx/i.test(body)) {
-      return "This file is too large for the current upload service.";
+      return "This file exceeds the 200 MiB upload limit.";
     }
     return body || `Library upload failed: ${xhr.status}`;
   }
@@ -219,6 +219,26 @@ export function createLibraryRuntime({ getHomeToken }) {
       requestId: response.headers.get("x-elastos-request-id") || "",
       receipt: transferReceiptFromHeader(response.headers.get("x-elastos-transfer-receipt")),
     };
+  }
+
+  async function createPreviewStreamUrl({ uri }) {
+    const response = await fetch("/api/provider/object/preview-stream", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-elastos-home-token": getHomeToken(),
+      },
+      body: JSON.stringify({ uri }),
+    });
+    if (!response.ok) {
+      throw new Error((await response.text()) || `Preview stream setup failed: ${response.status}`);
+    }
+    const payload = await response.json();
+    const url = payload?.data?.url;
+    if (!url) {
+      throw new Error("Preview stream URL missing from runtime response.");
+    }
+    return url;
   }
 
   function transferReceiptFromHeader(header) {
@@ -316,6 +336,7 @@ export function createLibraryRuntime({ getHomeToken }) {
     providerApi,
     uploadObject,
     downloadObjectRaw,
+    createPreviewStreamUrl,
     openTarget,
     deliverToTarget,
     closeSelf,

@@ -618,7 +618,7 @@ class PlatformInputTest(unittest.TestCase):
         (source / "elastos/Cargo.lock").write_text("version = 4\n")
         self.write_json(source / "components.json", self.template)
         for name in ("release-platform-input.py", "components-release-integrity-check.py", "release-platforms.json", "release-signer.py",
-                     "publish-release.sh", "check-versioning.sh", "install.sh", "browser-host-release.py"):
+                     "publish-release.sh", "macos-codesign.sh", "check-versioning.sh", "install.sh", "browser-host-release.py"):
             shutil.copyfile(Path(__file__).with_name(name), source / "scripts" / name)
         common = "elastos/crates/elastos-common/src/lib.rs"
         (source / common).parent.mkdir(parents=True)

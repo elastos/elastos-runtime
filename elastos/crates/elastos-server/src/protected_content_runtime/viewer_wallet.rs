@@ -324,6 +324,9 @@ pub(super) async fn invoke_runtime_release_wallet_any(
             approval_status,
             "runtime custody open: viewer release awaits exact Wallet approval"
         );
+        if requires_approval {
+            crate::api::gateway::gateway_home_system::notify_home_events_changed();
+        }
         return Ok(RuntimeReleaseWalletAnyOutcome::PendingApproval {
             request_bytes,
             approval_request_id,

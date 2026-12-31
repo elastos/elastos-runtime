@@ -5035,8 +5035,7 @@ impl App {
         self.conversation_avatar.set_text_content(Some(&avatar));
         self.conversation_title.set_text_content(Some(&title));
         self.conversation_detail.set_text_content(Some(detail));
-        // While Community is live, the subtitle says Live; only history that
-        // cannot be loaded is worth saying instead.
+        // Catch-up and live delivery have independent status.
         if let Some(history) =
             community_history_notice(selected.is_none(), community_state, history)
         {
@@ -7852,15 +7851,28 @@ mod tests {
             assert!(state.session_active);
             assert!(!state.reconnect_needed);
             assert_eq!(state.status_badge, "Live");
-            // The header says Live unless earlier posts cannot be loaded.
             let notice = super::community_history_notice(
                 true,
                 Some(CommunityState::Live),
                 state.history.as_ref(),
             )
             .map(|history| history.detail.as_str());
-            let expected = (status == "unavailable").then_some("History unavailable.");
-            assert_eq!(notice, expected, "{status}");
+            assert_eq!(
+                notice,
+                Some(format!("History {status}.").as_str()),
+                "{status}"
+            );
+            for (selected, link) in [
+                (false, CommunityState::Live),
+                (true, CommunityState::Reconnecting),
+            ] {
+                assert!(super::community_history_notice(
+                    selected,
+                    Some(link),
+                    state.history.as_ref()
+                )
+                .is_none());
+            }
         }
     }
 
@@ -10336,17 +10348,17 @@ fn shell_layout_origin_admitted(event_origin: &str, home_origin: &str) -> bool {
     event_origin == "null" || event_origin == home_origin
 }
 
-/// The Community history fact the header shows in place of "Live": only that
-/// earlier posts cannot be loaded, the one case the person needs to know.
+/// Only the live Community view shows the Runtime's catch-up detail.
 fn community_history_notice(
     community_selected: bool,
     community_state: Option<CommunityState>,
     history: Option<&RoomHistoryView>,
 ) -> Option<&RoomHistoryView> {
     history.filter(|history| {
+        let status = history.status.as_str();
         community_selected
             && community_state == Some(CommunityState::Live)
-            && history.status == "unavailable"
+            && matches!(status, "searching" | "available" | "unavailable")
             && !history.detail.trim().is_empty()
     })
 }

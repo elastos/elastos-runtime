@@ -413,6 +413,7 @@ pub(super) fn notification(
         },
         passkey_approval: false,
         step_up_request: None,
+        ..Default::default()
     })
 }
 #[derive(Deserialize)]

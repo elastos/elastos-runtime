@@ -26,6 +26,8 @@ function fixture() {
     window: { setTimeout: (f) => { timers.set(f, f); return f; }, clearTimeout: (f) => timers.delete(f) },
     OPAQUE_FRAME_TARGET: "*", crypto: { randomUUID: () => "delivery-1" },
     openTargetFromHomeGui: async (target, options) => messages.push({ name: "launch", target, options }),
+    createHomeAuthorityCheck: () => () => true,
+    HOME_GUI_SHELL_ID: "home-gui", SYSTEM_APP_ID: "system",
   });
   for (const name of ["currentLibraryPicker", "settleLibraryPicker", "cancelLibraryPicker", "validPickerIdentity", "openLibraryPicker", "acceptLibraryPicker", "deliverMessageToHomeGuiTargetFrame"]) {
     if (host.includes(`function ${name}(`)) vm.runInContext(fn(name), sandbox);

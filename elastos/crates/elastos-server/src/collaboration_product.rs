@@ -111,8 +111,7 @@ impl CollaborationChatProductPort {
             community_recovery: Arc::new(Mutex::new(Default::default())),
             history_status: Arc::new(Mutex::new(crate::room_service::RoomHistoryView {
                 status: "searching".to_string(),
-                // Chat says Live while history is searched or available.
-                detail: String::new(),
+                detail: "Live · Checking for earlier posts…".to_string(),
             })),
         })
     }
@@ -368,11 +367,21 @@ impl CollaborationChatProductPort {
     }
 
     pub(crate) fn retained_history(&self, now: u64) -> anyhow::Result<Vec<Vec<u8>>> {
-        let messages = self.core.conversation_history(now)?;
-        for bytes in &messages {
-            self.history_handoff(bytes, now)?;
+        self.history_for_peer(
+            now,
+            crate::collaboration_core::CONVERSATION_HISTORY_RETENTION_SECS,
+        )
+    }
+
+    pub(crate) fn history_for_peer(&self, now: u64, window: u64) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut retained = Vec::new();
+        for bytes in self.core.conversation_history(now)? {
+            let message = self.history_handoff(&bytes, now)?;
+            if message.issued_at.saturating_add(window) > now {
+                retained.push(bytes);
+            }
         }
-        Ok(messages)
+        Ok(retained)
     }
 
     /// Verify the entire bounded batch before any product write. Projection and
@@ -384,6 +393,11 @@ impl CollaborationChatProductPort {
         messages: &[Vec<u8>],
         now: u64,
     ) -> anyhow::Result<()> {
+        // A quiet Home checks pending projections twice a second. Avoid a
+        // second locked read and sort when there is nothing to project.
+        if messages.is_empty() {
+            return Ok(());
+        }
         let handoffs = messages
             .iter()
             .map(|bytes| self.history_handoff(bytes, now))
@@ -399,7 +413,7 @@ impl CollaborationChatProductPort {
                 })
                 .collect::<std::collections::HashSet<_>>();
                 for handoff in handoffs
-                    .into_iter()
+                    .iter()
                     .filter(|handoff| hashes.contains(&handoff.envelope_sha256))
                 {
                     crate::room_service::project_collaboration_text(
@@ -450,7 +464,7 @@ impl CollaborationChatProductPort {
     pub(crate) fn set_history_searching(&self) {
         if let Ok(mut status) = self.history_status.lock() {
             status.status = "searching".to_string();
-            status.detail = String::new();
+            status.detail = "Live · Checking for earlier posts…".to_string();
         }
     }
 
@@ -471,7 +485,8 @@ impl CollaborationChatProductPort {
             }
             .to_string();
             status.detail = if available {
-                ""
+                // No single online Home can attest to the entire conversation.
+                "Live · Up to 30 days of earlier posts. Some may be missing."
             } else {
                 "Earlier Community posts cannot be loaded right now."
             }

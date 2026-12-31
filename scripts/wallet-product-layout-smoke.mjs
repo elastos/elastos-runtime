@@ -390,6 +390,14 @@ async function startServer() {
         json(response, 200, { status: "error", message: "Unknown fixture balance target" });
         return;
       }
+      // Since 9e4976497 the Wallet reads token balances (Base USDC) through its
+      // own Runtime route. This fixture holds no token: Runtime's answer for a
+      // zero balance.
+      if (url.pathname === "/api/apps/wallet/wallet/token-balance" && request.method === "POST") {
+        await readBody(request);
+        json(response, 200, { status: "ok", data: { balance_hex: "0x0" } });
+        return;
+      }
       if (url.pathname === "/api/wallet/qr" && request.method === "POST") {
         const body = await readBody(request);
         state.qrCalls.push(body);
@@ -603,8 +611,42 @@ async function run(engine) {
     await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();await frame.getByRole('button',{name:'Sign',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
     await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
+    for(const receiveWidth of [1280,390]){
+      await page.setViewportSize({width:receiveWidth,height:900});
+      const receiveCheck=await frame.evaluate((full)=>{
+        const shown=(el)=>{if(!el)return false;const s=getComputedStyle(el);const r=el.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)!==0&&r.width>0&&r.height>0;};
+        const dialog=document.querySelector('[role="dialog"][aria-label="Receive"]')||document.querySelector('.wallet-hero-face-back')||document.body;
+        const addr=[...dialog.querySelectorAll('.wallet-qr-address')].find((el)=>el.textContent.replace(/\s+/g,'').toLowerCase().includes(full.toLowerCase()));
+        const copy=dialog.querySelector('[data-wallet-copy-address]');
+        const copyBox=copy?.getBoundingClientRect();
+        return {addrVisible:shown(addr),copyLabel:copy?.getAttribute('aria-label')||'',copyTitle:copy?.getAttribute('title')||'',copyW:copyBox?.width||0,copyH:copyBox?.height||0};
+      },groupAddress);
+      assert(receiveCheck.addrVisible,`Receive must display the full address at ${receiveWidth}px`,receiveCheck);
+      assert(receiveCheck.copyLabel.startsWith('Copy address ')&&receiveCheck.copyTitle==='Copy address',`Receive copy button must expose descriptive aria-label and title at ${receiveWidth}px`,receiveCheck);
+      assert(receiveCheck.copyW>=44&&receiveCheck.copyH>=44,`Receive Copy touch target must be >=44px at ${receiveWidth}px`,receiveCheck);
+    }
+    await frame.getByRole('button',{name:'Done',exact:true}).click();
+    await frame.locator('.wallet-qr').waitFor({ state: 'hidden' });
+    // Keep a transaction notice visible during resize, independent of its dismissal timer.
+    const status = frame.locator('#wallet-status');
+    await status.evaluate(node => {
+      node.textContent = 'Transaction submitted. Check Activity for network confirmation.';
+      node.hidden = false;
+    });
+    for(const targetVp of [{width:1280,height:900},{width:390,height:844},{width:360,height:780}]){
+      await page.setViewportSize(targetVp);
+      const sizes=await frame.evaluate(()=>['#wallet-activity-open','#wallet-settings-open','#wallet-privacy','#wallet-account-card-copy .wallet-copy-icon'].map((sel)=>{const el=document.querySelector(sel);const r=el?.getBoundingClientRect();return {sel,w:r?.width||0,h:r?.height||0};}));
+      for(const item of sizes){assert(item.w>=44&&item.h>=44,`${item.sel} touch target must be >=44px at ${targetVp.width}x${targetVp.height}`,item);}
+      await assertNoHorizontalOverflow(frame,`wallet touch targets ${targetVp.width}x${targetVp.height}`);
+      assert(await status.evaluate(node => !node.hidden && node.clientWidth > 0 && node.scrollWidth <= node.clientWidth),
+        `Wallet status must remain readable at ${targetVp.width}px`);
+    }
+    await status.evaluate(node => { node.textContent = ''; node.hidden = true; });
+    await page.setViewportSize({width:1280,height:900});
+    await frame.locator('#wallet-receive').click();
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
+    assert(await frame.locator('[data-wallet-method-id="passkey"] .wallet-method-chip').textContent()==='Connected','Built-in addresses shows Connected when at least one passkey address exists');
     await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
     await frame.getByRole('button',{name:'Hide balances',exact:true}).click();await waitForCondition(async()=>((await fixtureState(page)).privacyMessages.at(-1)?.privacyMode===true),5000,'privacy chrome state');assert((await fixtureState(page)).privacyMessages.at(-1).privacyMode===true,'privacy remains a chrome fact');
     const copied=await observeCopiedFeedback(frame,'#wallet-account-card-copy .wallet-copy-icon');try{await frame.locator('#wallet-account-card-copy .wallet-copy-icon').click();await copied.wait();}finally{await copied.close();}
@@ -641,6 +683,52 @@ async function run(engine) {
     assert(await frame.getByText('Requires fresh passkey verification.',{exact:true}).isVisible(),'Import explains its passkey approval');
     await frame.getByRole('button',{name:'Cancel',exact:true}).click();
     await assertNoErrors(page,server,'dashboard journeys');await page.close();
+    // A failed network read must leave the payment decision visible beside funded assets.
+    server.state.accounts = defaultState().accounts;
+    server.state.approvals = [{
+      ...defaultState().approvals[0],
+      capsule_id: "marketplace",
+      chain_namespace: "eip155:8453",
+      intent: "transaction_intent",
+      product_operation: "protected_content_purchase_approval",
+      reason: "Spending allowance for test video, 0.15 USDC",
+    }];
+    const outage = await pageWithErrors({ width: 372, height: 844 });
+    await outage.route("**/api/provider/chain/balance", (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const esc = route.request().postDataJSON().network === "esc-mainnet";
+      return route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: esc ? { status: "error", message: "Network unavailable" }
+          : { status: "ok", data: { balance_hex: hexUnits(9.999991, 18) } },
+      });
+    });
+    await outage.route("**/api/apps/wallet/wallet/token-balance", (route) =>
+      route.request().method() === "POST" ? route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: { status: "ok", data: { balance_hex: hexUnits(500.85, 6) } },
+      }) : route.continue());
+    await outage.goto(server.baseUrl + "/fixture-host.html?mode=rail");
+    const payment = await walletFrame(outage);
+    await payment.getByText("Couldn’t load ELA.", { exact: true }).waitFor();
+    assert(await payment.locator("#wallet-total-balance").textContent() === "—", "A failed ELA read hides the total");
+    await payment.locator(".wallet-chip").filter({ hasText: "ELA unavailable" }).first().waitFor();
+    const summary = payment.locator(".wallet-card-balance").filter({ hasText: "—" }).first();
+    await summary.waitFor();
+    // These are the iframe widths inside 390, 360 and 320 pixel Home screens.
+    for (const width of [372, 342, 302]) {
+      await outage.setViewportSize({ width, height: 844 });
+      await payment.waitForFunction(w => innerWidth === w, width);
+      await assertNoHorizontalOverflow(payment, "Payment approval at " + width);
+      assert(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), "Account balances fit the card");
+      assert(await payment.locator(".wallet-asset-row").evaluateAll(rows => rows.every(r => r.scrollWidth <= r.clientWidth)), "Asset rows fit the card at " + width);
+      await controlRect(payment, "#wallet-balance-retry", "Retry at " + width);
+      await controlRect(payment, "[data-wallet-request-managed-approve]", "Approve at " + width);
+      await controlRect(payment, "[data-wallet-request-reject]", "Reject at " + width);
+    }
+    await assertNoErrors(outage, server, "payment during outage");
+    await outage.close();
+
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
     const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).click();await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);
@@ -664,6 +752,10 @@ async function run(engine) {
       await railFrame.locator('.wallet-account .wallet-card-name').filter({hasText:name.length>40?'Your wallet':name}).waitFor();assert(await railFrame.locator('img[onerror]').count()===0,'wallet names render as text');await assertNoHorizontalOverflow(railFrame,'phone name');
       await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();await assertNoHorizontalOverflow(railFrame,'phone settings');
     }
+    server.state.accounts=[];server.state.approvals=[];await rail.__waitForWalletIdle();await rail.waitForLoadState('networkidle');await rail.reload({waitUntil:'networkidle'});railFrame=await walletFrame(rail);
+    await railFrame.getByRole('button',{name:'Open settings',exact:true}).click();await railFrame.locator('#wallet-settings-drawer').waitFor();
+    assert(await railFrame.locator('[data-wallet-method-id="passkey"] .wallet-method-chip').count()===0,'Built-in addresses must not show Connected when there are zero addresses');
+    await railFrame.getByRole('button',{name:'Close settings',exact:true}).click();
     await assertNoErrors(rail,server,'rail');await rail.close();console.log(`wallet-product-layout-smoke: PASS ${engine} (dashboard, Send, Receive, preferences, clipboard, connector, default, recovery, rename, delete, create/import Cancel, late result and peer names)`);
   } finally {await browser.close().catch(()=>{});await server.close().catch(()=>{});if(process.env.KEEP_WALLET_UIUX_SMOKE_TMP!=='1')await rm(tempDir,{recursive:true,force:true});}
 }

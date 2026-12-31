@@ -1771,6 +1771,8 @@ fn real_ffmpeg_prepare(
                 "output_profile": "browser_fmp4_h264_v1",
                 "timeout_ms": NORMAL_TIMEOUT_MS,
                 "max_stdio_bytes": 4096,
+                "tool_check_timeout_ms": 3000,
+                "tool_check_max_output_bytes": 65536,
                 "max_input_bytes": 1u64 << 20,
                 "max_output_part_bytes": 1u64 << 20,
                 "max_duration_secs": 60,
@@ -2268,4 +2270,157 @@ fn process_prepare_accepts_extra_ffprobe_fields_and_falls_back_to_r_frame_rate()
     assert_eq!(prepare["status"], "ok");
 
     provider.shutdown_and_assert_clean();
+}
+
+#[test]
+fn preview_duration_is_explicit_and_shorter_than_the_source() {
+    let fixture = ToolFixture::new();
+    let root = fixture.prepare_operation();
+    let mut provider = ProviderProcess::start();
+    let init = provider.request_json(fixture.init_request(InitRequestConfig::default()));
+    assert_eq!(init["status"], "ok");
+    let mut request = runtime_prepare_request();
+    for bad in [
+        json!(null),
+        json!("5"),
+        json!(0),
+        json!(7),
+        json!(65),
+        json!(5.5),
+    ] {
+        request["preview_seconds"] = bad;
+        let answer = provider.request_json(request.clone());
+        assert_eq!(answer["code"], "invalid_request", "{answer}");
+    }
+    assert!(!fixture.ffprobe_args_log.exists());
+    for (length, seconds) in [
+        (json!({}), 5),
+        (json!({"duration":"N/A"}), 5),
+        (json!({"duration":"5"}), 5),
+        (json!({"duration":"59.9"}), 60),
+    ] {
+        let mut probe: serde_json::Value = serde_json::from_str(valid_ffprobe_json()).unwrap();
+        probe["format"] = length;
+        fixture.set_ffprobe_output(&probe.to_string());
+        request["preview_seconds"] = json!(seconds);
+        let answer = provider.request_json(request.clone());
+        assert_eq!(
+            answer["data"],
+            json!({"operation_settled":true,"reason":"preview_too_long"})
+        );
+    }
+    // A shorter track cannot be given away in full even if the video is long.
+    for duration in [json!(null), json!("4"), json!("5")] {
+        let mut probe: serde_json::Value = serde_json::from_str(valid_ffprobe_json()).unwrap();
+        probe["format"]["duration"] = json!("12");
+        probe["streams"][0]["duration"] = json!("12");
+        probe["streams"][1]["duration"] = duration;
+        fixture.set_ffprobe_output(&probe.to_string());
+        request["preview_seconds"] = json!(5);
+        let answer = provider.request_json(request.clone());
+        assert_eq!(answer["data"]["reason"], "preview_too_long");
+    }
+    assert!(!fixture.ffmpeg_args_log.exists());
+    assert!(!root.join("preview-5.mp4").exists());
+    provider.shutdown_and_assert_clean();
+}
+
+#[test]
+fn failed_preview_leaves_no_partial_file_or_stale_clip() {
+    let fixture = ToolFixture::new();
+    let root = fixture.prepare_operation();
+    let mut probe: serde_json::Value = serde_json::from_str(valid_ffprobe_json()).unwrap();
+    probe["format"]["duration"] = json!("30");
+    for stream in probe["streams"].as_array_mut().unwrap() {
+        stream["duration"] = json!("30");
+    }
+    fixture.set_ffprobe_output(&probe.to_string());
+    let mut provider = ProviderProcess::start();
+    let init = provider.request_json(fixture.init_request(InitRequestConfig::default()));
+    assert_eq!(init["status"], "ok");
+    fs::write(root.join("preview-10.mp4"), b"previous preview").unwrap();
+    let mut request = runtime_prepare_request();
+    request["preview_seconds"] = json!(5);
+    // The DASH stub cannot produce an MP4 excerpt.
+    let answer = provider.request_json(request);
+    assert_eq!(
+        answer["data"],
+        json!({"operation_settled":true,"reason":"preview_failed"})
+    );
+    assert!(!root.join("preview.mp4.part").exists());
+    assert!(!root.join("preview-5.mp4").exists());
+    assert!(!root.join("preview-10.mp4").exists());
+    assert_eq!(
+        provider.request_json(runtime_prepare_request())["status"],
+        "ok"
+    );
+    provider.shutdown_and_assert_clean();
+}
+
+#[test]
+#[ignore]
+fn real_ffmpeg_preview_is_a_private_short_mp4_beside_the_protected_renditions() {
+    for video in [false, true] {
+        let mut args = vec![];
+        if video {
+            args.extend([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=720x404:rate=24:duration=7",
+            ]);
+        }
+        args.extend([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=7",
+            "-metadata",
+            "title=private-source-title",
+            "-c:a",
+            "aac",
+            "-f",
+            "mp4",
+        ]);
+        let (_root, root, original, mut provider) = real_ffmpeg_prepare(&args);
+        assert_eq!(original["status"], "ok", "{original}");
+        let preview = root.join("preview-5.mp4");
+        assert!(!preview.exists());
+        let mut request = runtime_prepare_request();
+        request["preview_seconds"] = json!(5);
+        let result = provider.request_json(request);
+        assert_eq!(result, original);
+        assert_eq!(
+            preview.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = fs::read(&preview).unwrap();
+        assert!(bytes.len() <= 3 * 1024 * 1024);
+        let position = |name: &[u8]| bytes.windows(name.len()).position(|w| w == name);
+        assert!(position(b"moov").unwrap() < position(b"mdat").unwrap());
+        assert!(position(b"private-source-title").is_none());
+        let output = Command::new(tool_on_path("ffprobe").unwrap())
+            .args([
+                "-v",
+                "error",
+                "-of",
+                "json",
+                "-show_entries",
+                "format=duration:stream=codec_name,width,height",
+            ])
+            .arg(preview)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let probe: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(probe["format"]["duration"], "5.000000");
+        let streams = probe["streams"].as_array().unwrap();
+        assert_eq!(streams.last().unwrap()["codec_name"], "aac");
+        if video {
+            assert_eq!(streams[0]["codec_name"], "h264");
+            assert_eq!(streams[0]["width"], 640);
+            assert!(streams[0]["height"].as_u64().unwrap() <= 640);
+        }
+        provider.shutdown_and_assert_clean();
+    }
 }

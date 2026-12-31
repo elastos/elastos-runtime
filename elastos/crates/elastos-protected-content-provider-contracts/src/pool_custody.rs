@@ -15,7 +15,7 @@ use elastos_protected_content_contracts::{
     RuntimeIssuerPolicyV1, RuntimeReleaseAuditIdV1, SignedNodeContributionV1,
     SignedNodeRightsDecisionV1, SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1,
     SignedPoolRecipientAttestationV2, SignedRuntimeCustodyProvisioningV1,
-    SignedRuntimeReleaseOperationV2, MAX_SESSION_RECIPIENTS_V2,
+    SignedRuntimeReleaseOperationV2, SignedRuntimeReleaseOperationV2Any, MAX_SESSION_RECIPIENTS_V2,
     MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1, RIGHTS_CLOCK_SKEW_SECS,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
@@ -182,6 +182,17 @@ impl PoolCustodyRequestV1 {
         signed_runtime_release_operation: &SignedRuntimeReleaseOperationV2,
         signed_node_rights_decision: &SignedNodeRightsDecisionV1,
     ) -> Result<Self, ContractError> {
+        Self::new_release_pool_contribution_any(
+            &SignedRuntimeReleaseOperationV2Any::Pool(signed_runtime_release_operation.clone()),
+            signed_node_rights_decision,
+        )
+    }
+
+    /// One node's contribution to either a `PoolServedV2` or `LocalProviderV1` V2 release.
+    pub fn new_release_pool_contribution_any(
+        signed_runtime_release_operation: &SignedRuntimeReleaseOperationV2Any,
+        signed_node_rights_decision: &SignedNodeRightsDecisionV1,
+    ) -> Result<Self, ContractError> {
         let value = Self(PoolCustodyRequestKindV1::ReleasePoolContribution {
             schema: POOL_CUSTODY_REQUEST_SCHEMA_V1.to_string(),
             signed_runtime_release_operation: CanonicalBlob::from_contract(
@@ -221,7 +232,7 @@ impl PoolCustodyRequestV1 {
 
     fn signed_runtime_release_operation(
         &self,
-    ) -> Result<SignedRuntimeReleaseOperationV2, ContractError> {
+    ) -> Result<SignedRuntimeReleaseOperationV2Any, ContractError> {
         match &self.0 {
             PoolCustodyRequestKindV1::ReleasePoolContribution {
                 signed_runtime_release_operation,
@@ -835,7 +846,7 @@ impl PoolCustodyResponseV1 {
             ValidatedPoolCustodyRequestKindV1::Release(release) => {
                 let operation = release.authenticated_runtime_release_operation();
                 (
-                    Some(*operation.statement().audit_request_id().digest().as_bytes()),
+                    Some(*operation.audit_request_id().digest().as_bytes()),
                     Some(*operation.operation_hash().as_bytes()),
                     None,
                 )
@@ -953,11 +964,7 @@ impl PoolCustodyResponseV1 {
                 let operation = release.authenticated_runtime_release_operation();
                 let node_set = release_node_set(operation)
                     .map_err(|_| ContractError::InvalidField("signed_runtime_release_operation"))?;
-                let recipients = operation
-                    .statement()
-                    .rights_request()
-                    .request()
-                    .recipients();
+                let recipients = operation.rights_request().request().recipients();
                 let contributions = self.signed_node_contributions()?;
                 if contributions.len() != recipients.len() {
                     return Err(ContractError::InvalidField("signed_node_contributions"));
@@ -1012,9 +1019,7 @@ impl PoolCustodyResponseV1 {
                 match &request.kind {
                     ValidatedPoolCustodyRequestKindV1::Release(release) => {
                         let operation = release.authenticated_runtime_release_operation();
-                        if self.failure_audit_request_id()?
-                            != operation.statement().audit_request_id()
-                        {
+                        if self.failure_audit_request_id()? != operation.audit_request_id() {
                             return Err(ContractError::InvalidField("audit_request_id"));
                         }
                         if self.failure_operation_hash()? != operation.operation_hash() {

@@ -568,39 +568,10 @@ pub(super) async fn configured_server(
         "Carrier relay capacity must reserve places for 64 source networks"
     );
     relay.limits.connections = connections;
-    let home_rate = setting(&config, "carrier_relay_home_bytes_per_second", 64 * 1024)?;
-    let home_burst = setting(&config, "carrier_relay_home_burst_bytes", 128 * 1024)?;
-    anyhow::ensure!(
-        home_rate >= 10,
-        "Home byte rate must refill at least one byte per tick"
-    );
+    let (home_rate, home_burst) = home_byte_limits(&config)?;
     apply_byte_limits(&mut relay, home_rate, home_burst);
-    let mut global = iroh_relay::server::ClientRateLimit::new(
-        std::num::NonZeroU32::new(setting(
-            &config,
-            "carrier_relay_bytes_per_second",
-            1024 * 1024,
-        )?)
-        .expect("validated rate"),
-    );
-    anyhow::ensure!(
-        global.bytes_per_second.get() >= 10,
-        "global byte rate must refill at least one byte per tick"
-    );
-    global.max_burst_bytes = std::num::NonZeroU32::new(setting(
-        &config,
-        "carrier_relay_burst_bytes",
-        2 * 1024 * 1024,
-    )?);
-    anyhow::ensure!(
-        global.bytes_per_second.get() >= 640,
-        "global byte rate must be at least 640 bytes per second"
-    );
+    let global = global_byte_limits(&config)?;
     let source = source_byte_limits(&config)?;
-    anyhow::ensure!(
-        global.max_burst_bytes.expect("configured burst").get() >= 2 * 1024 * 1024,
-        "global burst must admit the largest relay frame"
-    );
     relay.limits.network_rx = Some(source);
     relay.limits.global_rx = Some(global);
     let admission = Arc::new(RelayAdmission::new(connections.total));
@@ -616,8 +587,47 @@ pub(super) async fn configured_server(
     Ok(Some(server))
 }
 
+fn home_byte_limits(config: &toml::Table) -> Result<(u32, u32)> {
+    let home_rate = setting(config, "carrier_relay_home_bytes_per_second", 1024 * 1024)?;
+    let home_burst = setting(config, "carrier_relay_home_burst_bytes", 2 * 1024 * 1024)?;
+    anyhow::ensure!(
+        home_rate >= 10,
+        "Home byte rate must refill at least one byte per tick"
+    );
+    Ok((home_rate, home_burst))
+}
+
+fn global_byte_limits(config: &toml::Table) -> Result<iroh_relay::server::ClientRateLimit> {
+    let mut global = iroh_relay::server::ClientRateLimit::new(
+        std::num::NonZeroU32::new(setting(
+            config,
+            "carrier_relay_bytes_per_second",
+            4 * 1024 * 1024,
+        )?)
+        .expect("validated rate"),
+    );
+    anyhow::ensure!(
+        global.bytes_per_second.get() >= 10,
+        "global byte rate must refill at least one byte per tick"
+    );
+    global.max_burst_bytes = std::num::NonZeroU32::new(setting(
+        config,
+        "carrier_relay_burst_bytes",
+        8 * 1024 * 1024,
+    )?);
+    anyhow::ensure!(
+        global.bytes_per_second.get() >= 640,
+        "global byte rate must be at least 640 bytes per second"
+    );
+    anyhow::ensure!(
+        global.max_burst_bytes.expect("configured burst").get() >= 2 * 1024 * 1024,
+        "global burst must admit the largest relay frame"
+    );
+    Ok(global)
+}
+
 fn source_byte_limits(config: &toml::Table) -> Result<iroh_relay::server::ClientRateLimit> {
-    let rate = setting(config, "carrier_relay_network_bytes_per_second", 16 * 1024)?;
+    let rate = setting(config, "carrier_relay_network_bytes_per_second", 512 * 1024)?;
     anyhow::ensure!(
         rate >= 10,
         "source byte rate must refill at least one byte per tick"
@@ -628,7 +638,7 @@ fn source_byte_limits(config: &toml::Table) -> Result<iroh_relay::server::Client
     limit.max_burst_bytes = std::num::NonZeroU32::new(setting(
         config,
         "carrier_relay_network_burst_bytes",
-        32 * 1024,
+        1024 * 1024,
     )?);
     Ok(limit)
 }
@@ -959,8 +969,8 @@ mod tests {
     #[test]
     fn source_byte_rate_has_independent_defaults_and_settings() {
         let defaults = source_byte_limits(&toml::Table::new()).unwrap();
-        assert_eq!(defaults.bytes_per_second.get(), 16 * 1024);
-        assert_eq!(defaults.max_burst_bytes.unwrap().get(), 32 * 1024);
+        assert_eq!(defaults.bytes_per_second.get(), 512 * 1024);
+        assert_eq!(defaults.max_burst_bytes.unwrap().get(), 1024 * 1024);
         let mut config: toml::Table =
             "carrier_relay_bytes_per_second = 4096\ncarrier_relay_burst_bytes = 2097152"
                 .parse()
@@ -987,6 +997,39 @@ mod tests {
             );
             assert!(source_byte_limits(&config).is_err());
         }
+    }
+
+    #[test]
+    fn relay_byte_defaults_admit_100_mib_transfer_without_16kib_throttle() {
+        let empty = toml::Table::new();
+        let source = source_byte_limits(&empty).unwrap();
+        let (home_rate, home_burst) = home_byte_limits(&empty).unwrap();
+        let global = global_byte_limits(&empty).unwrap();
+
+        assert_eq!(source.bytes_per_second.get(), 512 * 1024);
+        assert_eq!(source.max_burst_bytes.unwrap().get(), 1024 * 1024);
+        assert_eq!(home_rate, 1024 * 1024);
+        assert_eq!(home_burst, 2 * 1024 * 1024);
+        assert_eq!(global.bytes_per_second.get(), 4 * 1024 * 1024);
+        assert_eq!(global.max_burst_bytes.unwrap().get(), 8 * 1024 * 1024);
+
+        // Verify a 100 MiB transfer in 64 KiB relay chunks clears per-source
+        // burst limits immediately and finishes within a few minutes rather than
+        // stalling for >1.8h under the old 16 KiB/s throttle.
+        let transfer_bytes: u64 = 100 * 1024 * 1024;
+        let chunk_bytes: u32 = 64 * 1024;
+        assert!(source.max_burst_bytes.unwrap().get() >= chunk_bytes);
+        assert!(home_burst >= chunk_bytes);
+        assert!(global.max_burst_bytes.unwrap().get() >= chunk_bytes);
+
+        let sustained_source_rate = u64::from(source.bytes_per_second.get());
+        let burst = u64::from(source.max_burst_bytes.unwrap().get());
+        let remaining = transfer_bytes.saturating_sub(burst);
+        let expected_secs = remaining.div_ceil(sustained_source_rate);
+        assert!(
+            expected_secs <= 210,
+            "100 MiB transfer took {expected_secs}s at sustained source rate"
+        );
     }
 
     #[test]

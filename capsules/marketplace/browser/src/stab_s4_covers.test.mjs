@@ -1,18 +1,15 @@
-// STAB-REPRO S4 (red, no fix): covers on Explore cards and in the offer sheet
-// on Home-7, and cards that stay "Checking…".
+// STAB-REPRO S4: covers on Explore cards and in the offer sheet on Home-7.
+// (The "Checking…" card cases left with the per-card access watch in #781.)
 //
 // Drives the page's real code: `bindRasterIconFallbacks` and `offerSheetIcon`
 // are taken verbatim from marketplace.js (they live inside its closure), the
-// real `hydrateContentImages`, and the real access watch and card control.
+// real `hydrateContentImages`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { hydrateContentImages } from "./content-reads.js";
-import { createAccessWatch, createReadSlots, listingReadOutcome, READ_DEADLINE_MS } from "./market-access.js";
-import { catalogCardControl } from "./market-card.js";
-import { FINALITY_CHECK_CONCURRENCY } from "./market-finality.js";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const PAGE_JS = readFileSync(here("../marketplace.js"), "utf8");
@@ -108,98 +105,5 @@ test("stab_s4: the offer sheet's icon after its cover fails is not a blank white
   assert.ok(
     shown.some((name) => backgrounds.includes(name)),
     `the fallback tile has no background, so its white glyph is invisible on the white sheet: classes ${JSON.stringify(shown)}`,
-  );
-});
-
-// A small fake clock for the access watch.
-function clock() {
-  let t = 1_700_000_000_000;
-  let seq = 0;
-  const timers = new Map();
-  return {
-    now: () => t,
-    setTimer(cb, delay) { const id = ++seq; timers.set(id, { at: t + Math.max(0, delay), cb }); return id; },
-    clearTimer(id) { timers.delete(id); },
-    async advance(ms) {
-      const end = t + ms;
-      for (;;) {
-        let next = null;
-        for (const [id, x] of timers) if (x.at <= end && (!next || x.at < next[1].at)) next = [id, x];
-        if (!next) break;
-        timers.delete(next[0]);
-        t = next[1].at;
-        next[1].cb();
-        await flush();
-      }
-      t = end;
-      await flush();
-    },
-  };
-}
-
-const LEDGER = `0x${"a".repeat(40)}`;
-const label = (watch, key) => {
-  const [ledger, tokenId] = key.split("|");
-  const html = catalogCardControl({ ledger, tokenId, accessState: "available" }, { key, access: watch.state(key) });
-  return html.match(/>([^<>]+)<\/(button|span)>/)[1];
-};
-
-// A card whose listing read failed (Runtime answered `unavailable`: the market
-// or chain could not be read in time) waits 15 s, 60 s, then 5 min to ask
-// again -- and says "Checking…" the whole time, as if it were still asking.
-test("stab_s4: a card whose listing read failed does not keep saying Checking…", async () => {
-  const clk = clock();
-  const key = `${LEDGER}|0x1`;
-  const watch = createAccessWatch({
-    read: async () => listingReadOutcome({ code: "unavailable" }),
-    onChange: () => {},
-    slots: createReadSlots(FINALITY_CHECK_CONCURRENCY),
-    now: clk.now, setTimer: clk.setTimer, clearTimer: clk.clearTimer,
-  });
-  watch.show([key]);
-  await clk.advance(1_000);
-  assert.equal(watch.state(key), "retrying", "precondition: the read answered and failed");
-  const seen = [];
-  for (let s = 0; s < 6 * 60; s += 30) {
-    seen.push(label(watch, key));
-    await clk.advance(30_000);
-  }
-  const checking = seen.filter((text) => text === "Checking…").length * 30;
-  assert.equal(
-    checking,
-    0,
-    `after its read had already answered, the card still said "Checking…" for ${checking} s of the next 6 min`,
-  );
-});
-
-// Every card's access read and every finality re-check share
-// FINALITY_CHECK_CONCURRENCY (2) slots. A Home-7 listing read is a Carrier
-// read of the folder (up to 20 s) plus chain reads, bounded at 30 s by
-// MARKET_LISTING_DEADLINE; at that cost a shelf of 8 cards is still
-// "Checking…" well past one read's deadline.
-test("stab_s4: a shelf of 8 cards is answered within one read deadline", async () => {
-  const clk = clock();
-  const keys = Array.from({ length: 8 }, (_, i) => `${LEDGER}|0x${(i + 1).toString(16)}`);
-  const watch = createAccessWatch({
-    read: (key) => new Promise((resolve) => clk.setTimer(() => resolve(listingReadOutcome({
-      listing: {
-        item: { chainNamespace: "eip155:8453", ledger: LEDGER, token_id: key.split("|")[1] },
-        asset: { readability: "verified" },
-        accessState: "available",
-        accessSubject: "S",
-        custodyRoute: "resolved",
-      },
-    })), 30_000)),
-    onChange: () => {},
-    slots: createReadSlots(FINALITY_CHECK_CONCURRENCY),
-    now: clk.now, setTimer: clk.setTimer, clearTimer: clk.clearTimer,
-  });
-  watch.show(keys);
-  await clk.advance(READ_DEADLINE_MS);
-  const still = keys.filter((key) => label(watch, key) === "Checking…");
-  assert.deepEqual(
-    still,
-    [],
-    `${still.length} of 8 cards still say "Checking…" ${READ_DEADLINE_MS / 1000} s after the shelf was shown`,
   );
 });

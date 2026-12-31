@@ -76,7 +76,7 @@ from this document after a local history reconstruction.
 - Runtime stores the signed envelope before its first delivery attempt and
   retries within the declared lifetime.
 - Shared-room messages and participant rows use verified Profile names.
-- Runtime retains canonical signed Community message originals for up to 24 hours,
+- Runtime retains canonical signed Community message originals for up to 30 days,
   with at most 200 messages and a 1 MiB limit on the complete serialized history
   sidecar. The sidecar uses the existing conversation namespace and owner-only
   state lock. The live state format remains readable after Undo.
@@ -86,8 +86,10 @@ from this document after a local history reconstruction.
   Carrier endpoint. Every returned original passes signature, Profile, exact
   conversation, Chat payload, and historical age checks before projection.
 - Catch-up runs in its own bounded Runtime task. Live delivery keeps its five-minute
-  lifetime. An unavailable peer history produces an explicit catch-up status while
-  the local conversation remains available.
+  lifetime. Each Home can ask a peer to skip an unchanged batch after a
+  successful read. Older peers exchange only the last 24 hours. Chat shows
+  [when earlier posts may be missing](TROUBLESHOOTING.md#community-is-live-but-older-posts-are-missing)
+  while the local conversation remains available.
 - Stale asynchronous Chat results cannot replace the selected conversation.
 - Direct messages are text-only in this source boundary. The UI states that
   attachments are unavailable instead of hiding or inventing a path.

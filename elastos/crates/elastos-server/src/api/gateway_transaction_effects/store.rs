@@ -15,11 +15,12 @@ use super::super::*;
 pub(super) use super::store_validation::*;
 use super::{NATIVE_TRANSACTION_SOURCE, TRANSACTION_EFFECT_CANNOT_LAND};
 
-pub(super) const TRANSACTION_EFFECT_STORE_SCHEMA: &str =
+pub(in crate::api::gateway) const TRANSACTION_EFFECT_STORE_SCHEMA: &str =
     "elastos.runtime.transaction-effect-store/v2";
 pub(super) const LEGACY_TRANSACTION_EFFECT_STORE_SCHEMA: &str =
     "elastos.runtime.transaction-effect-store/v1";
-pub(super) const TRANSACTION_EFFECT_SCHEMA: &str = "elastos.runtime.transaction-effect/v1";
+pub(in crate::api::gateway) const TRANSACTION_EFFECT_SCHEMA: &str =
+    "elastos.runtime.transaction-effect/v1";
 pub(super) const TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
     ".AppData/ElastOS/Runtime/transaction-effects-v2.json";
 pub(super) const LEGACY_TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
@@ -44,13 +45,13 @@ static TRANSACTION_EFFECT_LOCKS: OnceLock<Mutex<TransactionEffectLockMap>> = Onc
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(in crate::api::gateway) struct TransactionAuthorityBinding {
-    pub(super) principal_id: String,
-    pub(super) session_id: String,
+    pub(in crate::api::gateway) principal_id: String,
+    pub(in crate::api::gateway) session_id: String,
     #[serde(default)]
-    pub(super) proof_binding_id: Option<String>,
-    pub(super) grant_id: String,
-    pub(super) actor: String,
-    pub(super) launch_id: String,
+    pub(in crate::api::gateway) proof_binding_id: Option<String>,
+    pub(in crate::api::gateway) grant_id: String,
+    pub(in crate::api::gateway) actor: String,
+    pub(in crate::api::gateway) launch_id: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,58 +95,58 @@ fn is_false(value: &bool) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::api::gateway) struct RuntimeTransactionEffect {
-    pub(super) schema: String,
-    pub(super) effect_id: String,
-    pub(super) source: String,
-    pub(super) authority: TransactionAuthorityBinding,
-    pub(super) request_sha256: String,
-    pub(super) request_binding: Value,
-    pub(super) approval_request_id: String,
-    pub(super) wallet_request_sha256: String,
-    pub(super) approval_expires_at: u64,
-    pub(super) approval_reason: String,
-    pub(super) account_id: String,
-    pub(super) address: String,
-    pub(super) chain_namespace: String,
-    pub(super) network: String,
-    pub(super) intent: Value,
-    pub(super) state: TransactionEffectState,
+    pub(in crate::api::gateway) schema: String,
+    pub(in crate::api::gateway) effect_id: String,
+    pub(in crate::api::gateway) source: String,
+    pub(in crate::api::gateway) authority: TransactionAuthorityBinding,
+    pub(in crate::api::gateway) request_sha256: String,
+    pub(in crate::api::gateway) request_binding: Value,
+    pub(in crate::api::gateway) approval_request_id: String,
+    pub(in crate::api::gateway) wallet_request_sha256: String,
+    pub(in crate::api::gateway) approval_expires_at: u64,
+    pub(in crate::api::gateway) approval_reason: String,
+    pub(in crate::api::gateway) account_id: String,
+    pub(in crate::api::gateway) address: String,
+    pub(in crate::api::gateway) chain_namespace: String,
+    pub(in crate::api::gateway) network: String,
+    pub(in crate::api::gateway) intent: Value,
+    pub(in crate::api::gateway) state: TransactionEffectState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) approval_snapshot: Option<Value>,
+    pub(in crate::api::gateway) approval_snapshot: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) signed_transaction: Option<String>,
+    pub(in crate::api::gateway) signed_transaction: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) wallet_binding: Option<RuntimeTransactionWalletBinding>,
+    pub(in crate::api::gateway) wallet_binding: Option<RuntimeTransactionWalletBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) wallet_transaction_hash: Option<String>,
+    pub(in crate::api::gateway) wallet_transaction_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) signed_result: Option<Value>,
+    pub(in crate::api::gateway) signed_result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) receipt: Option<Value>,
+    pub(in crate::api::gateway) receipt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) external_fee_recovery: Option<ExternalFeeRecovery>,
+    pub(in crate::api::gateway) external_fee_recovery: Option<ExternalFeeRecovery>,
     #[serde(default)]
-    pub(super) requested_audit_completed: bool,
+    pub(in crate::api::gateway) requested_audit_completed: bool,
     #[serde(default)]
-    pub(super) projection_completed: bool,
+    pub(in crate::api::gateway) projection_completed: bool,
     #[serde(default)]
-    pub(super) completion_audit_completed: bool,
+    pub(in crate::api::gateway) completion_audit_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) completion_error: Option<String>,
+    pub(in crate::api::gateway) completion_error: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
-    pub(super) finalized_creator_revert: bool,
+    pub(in crate::api::gateway) finalized_creator_revert: bool,
     #[serde(default, skip_serializing_if = "is_false")]
-    pub(super) stale_nonce_retired: bool,
-    pub(super) created_at: u64,
-    pub(super) updated_at: u64,
+    pub(in crate::api::gateway) stale_nonce_retired: bool,
+    pub(in crate::api::gateway) created_at: u64,
+    pub(in crate::api::gateway) updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::api::gateway) struct RuntimeTransactionEffectStore {
-    pub(super) schema: String,
-    pub(super) principal_id: String,
+    pub(in crate::api::gateway) schema: String,
+    pub(in crate::api::gateway) principal_id: String,
     #[serde(default)]
-    pub(super) effects: Vec<RuntimeTransactionEffect>,
+    pub(in crate::api::gateway) effects: Vec<RuntimeTransactionEffect>,
 }
 
 /// Read-only legacy V1 decoder used strictly to upgrade pre-2.1.0-rc.3 stores
@@ -704,7 +705,13 @@ impl RuntimeTransactionEffect {
     }
 
     pub(super) fn has_confirmed_chain_outcome(&self) -> bool {
-        self.receipt.is_some() || self.has_fee_replacement()
+        self.has_fee_replacement()
+            || (self.receipt.is_some()
+                && !matches!(
+                    self.state,
+                    TransactionEffectState::BroadcastInFlight
+                        | TransactionEffectState::Indeterminate
+                ))
     }
 
     /// Exact persisted signed transaction available for idempotent resend on
@@ -786,6 +793,62 @@ impl RuntimeTransactionEffect {
             self.wallet_binding.as_ref(),
             Some(RuntimeTransactionWalletBinding::ExternalConnector { .. })
         )
+    }
+
+    /// True only when broadcast submission has been verified by an external
+    /// connector report or a validated provider broadcast/chain observation.
+    /// A locally computed transaction hash alone is never sufficient.
+    pub(in crate::api::gateway) fn has_verified_broadcast_submission(&self) -> bool {
+        self.externally_completed() || self.receipt.is_some()
+    }
+
+    /// Returns the mined receipt execution status (`"0x1"` or `"0x0"`) when Chain
+    /// has confirmed execution of this effect (directly or via a validated fee
+    /// replacement). Returns `None` while only an unmined mempool observation exists.
+    pub(super) fn mined_receipt_status(&self) -> Option<&str> {
+        if self.finalized_creator_revert {
+            return Some("0x0");
+        }
+        if let Some(replacement) = self
+            .external_fee_recovery
+            .as_ref()
+            .and_then(|recovery| recovery.replacement.as_ref())
+        {
+            let status = replacement
+                .pointer("/receipt/status")
+                .and_then(Value::as_str);
+            let has_block = replacement
+                .pointer("/receipt/blockNumber")
+                .and_then(Value::as_str)
+                .is_some();
+            if has_block && matches!(status, Some("0x0" | "0x1")) {
+                return status;
+            }
+        }
+        let observation = self.receipt.as_ref()?;
+        let receipt = observation
+            .get("receipt")
+            .filter(|value| value.is_object())?;
+        let status = receipt.get("status").and_then(Value::as_str)?;
+        let has_block = receipt.get("blockNumber").and_then(Value::as_str).is_some();
+        if has_block && matches!(status, "0x0" | "0x1") {
+            return Some(status);
+        }
+        None
+    }
+
+    /// True when an external-connector transaction has been observed on chain
+    /// (e.g. in the mempool via `transaction`) without a mined receipt yet.
+    pub(super) fn external_awaiting_mined_receipt(&self) -> bool {
+        self.externally_completed()
+            && !self.stale_nonce_retired
+            && matches!(
+                self.state,
+                TransactionEffectState::ReceiptConfirmed
+                    | TransactionEffectState::CompletionPending
+                    | TransactionEffectState::Complete
+            )
+            && self.mined_receipt_status().is_none()
     }
 }
 
@@ -1061,7 +1124,7 @@ fn read_legacy_transaction_effect_store(
     Ok(Some(upgraded))
 }
 
-pub(super) fn load_transaction_effect_store(
+pub(in crate::api::gateway) fn load_transaction_effect_store(
     state: &GatewayState,
     principal_id: &str,
 ) -> Result<RuntimeTransactionEffectStore, (StatusCode, String)> {
@@ -1077,7 +1140,7 @@ pub(super) fn load_transaction_effect_store(
     }
 }
 
-pub(super) fn save_transaction_effect_store(
+pub(in crate::api::gateway) fn save_transaction_effect_store(
     state: &GatewayState,
     store: &RuntimeTransactionEffectStore,
 ) -> Result<(), (StatusCode, String)> {

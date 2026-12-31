@@ -23,6 +23,7 @@ mod node_decision;
 mod node_set;
 mod policy;
 mod pool;
+mod pool_local_policy;
 mod pool_mint;
 mod pool_mint_handoff;
 mod pool_rollover;
@@ -123,9 +124,12 @@ pub use pool::{
     MAX_SESSION_RECIPIENTS_V2, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1, MAX_TRUST_ATTESTATION_BYTES_V1,
     MAX_VIEWER_DASH_RENDITION_V1,
 };
+pub use pool_local_policy::{
+    LocalPlaybackRecipientV1, PlaybackIsolationTierV1, ProtectionExecutionPolicyV1,
+};
 pub use pool_mint::{
-    PoolMintShareStatementV1, PoolMintShareStatementV2, SignedPoolMintShareAnyV1,
-    SignedPoolMintShareV1, SignedPoolMintShareV2,
+    PoolMintShareStatementV1, PoolMintShareStatementV2, PoolMintShareStatementV3,
+    SignedPoolMintShareAnyV1, SignedPoolMintShareV1, SignedPoolMintShareV2, SignedPoolMintShareV3,
 };
 pub use pool_rollover::{
     ExpectedPoolRolloverReadinessV1, PoolRolloverConsentV1, PoolRolloverMemberEvidenceV1,
@@ -166,8 +170,9 @@ pub use runtime_release_operation::{
     AuthenticatedRuntimeReleaseOperationV2, PoolSessionRecipientV1, RuntimeIssuerPolicyV1,
     RuntimeReleaseAuditIdV1, RuntimeReleaseOperationAnyV1, RuntimeReleaseOperationError,
     RuntimeReleaseOperationStatementV1, RuntimeReleaseOperationStatementV2,
-    SignedRuntimeReleaseOperationV1, SignedRuntimeReleaseOperationV2,
-    MAX_RUNTIME_RELEASE_OPERATION_LIFETIME_SECS,
+    RuntimeReleaseOperationStatementV2Direct, SignedRuntimeReleaseOperationV1,
+    SignedRuntimeReleaseOperationV2, SignedRuntimeReleaseOperationV2Any,
+    SignedRuntimeReleaseOperationV2Direct, MAX_RUNTIME_RELEASE_OPERATION_LIFETIME_SECS,
 };
 pub use terminal_receipt::{
     KeyReleaseOutcomeV1, NodeContributionRefV1, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
@@ -175,7 +180,8 @@ pub use terminal_receipt::{
 };
 
 pub use pool_mint_handoff::{
-    PoolMintHandoffStatementV1, SignedPoolMintHandoffV1, MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
+    PoolMintHandoffStatementV1, PoolMintHandoffStatementV2, SignedPoolMintHandoffAnyV1,
+    SignedPoolMintHandoffV1, SignedPoolMintHandoffV2, MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
 };
 
 #[cfg(test)]

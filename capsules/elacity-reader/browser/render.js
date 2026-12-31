@@ -161,6 +161,8 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
   image.alt = "";
   image.decoding = "async";
   let released = false;
+  let baseWidth = 0;
+  let zoom = 1;
   image.addEventListener("error", () => {
     if (released) return;
     released = true;
@@ -173,7 +175,26 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
     ]);
   }, { once: true });
   image.src = url;
+  function setZoom(next) {
+    const clamped = Math.min(3, Math.max(0.5, Math.round(next * 100) / 100));
+    if (!baseWidth) {
+      const rect = image.getBoundingClientRect?.();
+      baseWidth = (rect && rect.width > 0 ? rect.width : 0) || image.naturalWidth || 360;
+    }
+    zoom = clamped;
+    if (zoom === 1) {
+      image.style.width = "";
+      image.style.maxWidth = "";
+      image.style.maxHeight = "";
+    } else {
+      image.style.width = `${Math.max(1, Math.round(baseWidth * zoom))}px`;
+      image.style.maxWidth = "none";
+      image.style.maxHeight = "none";
+    }
+    return zoom;
+  }
   return {
+    setZoom,
     release() {
       image.removeAttribute("src");
       if (!released) urlObject.revokeObjectURL(url);
@@ -186,10 +207,185 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
 // Words
 // ---------------------------------------------------------------------------
 
-/** Shows a text file, fixed-width when it is source text. */
-export function renderText({ stage, bytes, contentType }) {
+const CSV_PAGE_SIZE = 50;
+
+/** RFC-4180 CSV parser supporting quoted fields, escaped quotes and CRLF. */
+export function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === "\"") {
+        if (text[i + 1] === "\"") {
+          cell += "\"";
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === "\"") {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(cell);
+      cell = "";
+      if (row.length > 1 || row[0] !== "") rows.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length > 0) {
+    row.push(cell);
+    if (row.length > 1 || row[0] !== "") rows.push(row);
+  }
+  return rows;
+}
+
+/** Parses up to `maxCharacters` of CSV text, stopping at the last complete record. */
+export function parseCsvPreview(decoded, maxCharacters = MAX_TEXT_CHARACTERS) {
+  if (decoded.length <= maxCharacters) {
+    return { rows: parseCsvRows(decoded), truncated: false };
+  }
+  let inQuotes = false;
+  let lastCompleteRecordEnd = 0;
+  for (let i = 0; i < maxCharacters; i += 1) {
+    const ch = decoded[i];
+    if (inQuotes) {
+      if (ch === "\"") {
+        if (decoded[i + 1] === "\"") {
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      }
+    } else if (ch === "\"") {
+      inQuotes = true;
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && decoded[i + 1] === "\n") {
+        if (i + 1 < maxCharacters) {
+          i += 1;
+          lastCompleteRecordEnd = i + 1;
+        } else {
+          lastCompleteRecordEnd = maxCharacters;
+        }
+      } else {
+        lastCompleteRecordEnd = i + 1;
+      }
+    }
+  }
+  const slice = lastCompleteRecordEnd > 0
+    ? decoded.slice(0, lastCompleteRecordEnd)
+    : decoded.slice(0, maxCharacters);
+  return { rows: parseCsvRows(slice), truncated: true };
+}
+
+function renderCsv({ stage, text, rows = null, truncated = false, maxCharacters = MAX_TEXT_CHARACTERS }) {
+  const allRows = rows ?? parseCsvRows(text);
+  const headers = allRows[0] || [];
+  const dataRows = allRows.slice(1);
+  const colCount = allRows.reduce((max, r) => Math.max(max, r.length), 0);
+  clear(stage);
+  const frame = addElement(stage, "div", "view view-csv");
+  const toolbar = addElement(frame, "div", "csv-toolbar");
+  const summary = addElement(toolbar, "p", "csv-summary");
+  const search = addElement(toolbar, "input", "csv-search");
+  search.type = "search";
+  search.placeholder = "Search rows…";
+  search.setAttribute("aria-label", "Search CSV rows");
+
+  const scroll = addElement(frame, "div", "csv-scroll");
+  const table = addElement(scroll, "table", "csv-table");
+  const thead = addElement(table, "thead", "");
+  const headerRow = addElement(thead, "tr", "");
+  for (let c = 0; c < colCount; c += 1) {
+    addElement(headerRow, "th", "").textContent = headers[c] ?? `Column ${c + 1}`;
+  }
+  const tbody = addElement(table, "tbody", "");
+
+  const pager = addElement(frame, "div", "csv-pager");
+  const prevBtn = addElement(pager, "button", "reader-step");
+  prevBtn.type = "button";
+  prevBtn.textContent = "Previous";
+  const pageStatus = addElement(pager, "span", "csv-page-status");
+  const nextBtn = addElement(pager, "button", "reader-step");
+  nextBtn.type = "button";
+  nextBtn.textContent = "Next";
+
+  let query = "";
+  let filtered = dataRows;
+  let page = 0;
+
+  function draw() {
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / CSV_PAGE_SIZE));
+    if (page >= totalPages) page = totalPages - 1;
+    const start = page * CSV_PAGE_SIZE;
+    const slice = filtered.slice(start, start + CSV_PAGE_SIZE);
+    for (const r of slice) {
+      const tr = addElement(tbody, "tr", "");
+      for (let c = 0; c < colCount; c += 1) {
+        addElement(tr, "td", "").textContent = r[c] ?? "";
+      }
+    }
+    const base = truncated
+      ? `Showing first ${dataRows.length} complete rows (partial preview) · ${colCount} ${colCount === 1 ? "column" : "columns"}`
+      : `${dataRows.length} rows · ${colCount} ${colCount === 1 ? "column" : "columns"}`;
+    summary.textContent = query
+      ? `${filtered.length} ${filtered.length === 1 ? "match" : "matches"}${truncated ? " in preview" : ""} · ${base}`
+      : base;
+    pageStatus.textContent = `Page ${page + 1} of ${totalPages}`;
+    prevBtn.disabled = page === 0;
+    nextBtn.disabled = page + 1 >= totalPages;
+    pager.hidden = totalPages <= 1;
+  }
+
+  search.addEventListener("input", () => {
+    query = search.value.trim().toLowerCase();
+    filtered = query
+      ? dataRows.filter((r) => r.some((cell) => String(cell || "").toLowerCase().includes(query)))
+      : dataRows;
+    page = 0;
+    draw();
+  });
+  prevBtn.addEventListener("click", () => {
+    if (page > 0) {
+      page -= 1;
+      draw();
+      scroll.scrollTop = 0;
+    }
+  });
+  nextBtn.addEventListener("click", () => {
+    if ((page + 1) * CSV_PAGE_SIZE < filtered.length) {
+      page += 1;
+      draw();
+      scroll.scrollTop = 0;
+    }
+  });
+  draw();
+  if (truncated) {
+    addElement(frame, "p", "view-note").textContent =
+      `Showing complete rows from the first ${maxCharacters.toLocaleString("en-US")} characters of this CSV file. Search and row counts cover this preview only.`;
+  }
+  return { release() {} };
+}
+
+/** Shows a text file, CSV as a searchable table, fixed-width when source text. */
+export function renderText({ stage, bytes, contentType, maxCharacters = MAX_TEXT_CHARACTERS }) {
   const decoded = decodeText(bytes);
-  const shown = decoded.length > MAX_TEXT_CHARACTERS ? decoded.slice(0, MAX_TEXT_CHARACTERS) : decoded;
+  if (baseContentType(contentType) === "text/csv") {
+    const preview = parseCsvPreview(decoded, maxCharacters);
+    return renderCsv({ stage, rows: preview.rows, truncated: preview.truncated, maxCharacters });
+  }
+  const shown = decoded.length > maxCharacters ? decoded.slice(0, maxCharacters) : decoded;
   clear(stage);
   const frame = addElement(stage, "div", "view view-text");
   const body = addElement(frame, "pre", "text-sheet");
@@ -197,7 +393,7 @@ export function renderText({ stage, bytes, contentType }) {
   body.textContent = shown;
   if (shown.length < decoded.length) {
     addElement(frame, "p", "view-note").textContent =
-      `Showing the first ${MAX_TEXT_CHARACTERS.toLocaleString("en-US")} characters of this file.`;
+      `Showing the first ${maxCharacters.toLocaleString("en-US")} characters of this file.`;
   }
   return { release() {} };
 }
@@ -224,8 +420,18 @@ async function loadPdfLibrary() {
   return library;
 }
 
+function isCancelledRender(error) {
+  return error?.name === "RenderingCancelledException";
+}
+
 /** Shows a document one page at a time. */
-export async function renderPdf({ stage, bytes, setStatus = () => {}, loadLibrary = loadPdfLibrary }) {
+export async function renderPdf({
+  stage,
+  bytes,
+  setStatus = () => {},
+  loadLibrary = loadPdfLibrary,
+  onError = null,
+}) {
   const library = await loadLibrary();
   let document_ = null;
   try {
@@ -257,27 +463,97 @@ export async function renderPdf({ stage, bytes, setStatus = () => {}, loadLibrar
     fail(NOT_A_DOCUMENT);
   }
   let task = null;
+  let zoom = 1;
+  let currentIndex = 0;
+  let baseCssWidth = 0;
+  let renderGeneration = 0;
+  let released = false;
+  let renderQueue = Promise.resolve();
 
-  async function show(index) {
-    setStatus(`Drawing page ${index + 1} of ${count}...`);
+  function scheduleDraw(index, { reportError = false } = {}) {
+    currentIndex = index;
+    const gen = ++renderGeneration;
     task?.cancel?.();
     task = null;
-    const page = await document_.getPage(index + 1);
-    const natural = page.getViewport({ scale: 1 });
-    const scale = Math.min(2, MAX_PAGE_CANVAS_PIXELS / Math.max(natural.width, natural.height));
-    const viewport = page.getViewport({ scale: scale > 0 ? scale : 1 });
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
-    task = page.render({ canvasContext: context, viewport });
-    await task.promise;
-    task = null;
-    page.cleanup?.();
-    setStatus("");
+    const run = renderQueue.then(async () => {
+      if (released || gen !== renderGeneration) return;
+      setStatus(`Drawing page ${index + 1} of ${count}...`);
+      const page = await document_.getPage(index + 1);
+      if (released || gen !== renderGeneration) {
+        page.cleanup?.();
+        return;
+      }
+      const natural = page.getViewport({ scale: 1 });
+      const baseScale = Math.min(2, MAX_PAGE_CANVAS_PIXELS / Math.max(natural.width, natural.height));
+      const scale = Math.min(
+        Math.max(0.5, baseScale * zoom),
+        MAX_PAGE_CANVAS_PIXELS / Math.max(natural.width, natural.height),
+      );
+      const viewport = page.getViewport({ scale: scale > 0 ? scale : 1 });
+      if (zoom === 1 || !baseCssWidth) {
+        const parentStyle = canvas.parentElement ? getComputedStyle(canvas.parentElement) : null;
+        const horizontalPadding = parentStyle
+          ? (parseFloat(parentStyle.paddingLeft) || 0) + (parseFloat(parentStyle.paddingRight) || 0)
+          : 32;
+        const fitWidth = canvas.parentElement?.clientWidth
+          ? Math.max(120, canvas.parentElement.clientWidth - horizontalPadding)
+          : natural.width * baseScale;
+        baseCssWidth = Math.min(natural.width * baseScale, fitWidth);
+      }
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      if (zoom === 1) {
+        canvas.style.width = "";
+        canvas.style.maxWidth = "";
+        canvas.style.maxHeight = "";
+      } else {
+        canvas.style.width = `${Math.max(1, Math.round(baseCssWidth * zoom))}px`;
+        canvas.style.maxWidth = "none";
+        canvas.style.maxHeight = "none";
+      }
+      const activeTask = page.render({ canvasContext: context, viewport });
+      task = activeTask;
+      try {
+        await activeTask.promise;
+        if (task === activeTask) task = null;
+        page.cleanup?.();
+        if (!released && gen === renderGeneration) {
+          setStatus("");
+        }
+      } catch (error) {
+        if (task === activeTask) task = null;
+        page.cleanup?.();
+        if (released || gen !== renderGeneration || isCancelledRender(error)) {
+          return;
+        }
+        setStatus("");
+        if (reportError) {
+          onError?.(error);
+          return;
+        }
+        throw error;
+      }
+    });
+    renderQueue = run.catch(() => {});
+    return run;
+  }
+
+  function show(index) {
+    return scheduleDraw(index);
+  }
+
+  function setZoom(next) {
+    zoom = Math.min(2.5, Math.max(0.5, Math.round(next * 100) / 100));
+    void scheduleDraw(currentIndex, { reportError: true }).catch(() => {});
+    return zoom;
   }
 
   return {
     pager: { count, unit: "Page", show },
+    setZoom,
     release() {
+      released = true;
+      renderGeneration += 1;
       task?.cancel?.();
       task = null;
       document_.destroy?.();

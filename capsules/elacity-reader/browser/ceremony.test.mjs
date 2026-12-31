@@ -16,6 +16,7 @@ import {
   OPEN_PROGRESS_SCHEMA,
   POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
+  buildInboxOpenMessage,
   buyerFacingReaderMessage,
   createReaderController,
   readOpenProgress,
@@ -57,6 +58,7 @@ test("the typed open state is read from the answer, never from its sentence", ()
     resumable: true,
     awaitsPerson: true,
     connectorId: "metamask",
+    approvalRequestId: "approval-7",
     expiresAt: 1_000_290,
     readyAt: 0,
   });
@@ -98,9 +100,13 @@ test("the waiting sentence names where to go, and is this reader's own wording",
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
 
   const noConnector = readOpenProgress(progressPayload({ connector_id: null }));
-  assert.match(waitingMessage(noConnector), /your wallet/);
+  assert.match(waitingMessage(noConnector), /Inbox or Wallet/);
+  assert.equal(
+    waitingMessage(noConnector),
+    "Approve opening this file in Inbox or Wallet. It opens on its own once you do.",
+  );
 
-  // A managed account is waiting too, and asks the person for nothing.
+  // Backward compatibility when an older server explicitly sends awaits_person: false.
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
 });
@@ -160,6 +166,7 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
   };
   const windowListeners = {};
   const windowObject = {
+    parent: {},
     addEventListener(name, handler) {
       (windowListeners[name] ||= []).push(handler);
     },
@@ -178,7 +185,7 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
         body: JSON.parse(options.body),
         token: options.headers["x-elastos-home-token"],
       });
-      const reply = replies.shift();
+      const reply = await replies.shift();
       if (!reply) throw new Error("no reply queued");
       return {
         ok: reply.ok !== false,
@@ -188,8 +195,8 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
     urlObject: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
     render,
     nowSeconds: () => clock,
-    setTimeoutImpl: (handler) => {
-      timers.push(handler);
+    setTimeoutImpl: (handler, delay) => {
+      timers.push({ handler, delay });
       return timers.length;
     },
     clearTimeoutImpl: () => {},
@@ -211,11 +218,25 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
     /** Runs every timer the controller set, the way a clock eventually would. */
     async tick() {
       const pending = timers.splice(0, timers.length);
-      for (const handler of pending) handler();
+      for (const { handler } of pending) handler();
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
     },
     pendingTimers: () => timers.length,
+    delays: () => timers.map(timer => timer.delay),
+    walletChanged() {
+      for (const handler of windowListeners.message || []) {
+        handler({
+          source: windowObject.parent,
+          origin: "null",
+          data: {
+            type: "elastos:runtime-events",
+            schema: "elastos.home.runtime-events/v1",
+            events: [{ kind: "wallet.requests.changed", scope: "wallet", at: clock }],
+          },
+        });
+      }
+    },
   };
 }
 
@@ -310,6 +331,38 @@ test("an open waiting on the wallet keeps waiting, and opens once the person ans
   assert.equal(state.failed, false);
   assert.equal(state.waiting, false, "the waiting stops once the file is open");
   assert.equal(world.controller.getSession().contentType, "text/plain");
+});
+
+test("a denied open explains lost access or the correct viewer without a retry or read", async () => {
+  const lost = "This account no longer holds access to this item";
+  const viewer = "Open this item in Elacity Player";
+  const fallback = "This account cannot open this item.";
+  for (const [detail, expected, ok] of [
+    [lost, lost, true],
+    [viewer, viewer, false],
+    ["This item belongs to a different account", "This item belongs to a different account", true],
+    [lost + " (diagnostic data)", fallback, false],
+    [null, fallback, true],
+  ]) {
+    const payload = {
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody open is denied before purchase",
+      detail,
+      open_progress: {
+        schema: OPEN_PROGRESS_SCHEMA,
+        stage: "denied",
+        resumable: false,
+        awaits_person: false,
+      },
+    };
+    const world = harness({ replies: [{ ok, payload }] });
+    await world.controller.open();
+    assert.equal(world.statusText(), expected);
+    assert.equal(world.controller.getState().retryOffered, false);
+    assert.equal(world.pendingTimers(), 0);
+    assert.deepEqual(world.requests.map(({ url }) => url), ["/api/provider/object/open_viewer"]);
+  }
 });
 
 test("a refusal Runtime calls final stops at once and offers nothing to press", async () => {
@@ -757,6 +810,46 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(opensOf(world).length, 3);
   assert.deepEqual(opensOf(world)[2].body, opensOf(world)[1].body);
   assert.equal(world.controller.getSession().viewerSessionHandle, RENEWED);
+});
+
+test("a Wallet change during a renewal retry wakes the same part exactly once", async () => {
+  const pending = { ok: false, payload: progressPayload() };
+  let answer;
+  const retry = new Promise(resolve => { answer = resolve; });
+  const world = harness({
+    replies: [
+      sizedOpenReply(2, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      renewalRequired(),
+      pending,
+      retry,
+      pending,
+      renewedOpenReply(2, 5),
+      renewedPartReply(1, 5),
+    ],
+  });
+  const opening = world.controller.open();
+  await settle();
+  assert.deepEqual(world.delays(), [2000]);
+  await world.tick();
+  assert.equal(opensOf(world).length, 3);
+  world.walletChanged();
+  world.walletChanged();
+  assert.equal(opensOf(world).length, 3, "one renewal at a time");
+  answer(pending);
+  await settle();
+  assert.deepEqual(world.delays(), [0], "a late pending reply must not delay approval");
+  await world.tick();
+  assert.deepEqual(world.delays(), [2000], "duplicate events coalesce and the normal delay returns");
+  await world.tick();
+  await opening;
+  assert.equal(opensOf(world).length, 5);
+  assert.equal(world.controller.getState().failed, false);
+  const reads = world.requests.filter(request => request.url.endsWith("read_viewer"));
+  assert.deepEqual(
+    reads.map(({ body }) => [body.chunk_index, body.viewer_session_handle]),
+    [[0, HANDLE], [1, HANDLE], [1, RENEWED]],
+  );
 });
 
 test("an early read error is not a reopen: no extra open, no Wallet", async () => {
@@ -1279,4 +1372,18 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
     2,
   );
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("readOpenProgress extracts approvalRequestId and builds request-specific Inbox target payload", () => {
+  const progress = readOpenProgress(progressPayload({ connector_id: "", approval_request_id: "approval-read-9" }));
+  assert.equal(progress.approvalRequestId, "approval-read-9");
+  assert.deepEqual(
+    buildInboxOpenMessage({ homeToken: TOKEN, approvalRequestId: progress.approvalRequestId }),
+    {
+      type: "home:open-target",
+      target: "inbox",
+      query: { notification_id: "wallet-approval-request:approval-read-9" },
+      homeToken: TOKEN,
+    },
+  );
 });

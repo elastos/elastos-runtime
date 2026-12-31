@@ -12,13 +12,13 @@ import {
   chainLabel,
   methodForAccount,
   readText,
-} from "./wallet-format.js?v=wallet-20260720k";
+} from "./wallet-format.js?v=wallet-20261230b";
 import {
   actionButton,
   methodMark,
   walletDisplayMark,
   textNode,
-} from "./wallet-render.js?v=wallet-20260720k";
+} from "./wallet-render.js?v=wallet-20261230b";
 import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 
@@ -45,7 +45,7 @@ export function createWalletPreferences({
 
   let methodsKey;
   let privacyMode = readStoredBoolean("wallet.privacy");
-  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "btc", ["btc", "usd", "ela"]);
+  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "usd", ["usd", "btc", "ela"]);
   let activeDrawer = "";
   let drawerCloseTimer = 0;
   const DRAWER_MS = 320;
@@ -291,7 +291,7 @@ export function createWalletPreferences({
         existing?.remove();
         head.append(actionButton(label, "walletOpenMethod", method.target, true));
       }
-    } else if (method.connected.length > 0 || method.id === "passkey") {
+    } else if (method.connected.length > 0) {
       existing?.remove();
       if (!chip) head.append(textNode("span", "Connected", "wallet-method-chip"));
     } else {
@@ -360,7 +360,7 @@ export function createWalletPreferences({
         ? method.openLabel || "Open"
         : method.addLabel || "Add";
       row.append(actionButton(label, "walletOpenMethod", method.target, true));
-    } else if (method.connected.length > 0 || method.id === "passkey") {
+    } else if (method.connected.length > 0) {
       row.append(textNode("span", "Connected", "wallet-method-chip"));
     }
     return row;
