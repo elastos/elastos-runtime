@@ -323,6 +323,8 @@ const TRANSACTION_OPERATION_TITLES = {
   protected_content_resale_list: "List for resale",
   protected_content_resale_cancel: "Cancel resale listing",
   protected_content_resale_revoke: "Revoke resale approval",
+  marketplace_subscription_approval: "Subscription spending limit",
+  marketplace_subscription_subscribe: "Channel subscription",
 };
 
 export function hasKnownOperationTitle(request) {

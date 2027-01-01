@@ -1563,8 +1563,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       els.mediaTabs.hidden = !state.protectedContent;
     }
     if (els.mediaSubscriptionsShortcut) {
-      // Unfinished Subscriptions stay hidden until native in-Home support ships.
-      els.mediaSubscriptionsShortcut.hidden = true;
+      els.mediaSubscriptionsShortcut.hidden = !state.protectedContent;
     }
     if (typeof syncLibraryShortcuts === "function") {
       syncLibraryShortcuts();

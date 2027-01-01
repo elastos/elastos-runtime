@@ -31,10 +31,15 @@ test("UX guardrails pass on current repository", () => {
   assert.deepEqual(runAllGuardrails(ROOT), []);
 });
 
-test("Marketplace hides Subscribe on state=none while keeping Yours and Subscribed", () => {
-  assert.equal(shopActionMarkup({ address: "0x0000000000000000000000000000000000000001", state: "none", plans: [] }), "");
-  assert.match(shopActionMarkup({ address: "0x0000000000000000000000000000000000000001", state: "owned", plans: [] }), />Yours</);
-  assert.match(shopActionMarkup({ address: "0x0000000000000000000000000000000000000001", state: "subscribed", plans: [] }), />Subscribed</);
+test("Marketplace offers native Subscribe only for subscribable plans while keeping Yours and Subscribed", () => {
+  const addr = "0x0000000000000000000000000000000000000001";
+  const plan = { planId: 1, label: "Month", price: "0x4c4b40", payToken: addr };
+  assert.equal(shopActionMarkup({ address: addr, state: "none", plans: [] }), "");
+  const subscribe = shopActionMarkup({ address: addr, state: "none", plans: [plan] });
+  assert.match(subscribe, /data-action="subscribe-channel"/);
+  assert.doesNotMatch(subscribe, /ela\.city/);
+  assert.match(shopActionMarkup({ address: addr, state: "owned", plans: [plan] }), />Yours</);
+  assert.match(shopActionMarkup({ address: addr, state: "subscribed", plans: [plan] }), />Subscribed</);
 });
 
 test("Inbox inboxEntryText preserves ordinary wallet approval prices and titles", () => {

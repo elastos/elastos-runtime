@@ -255,6 +255,14 @@ test("requestTitle reuses Inbox operation labels for protected-content requests"
     "Cancel resale listing",
   );
   assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "marketplace_subscription_approval" }),
+    "Subscription spending limit",
+  );
+  assert.equal(
+    requestTitle({ intent: "transaction_intent", product_operation: "marketplace_subscription_subscribe" }),
+    "Channel subscription",
+  );
+  assert.equal(
     requestTitle({ intent: "protected_content_rights_signature" }),
     "Playback access",
   );

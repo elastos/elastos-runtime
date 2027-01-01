@@ -107,9 +107,9 @@ export function checkMarketplaceGuardrails(root = ROOT) {
     path.join(root, "capsules/marketplace/browser/src/shop-card.js"),
     "utf8",
   );
-  if (/data-action=["']subscribe-channel["']/.test(shopCard)) {
+  if (/Subscribe on ela\.city/.test(shopCard)) {
     failures.push(
-      "capsules/marketplace/browser/src/shop-card.js exposes unfinished subscribe-channel action",
+      "capsules/marketplace/browser/src/shop-card.js redirects Subscribe externally to ela.city",
     );
   }
   const marketJs = fs.readFileSync(
