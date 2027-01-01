@@ -170,7 +170,7 @@ test("first-run Save Recovery Kit opens System Security focused on password with
     await page.goto(`${server.baseUrl}/fixture?settings=${encodeURIComponent(route)}`);
     const frame = page.frameLocator("#system-frame");
     await frame.locator("#recovery-download:not([disabled])").waitFor({ timeout: 5000 });
-    await frame.locator(".pc2-card-sublabel").filter({ hasText: "Add a password." }).waitFor({ state: "visible" });
+    await frame.locator(".pc2-card-sublabel").filter({ hasText: "Without a password, anyone with this file can restore your account and wallet." }).waitFor({ state: "visible" });
 
     assert.equal(
       await frame.locator(":focus").getAttribute("id"),

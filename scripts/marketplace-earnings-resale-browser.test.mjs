@@ -396,7 +396,7 @@ for (const engineName of ["chromium", "webkit"]) {
       await page.goto(`${fixture.baseUrl}/apps/marketplace/index.html?home_origin=${encodeURIComponent(fixture.baseUrl)}#home_token=test-token`);
       await page.locator('[data-media-tab="earnings"]').first().click();
       const view = page.locator(".earnings-view");
-      const withdraw = view.getByRole("button", { name: "Withdraw all USDC" });
+      const withdraw = view.getByRole("button", { name: "Withdraw 1.9 USDC" });
       await withdraw.waitFor();
       account = other; // Wallet changed without hiding Marketplace.
       await withdraw.click();
@@ -785,7 +785,7 @@ for (const engineName of ["chromium", "webkit"]) {
         const view = page.locator(".earnings-view");
         assert.doesNotMatch(await view.innerText(), /0x[0-9a-f]{4}|settle on chain|network gas/i);
         assert.match(await view.innerText(), /Network fees apply/);
-        assert.equal(await view.getByRole("button", { name: "Withdraw all USDC" }).count(), 1);
+        assert.equal(await view.getByRole("button", { name: "Withdraw 1.9 USDC" }).count(), 1);
         const wallet = view.locator("details").filter({ hasText: ACCOUNT });
         const item = view.locator(".earnings-item details").filter({ hasText: OP_A });
         const posts = fixture.calls.withdrawPost;
@@ -820,7 +820,7 @@ for (const engineName of ["chromium", "webkit"]) {
         await page.locator(".pc2-card").first().waitFor();
         await page.locator('[data-media-tab="earnings"]').click();
         await page.waitForSelector(".earnings-dashboard-cards");
-        await page.getByRole("button", { name: "Withdraw all USDC", exact: true }).waitFor();
+        await page.getByRole("button", { name: "Withdraw 1.9 USDC", exact: true }).waitFor();
         const withdrawCallsBefore = fixture.calls.withdrawPost;
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');
         await page.waitForSelector('[data-action="check-earnings-status"]');
@@ -837,7 +837,7 @@ for (const engineName of ["chromium", "webkit"]) {
         }, { times: 1 });
         await page.click('[data-action="check-earnings-status"]');
         await earningsView.getByText(/waiting for network confirmation/).waitFor();
-        assert.doesNotMatch(await earningsView.innerText(), /Approve withdrawal|Withdraw all USDC/);
+        assert.doesNotMatch(await earningsView.innerText(), /Approve withdrawal|Withdraw 1\.9 USDC/);
         assert.equal(await earningsView.getByRole("button", { name: "Resume withdrawal" }).count(), 1);
         assert.equal(fixture.calls.withdrawPost, postsBeforeCheck, "Check status must stay observational");
         await page.click('[data-action="withdraw-earnings"][data-pay-token="' + USDC + '"]');

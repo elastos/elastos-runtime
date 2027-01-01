@@ -340,7 +340,7 @@ test("a paused viewer can seek beyond the first buffered fragment", async () => 
     browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
     const page = await browser.newPage();
     // Hold the second video read so the browser cannot learn the duration
-    // from endOfStream. Discard it once the seek requests a new session.
+    // from endOfStream. Discard it once the seek repositions inside the active session.
     let held = false;
     await page.route("**/read_viewer", async (route) => {
       const request = route.request();
@@ -368,7 +368,7 @@ test("a paused viewer can seek beyond the first buffered fragment", async () => 
     release.resolve();
     await page.waitForFunction(() => !document.querySelector("video").seeking, null, { timeout: 10000 });
     assert.equal(await video.evaluate((v) => v.paused && Math.abs(v.currentTime - 2.5) < 0.1), true);
-    assert.equal(home.calls.open_viewer, 2);
+    assert.equal(home.calls.open_viewer, 1);
   } finally {
     release.resolve();
     await browser?.close();

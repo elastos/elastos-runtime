@@ -375,7 +375,6 @@ async function assertRecipient(wallet, expected) {
 
 async function openSendAndSubmit(wallet, amount, { clickLabel = 'Sign' } = {}) {
   await wallet.locator('#wallet-send').click();
-  await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
   await wallet.locator('.wallet-flow-form input[name="amount"]').fill(amount);
   await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
   await wallet.getByRole('button', { name: 'Review', exact: true }).click();
@@ -408,13 +407,12 @@ for (const engine of ['chromium', 'webkit']) {
       // USDC must not appear as a native send asset.
       await wallet.locator('#wallet-send').click();
       await wallet.getByRole('heading', { name: 'Send' }).waitFor();
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).waitFor();
+      await wallet.locator('.wallet-flow-form input[name="amount"]').waitFor();
       assert.equal(
         await wallet.locator('#wallet-hero-back button', { hasText: 'USDC' }).count(),
         0,
         `${engine}: USDC must not be offered as a native Send asset`,
       );
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
       // Two recipients can have the same first and last characters.
       await page.setViewportSize({ width: 320, height: 568 });
       for (const recipient of [RECIPIENT, `0x2222${'a'.repeat(32)}2222`]) {
@@ -517,7 +515,6 @@ for (const engine of ['chromium', 'webkit']) {
 
       // Opening Send review for the same target warns and allows explicit new payment or status check.
       await wallet.locator('#wallet-send').click();
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
       await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.07');
       await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
       await wallet.getByRole('button', { name: 'Review', exact: true }).click();
@@ -556,7 +553,6 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.locator('#wallet-hero-back').waitFor({ state: 'hidden' });
 
       await wallet.locator('#wallet-send').click();
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
       await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.08');
       await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
       await wallet.getByRole('button', { name: 'Review', exact: true }).click();
@@ -591,7 +587,6 @@ for (const engine of ['chromium', 'webkit']) {
       await wallet.getByRole('button', { name: 'Cancel', exact: true }).click();
       await wallet.locator('#wallet-hero-back').waitFor({ state: 'hidden' });
       await wallet.locator('#wallet-send').click();
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
       await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.09');
       await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
       await wallet.getByRole('button', { name: 'Review', exact: true }).click();
@@ -697,7 +692,6 @@ for (const engine of ['chromium', 'webkit']) {
 
       // Reopening Send -> Review for identical terms while reconcile fails must keep send disabled.
       await wallet.locator('#wallet-send').click();
-      await wallet.getByRole('button', { name: /0\.5 ETH/ }).click();
       await wallet.locator('.wallet-flow-form input[name="amount"]').fill('0.06');
       await wallet.locator('.wallet-flow-form input[name="to"]').fill(RECIPIENT);
       await wallet.getByRole('button', { name: 'Review', exact: true }).click();
