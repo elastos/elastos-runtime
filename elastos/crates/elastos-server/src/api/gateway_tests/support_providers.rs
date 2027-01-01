@@ -6492,6 +6492,18 @@ impl MockWalletProvider {
                         }
                     }));
                 }
+                let reason = required_test_str(request, "reason")?;
+                let trimmed_reason = reason.trim();
+                if trimmed_reason.is_empty()
+                    || trimmed_reason.len() > 160
+                    || trimmed_reason.chars().any(char::is_control)
+                {
+                    return Ok(json!({
+                        "status": "error",
+                        "code": "invalid_request",
+                        "message": "reason must be 1-160 characters and contain no control characters"
+                    }));
+                }
                 let approval = json!({
                     "schema": "elastos.wallet.approval_request/v1",
                     "request_id": request_id,
@@ -6503,7 +6515,7 @@ impl MockWalletProvider {
                     "capsule_id": required_test_str(request, "capsule_id")?,
                     "requested_by_actor": required_test_str(request, "capsule_id")?,
                     "resource": required_test_str(request, "resource")?,
-                    "reason": required_test_str(request, "reason")?,
+                    "reason": reason,
                     "account_id": account_id,
                     "chain_namespace": chain_namespace,
                     "address": account.get("address").cloned().unwrap_or(json!("0x0")),

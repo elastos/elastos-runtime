@@ -222,16 +222,26 @@ async fn read_channel_subscription(
     Ok(read)
 }
 
-/// Formats a canonical `0x`-prefixed hex duration in seconds into readable units.
+/// Matches `capsules/wallet-provider/src/validation.rs` `validate_reason`.
+const MAX_WALLET_APPROVAL_REASON_BYTES: usize = 160;
+
+fn short_evm_address(address: &str) -> String {
+    let trimmed = address.trim();
+    if trimmed.len() == 42 && trimmed.is_ascii() {
+        format!("{}..{}", &trimmed[..8], &trimmed[36..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a canonical `0x`-prefixed hex duration in seconds into compact
+/// readable units (always <= 13 bytes across all uint256 values).
 fn format_subscription_duration_label(duration_hex: &str) -> String {
     let Some(raw) = duration_hex
         .trim()
         .strip_prefix("0x")
         .or_else(|| duration_hex.trim().strip_prefix("0X"))
     else {
-        return duration_hex.to_string();
-    };
-    let Ok(secs) = u128::from_str_radix(raw, 16) else {
         return duration_hex.to_string();
     };
     let format_unit = |count: u128, singular: &str, plural: &str| {
@@ -241,14 +251,24 @@ fn format_subscription_duration_label(duration_hex: &str) -> String {
             format!("{count} {plural}")
         }
     };
+    let Ok(secs) = u128::from_str_radix(raw, 16) else {
+        return ">10000 years".to_string();
+    };
+    if secs > 3_650_000 * 86_400 {
+        return ">10000 years".to_string();
+    }
     if secs > 0 && secs.is_multiple_of(86_400) {
         format_unit(secs / 86_400, "day", "days")
-    } else if secs > 0 && secs.is_multiple_of(3_600) {
+    } else if secs > 0 && secs < 86_400 * 100 && secs.is_multiple_of(3_600) {
         format_unit(secs / 3_600, "hour", "hours")
-    } else if secs > 0 && secs.is_multiple_of(60) {
+    } else if secs > 0 && secs < 3_600 * 100 && secs.is_multiple_of(60) {
         format_unit(secs / 60, "minute", "minutes")
-    } else {
+    } else if secs < 3_600 {
         format_unit(secs, "second", "seconds")
+    } else if secs >= 86_400 {
+        format!("~{}", format_unit(secs / 86_400, "day", "days"))
+    } else {
+        format!("~{}", format_unit(secs / 3_600, "hour", "hours"))
     }
 }
 
@@ -257,18 +277,26 @@ fn format_subscription_amount_label(
     token_display: Option<&(String, u8)>,
 ) -> String {
     if let Some((symbol, decimals)) = token_display {
-        let symbol = symbol.trim();
-        if !symbol.is_empty() {
-            if let Some(amount) =
-                super::gateway_provider_proxy::format_hex_token_amount(&terms.price, *decimals)
-            {
-                return format!("{amount} {symbol}");
+        let cleaned: String = symbol
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            let end = trimmed.floor_char_boundary(16.min(trimmed.len()));
+            let capped_symbol = trimmed[..end].trim_end();
+            if !capped_symbol.is_empty() {
+                if let Some(amount) =
+                    super::gateway_provider_proxy::format_hex_token_amount(&terms.price, *decimals)
+                {
+                    return format!("{amount} {capped_symbol}");
+                }
             }
         }
     }
     let raw = super::gateway_provider_proxy::format_hex_token_amount(&terms.price, 0)
         .unwrap_or_else(|| terms.price.clone());
-    format!("{raw} units of {}", terms.pay_token)
+    format!("{raw} units of {}", short_evm_address(&terms.pay_token))
 }
 
 fn subscription_approval_reason(
@@ -277,7 +305,7 @@ fn subscription_approval_reason(
     amount_label: &str,
 ) -> String {
     let duration = format_subscription_duration_label(&record.terms.duration);
-    if stage == "approval" {
+    let primary = if stage == "approval" {
         format!(
             "Approve {amount_label} spending limit (step 1 of 2) for channel {} plan #{} ({duration})",
             record.channel, record.terms.plan_id
@@ -287,16 +315,33 @@ fn subscription_approval_reason(
             "Subscribe to channel {} plan #{} for {amount_label} ({duration})",
             record.channel, record.terms.plan_id
         )
+    };
+    if primary.len() <= MAX_WALLET_APPROVAL_REASON_BYTES {
+        return primary;
+    }
+    let short_channel = short_evm_address(&record.channel);
+    if stage == "approval" {
+        format!(
+            "Approve {amount_label} (1/2) ch {short_channel} #{} ({duration})",
+            record.terms.plan_id
+        )
+    } else {
+        format!(
+            "Subscribe ch {short_channel} #{} for {amount_label} ({duration})",
+            record.terms.plan_id
+        )
     }
 }
 
 fn extract_subscription_approval_reason_amount_label(reason: &str) -> Option<String> {
     if let Some(rest) = reason.strip_prefix("Approve ") {
-        let (label, _) = rest.split_once(" spending limit (step 1 of 2) for channel ")?;
-        let label = label.trim();
+        let label = rest
+            .split_once(" spending limit (step 1 of 2) for channel ")
+            .or_else(|| rest.split_once(" (1/2) ch "))
+            .map(|(label, _)| label.trim())?;
         return (!label.is_empty()).then(|| label.to_string());
     }
-    if reason.starts_with("Subscribe to channel ") {
+    if reason.starts_with("Subscribe to channel ") || reason.starts_with("Subscribe ch ") {
         let (_, tail) = reason.split_once(" for ")?;
         let (label, _) = tail.rsplit_once(" (")?;
         let label = label.trim();
@@ -1082,18 +1127,29 @@ mod tests {
         assert_eq!(format_subscription_duration_label("0xa8c"), "45 minutes");
         assert_eq!(format_subscription_duration_label("0x5a"), "90 seconds");
         assert_eq!(format_subscription_duration_label("0x1"), "1 second");
+        assert_eq!(
+            format_subscription_duration_label(
+                "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            ),
+            ">10000 years"
+        );
+        assert_eq!(format_subscription_duration_label("0x15181"), "~1 day");
+        assert_eq!(format_subscription_duration_label("0xe11"), "~1 hour");
 
         let unknown_token = "0x5555555555555555555555555555555555555555";
         let record = sample_record("0xf4240", unknown_token, "0x278d00");
         let unknown_label = format_subscription_amount_label(&record.terms, None);
-        assert_eq!(unknown_label, format!("1000000 units of {unknown_token}"));
+        assert_eq!(unknown_label, "1000000 units of 0x555555..555555");
 
         let approval_reason = subscription_approval_reason(&record, "approval", &unknown_label);
+        assert!(
+            approval_reason.len() <= MAX_WALLET_APPROVAL_REASON_BYTES,
+            "approval len={}",
+            approval_reason.len()
+        );
         assert_eq!(
             approval_reason,
-            format!(
-                "Approve 1000000 units of {unknown_token} spending limit (step 1 of 2) for channel 0x0000000000000000000000000000000000c0ffee plan #3 (30 days)"
-            )
+            "Approve 1000000 units of 0x555555..555555 spending limit (step 1 of 2) for channel 0x0000000000000000000000000000000000c0ffee plan #3 (30 days)"
         );
         assert_eq!(
             extract_subscription_approval_reason_amount_label(&approval_reason).as_deref(),
@@ -1101,16 +1157,56 @@ mod tests {
         );
 
         let subscribe_reason = subscription_approval_reason(&record, "subscribe", &unknown_label);
+        assert!(
+            subscribe_reason.len() <= MAX_WALLET_APPROVAL_REASON_BYTES,
+            "subscribe len={}",
+            subscribe_reason.len()
+        );
         assert_eq!(
             subscribe_reason,
-            format!(
-                "Subscribe to channel 0x0000000000000000000000000000000000c0ffee plan #3 for 1000000 units of {unknown_token} (30 days)"
-            )
+            "Subscribe to channel 0x0000000000000000000000000000000000c0ffee plan #3 for 1000000 units of 0x555555..555555 (30 days)"
         );
         assert_eq!(
             extract_subscription_approval_reason_amount_label(&subscribe_reason).as_deref(),
             Some(unknown_label.as_str())
         );
+
+        // Adversarial worst case: u256::MAX price + u256::MAX duration + plan_id 255 + unknown token.
+        let max_u256 = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let max_u256_dec =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let mut extreme = sample_record(max_u256, unknown_token, max_u256);
+        extreme.terms.plan_id = u8::MAX;
+        let extreme_label = format_subscription_amount_label(&extreme.terms, None);
+        assert_eq!(
+            extreme_label,
+            format!("{max_u256_dec} units of 0x555555..555555")
+        );
+
+        let extreme_approval = subscription_approval_reason(&extreme, "approval", &extreme_label);
+        let extreme_subscribe = subscription_approval_reason(&extreme, "subscribe", &extreme_label);
+        assert!(
+            extreme_approval.len() <= MAX_WALLET_APPROVAL_REASON_BYTES,
+            "extreme approval len={}: {extreme_approval}",
+            extreme_approval.len()
+        );
+        assert!(
+            extreme_subscribe.len() <= MAX_WALLET_APPROVAL_REASON_BYTES,
+            "extreme subscribe len={}: {extreme_subscribe}",
+            extreme_subscribe.len()
+        );
+        for text in [&extreme_approval, &extreme_subscribe] {
+            assert!(text.contains(max_u256_dec));
+            assert!(text.contains("0x555555..555555"));
+            assert!(text.contains("0x000000..c0ffee"));
+            assert!(text.contains("#255"));
+            assert!(text.contains(">10000 years"));
+            assert_eq!(
+                extract_subscription_approval_reason_amount_label(text).as_deref(),
+                Some(extreme_label.as_str())
+            );
+        }
+
         assert_eq!(
             extract_subscription_approval_reason_amount_label("Subscribe to a channel"),
             None

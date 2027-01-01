@@ -627,3 +627,74 @@ async fn subscribe_plan_discloses_terms_in_wallet_and_inbox_for_erc20_and_native
         "{native_inbox}"
     );
 }
+
+const UNKNOWN_PAY_TOKEN: &str = "0x5555555555555555555555555555555555555555";
+
+#[tokio::test]
+async fn subscribe_plan_unknown_erc20_token_fits_wallet_reason_limit_end_to_end() {
+    let unknown = Standing {
+        pay_token: UNKNOWN_PAY_TOKEN,
+        price: TOKEN_PRICE,
+        ..NATIVE
+    };
+    let expected_approval_reason = format!(
+        "Approve 1000000 units of 0x555555..555555 spending limit (step 1 of 2) for channel {CHANNEL} plan #{PLAN_ID} (30 days)"
+    );
+    let expected_subscribe_reason = format!(
+        "Subscribe to channel {CHANNEL} plan #{PLAN_ID} for 1000000 units of 0x555555..555555 (30 days)"
+    );
+    assert!(expected_approval_reason.len() <= 160);
+    assert!(expected_subscribe_reason.len() <= 160);
+
+    let env = subscribe_env(unknown).await;
+    let (_, first) = env.subscribe(body(unknown)).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    let reason1 = latest_wallet_tx_reason(&env).await;
+    assert!(reason1.len() <= 160, "reason1 len={}", reason1.len());
+    assert_eq!(reason1, expected_approval_reason);
+    let approval_inbox = latest_pending_inbox_wallet_entry(&env).await;
+    assert_eq!(
+        approval_inbox["title"], "Subscription spending limit",
+        "{approval_inbox}"
+    );
+    assert!(
+        approval_inbox["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&reason1),
+        "{approval_inbox}"
+    );
+
+    env.wallet.complete_latest_transaction_approval().await;
+    let (_, second) = env.subscribe(body(unknown)).await;
+    assert_eq!(
+        second["buy_progress"]["stage"], "purchase_approval",
+        "{second}"
+    );
+    let reason2 = latest_wallet_tx_reason(&env).await;
+    assert!(reason2.len() <= 160, "reason2 len={}", reason2.len());
+    assert_eq!(reason2, expected_subscribe_reason);
+    let subscribe_inbox = latest_pending_inbox_wallet_entry(&env).await;
+    assert_eq!(
+        subscribe_inbox["title"], "Channel subscription",
+        "{subscribe_inbox}"
+    );
+    assert!(
+        subscribe_inbox["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&reason2),
+        "{subscribe_inbox}"
+    );
+
+    env.wallet.complete_latest_transaction_approval().await;
+    env.set_channel(Standing {
+        subscribed: true,
+        ..unknown
+    });
+    let (_, done) = env.subscribe(body(unknown)).await;
+    assert_eq!(done["status"], "ok", "{done}");
+}
