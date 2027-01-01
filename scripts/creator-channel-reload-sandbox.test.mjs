@@ -199,6 +199,56 @@ for (const engine of ["chromium", "webkit"]) {
       }
     });
 
+  test(`Creator starts a new channel request only after a definite failure in ${engine}`,
+    windowTestOptions(engine, 45000), async () => {
+      const fixture = await startCreatorReloadFixture();
+      let browser;
+      try {
+        browser = await playwright[engine].launch({
+          headless: true,
+          ...(engine === "chromium" ? productSmokeLaunchOptions() : {}),
+        });
+        const page = await browser.newPage();
+        page.setDefaultTimeout(7500);
+        await page.goto(`${fixture.origin}/host.html`, { waitUntil: "domcontentloaded" });
+        const creator = page.frameLocator('iframe[title="Creator"]');
+        await creator.locator("#btn-create-channel").click();
+        await creator.locator("#new-channel-name").fill("Retry channel");
+        const attempts = [];
+        let response;
+        await page.route("**/api/creator/channels/create", async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          attempts.push(route.request().postDataJSON().request_id);
+          await route.fulfill({ status: response.status, json: response.body,
+            headers: { "access-control-allow-origin": "*" } });
+        });
+        const submit = creator.locator("#btn-deploy-channel");
+        async function attempt(status, body, message) {
+          const count = attempts.length;
+          response = { status, body };
+          await submit.click();
+          await creator.locator("#channel-create-status").filter({ hasText: message }).waitFor();
+          assert.equal(attempts.length, count + 1);
+          assert.ok(attempts[count]);
+          return attempts[count];
+        }
+        const uncertain = await attempt(502, { code: "channel_create_receipt_failed", error: "Receipt unknown" }, "Receipt unknown");
+        const reverted = await attempt(400, { code: "channel_create_reverted", error: "Transaction reverted" }, "Transaction reverted");
+        assert.equal(reverted, uncertain, "an unknown result must resume the existing request");
+        const spent = await attempt(409, { code: "transaction_cannot_land", error: "Nonce already used" }, "Nonce already used");
+        assert.notEqual(spent, reverted, "retry after a reverted transaction needs a fresh request");
+        const expired = await attempt(200, { status: "expired" }, /expired/i);
+        assert.notEqual(expired, spent, "a spent nonce ends the previous request");
+        const retry = await attempt(409, { code: "approval_not_visible", error: "Wait for Inbox" }, "Wait for Inbox");
+        assert.notEqual(retry, expired, "an expired unsigned approval needs a fresh request");
+        const resumed = await attempt(502, { error: "Network unavailable" }, "Network unavailable");
+        assert.equal(resumed, retry, "a pending approval must be reused");
+      } finally {
+        await browser?.close();
+        await fixture.close();
+      }
+  });
+
   test(
     `Creator opaque-sandbox reload keeps channel creation reconciled in ${engine}`,
     windowTestOptions(engine, 45000),

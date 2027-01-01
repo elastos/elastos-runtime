@@ -5635,6 +5635,11 @@ function bootCreatorApp() {
         });
         const answer = await response.json().catch(() => ({}));
         if (!response.ok) {
+          // Only Runtime can tell us that this transaction can no longer settle.
+          // An uncertain response must keep its original request for reconciliation.
+          if (answer.code === "channel_create_reverted" || answer.code === "transaction_cannot_land") {
+            clearChannelRequestId(name, uri);
+          }
           throw new Error(answer.error || answer.message || "Channel creation failed.");
         }
         if (answer.status === "confirmed" && answer.address) {
@@ -5652,9 +5657,11 @@ function bootCreatorApp() {
           refreshSubmitEnabled();
           return;
         }
-        if (answer.status === "declined") {
+        if (answer.status === "declined" || answer.status === "expired") {
           clearChannelRequestId(name, uri);
-          throw new Error("Channel creation was declined in your wallet.");
+          throw new Error(answer.status === "expired"
+            ? "Approval expired. Try again to request a new approval."
+            : "Channel creation was declined in your wallet.");
         }
         if (Date.now() >= deadline) {
           throw new Error("Timed out waiting for channel creation. Check Wallet and try again.");
