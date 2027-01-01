@@ -902,6 +902,9 @@ async fn foreign_purchase_completes_without_adoption() {
         .is_empty(),
         "a foreign asset gets no listing record"
     );
+    // Open says where it opens, instead of failing for no stated reason.
+    let (_, answer) = env.download_owned_copy(&native_buy_body()["item"]).await;
+    assert_refused(&answer, "foreign");
     let paths = env.content_paths();
     let id_path = crate::protected_content_runtime::PROTECTED_CONTENT_IDENTITY_PATH;
     assert!(
@@ -2152,6 +2155,22 @@ async fn buy_offer_completes_with_an_unknown_kid_and_adoption_learns_it() {
         (None, None)
     );
     assert_eq!(env.wallet_transaction_requests().await, 1);
+}
+
+/// The same item held through a channel, with no purchase here.
+#[tokio::test]
+async fn a_granted_foreign_item_answers_foreign_to_open() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(LISTING_FOLDER, "metadata.json", &lit_metadata(LISTING_KID)),
+    )
+    .await;
+    // Without access the answer is about access, not about the item.
+    let (_, answer) = env.download_owned_copy(&native_buy_body()["item"]).await;
+    assert_refused(&answer, "no_access");
+    env.chain.lock().unwrap().has_access = true;
+    let (_, answer) = env.download_owned_copy(&native_buy_body()["item"]).await;
+    assert_refused(&answer, "foreign");
 }
 
 /// R46/H5: a document whose KID the chain binds to another item is refused

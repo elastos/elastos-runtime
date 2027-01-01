@@ -515,6 +515,42 @@ test("M8/M9/M10: checkHeldOfferStatus, terms_changed, accessUnknown, already_own
   assert.equal(shownListing.accessState, "purchased");
   assert.equal(refreshed, 2);
 
+  // Open sheet learns that its item opens only on ela.city, and only its own item.
+  {
+    const fItem = { chainNamespace: CHAIN, network: "base", ledger: LEDGER, tokenId: "0x2a" };
+    const fOther = { ...fItem, tokenId: "0x2b" };
+    for (const [shown, code, readability] of [
+      [fItem, "foreign", "foreign"],
+      [fItem, "no_holder", "unknown"],
+      [fOther, "foreign", "unknown"],
+    ]) {
+      const currentOfferListing = { item: shown, asset: { readability: "unknown" } };
+      const painted = [];
+      const deps = {
+        currentOfferListing,
+        pendingMarketDownloads: new Set(),
+        catalogLedgerKey,
+        marketItemClaim: (value) => value,
+        newActionId: () => "action-1",
+        overrideFromOpenRefusal,
+        setCardOverride: () => {},
+        markListingCustodyUnresolved: () => {},
+        postObjectProvider: async () => { throw Object.assign(new Error("no"), { answer: { code } }); },
+        offerSheetShowingItem: (value) => marketItemKey(value) === marketItemKey(currentOfferListing.item),
+        renderOfferSheetIfShowing: () => painted.push(currentOfferListing.asset.readability),
+        downloadRefusalCopy: () => "",
+        showToast: () => {},
+        render: () => {},
+      };
+      const names = Object.keys(deps);
+      const download = new Function(...names, `${pageFunction("downloadMarketCopy")}\nreturn downloadMarketCopy;`)(
+        ...names.map((name) => deps[name]),
+      );
+      await download(fItem, { open: true });
+      assert.equal(painted.at(-1), readability, `${shown.tokenId} ${code}`);
+    }
+  }
+
   // M9 & M10: behavioral execution of buyOffer for M7, M8, M9, and M10.
   const makeBuyOfferHarness = ({ catalog = [], knownSubjects = new Map(), overrides = createCardOverrides(), postImpl, readImpl } = {}) => {
     const stateH = { catalog, mediaListings: [], catalogLoaded: false };

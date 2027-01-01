@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   computeResaleSplitPreview,
   earningsTotalBadges,
@@ -9,6 +12,11 @@ import {
   validateResaleForm,
   withdrawAttemptStatusCopy,
 } from "./earnings-resale.js";
+
+const MARKETPLACE_JS = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "marketplace.js"),
+  "utf8",
+);
 
 test("exact BigInt token formatting and parsing for 6 and 18 decimals", () => {
   assert.equal(formatTokenDecimal("0x1cfde0", 6), "1.9");
@@ -79,4 +87,78 @@ test("attempt status copy differentiates awaiting approval, signed, settlement, 
   assert.match(resaleAttemptStatusCopy({ kind: "list", stage: "operator_approval", step: 1, total_steps: 2, progress: "awaiting_approval" }), /Step 1 of 2/);
   assert.match(resaleAttemptStatusCopy({ kind: "list", stage: "list_resale", step: 2, total_steps: 2, progress: "ready_for_list_step" }), /confirmed/);
   assert.match(resaleAttemptStatusCopy({ kind: "cancel", stage: "cancel_resale", step: 1, total_steps: 1, progress: "awaiting_chain_settlement" }), /waiting for network confirmation/);
+});
+
+test("G3: Buy-once items show listing controls only to the creator owner", () => {
+  const start = MARKETPLACE_JS.indexOf("function renderResalePanelMarkup(");
+  assert.ok(start >= 0);
+  let depth = 0;
+  let end = -1;
+  for (let i = MARKETPLACE_JS.indexOf("{", start); i < MARKETPLACE_JS.length; i += 1) {
+    if (MARKETPLACE_JS[i] === "{") depth += 1;
+    else if (MARKETPLACE_JS[i] === "}") {
+      depth -= 1;
+      if (depth === 0) { end = i + 1; break; }
+    }
+  }
+  const fnSource = MARKETPLACE_JS.slice(start, end);
+  const run = (terms) => {
+    const termsMap = new Map([["0xledger:0x1", terms]]);
+    return new Function(
+      "resaleKey",
+      "resaleTermsByKey",
+      "resaleUiState",
+      "escapeHtml",
+      "escapeAttr",
+      "parseHexBigInt",
+      "parseDecimalToHex",
+      "computeResaleSplitPreview",
+      "shortContractAddress",
+      "resaleAttemptStatusCopy",
+      "formatTokenDecimal",
+      "resaleRateHint",
+      `${fnSource}\nreturn renderResalePanelMarkup;`,
+    )(
+      (l, t) => `${l}:${t}`,
+      termsMap,
+      () => ({ priceText: "", payToken: "", quantityText: "1", editing: false, busy: false, note: "", error: "", interrupted: false, revokeScope: false }),
+      (s) => String(s ?? ""),
+      (s) => String(s ?? ""),
+      (s) => BigInt(s || "0x0"),
+      () => ({ ok: false }),
+      () => "",
+      (a) => a,
+      () => "",
+      (s) => s,
+      () => "",
+    )({ item: { ledger: "0xledger", tokenId: "0x1" } });
+  };
+  const buyerHtml = run({ status: "ok", resellable: false, is_owner: false, access_balance: "0x1" });
+  assert.match(buyerHtml, /Personal license — this item cannot be resold\./);
+  assert.doesNotMatch(buyerHtml, /Update price|Cancel listing|List copy/);
+
+  const creatorActiveHtml = run({
+    status: "ok",
+    resellable: false,
+    is_owner: true,
+    access_balance: "0x1",
+    approved_for_all: true,
+    active_listing: { quantity: "0x1", price: "0xf4240", decimals: 6, symbol: "USDC", price_display: "1 USDC" },
+  });
+  assert.match(creatorActiveHtml, /Active listing/);
+  assert.match(creatorActiveHtml, /Update price/);
+  assert.match(creatorActiveHtml, /Cancel listing/);
+  assert.doesNotMatch(creatorActiveHtml, /Personal license/);
+  assert.doesNotMatch(creatorActiveHtml, /Listed for resale/);
+
+  const creatorUnlistedHtml = run({
+    status: "ok",
+    resellable: false,
+    is_owner: true,
+    access_balance: "0x1",
+    approved_for_all: true,
+    pay_tokens: [{ address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", symbol: "USDC", decimals: 6 }],
+  });
+  assert.match(creatorUnlistedHtml, /List copy/);
+  assert.doesNotMatch(creatorUnlistedHtml, /Sell copy|List for resale/);
 });

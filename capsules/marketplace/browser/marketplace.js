@@ -2539,11 +2539,18 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (terms.status === "wallet_missing") {
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Set up a default wallet to manage resale for this copy.</p><div class="resale-actions"><button type="button" class="modal-btn primary" data-action="open-wallet">Open Wallet</button></div></section>`;
     }
-    if (!terms.resellable) {
+    if (!terms.resellable && !terms.is_owner) {
       return `<section class="resale-panel"><div class="modal-section-title">Resale</div><p class="resale-terms-hint">Personal license — this item cannot be resold.</p></section>`;
     }
     const balance = parseHexBigInt(terms.access_balance || "0x0") || 0n;
     const activeListing = terms.active_listing || null;
+    const isBuyOnceCreator = !terms.resellable && Boolean(terms.is_owner);
+    const panelTitle = isBuyOnceCreator ? "Listing" : "Resale";
+    const activeTitle = isBuyOnceCreator ? "Active listing" : "Resale listing";
+    const formTitle = activeListing
+      ? (isBuyOnceCreator ? "Update listing" : "Update resale listing")
+      : (isBuyOnceCreator ? "List copy" : "Sell copy");
+    const submitLabel = activeListing ? "Update listing" : (isBuyOnceCreator ? "List copy" : "List for resale");
     const pending = terms.pending_attempt || null;
     const payTokens = Array.isArray(terms.pay_tokens) ? terms.pay_tokens : [];
     const selectedToken = payTokens.find((t) => String(t.address).toLowerCase() === String(ui.payToken).toLowerCase()) || payTokens[0] || null;
@@ -2581,14 +2588,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       : "";
 
     if (pending) {
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${permissionMarkup}${pendingMarkup}${errorMarkup}</section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">${panelTitle}</div>${permissionMarkup}${pendingMarkup}${errorMarkup}</section>`;
     }
     const noCopyMarkup = balance <= 0n && !activeListing
-      ? '<p class="resale-terms-hint">You do not currently hold a transferable copy to list for resale.</p>'
+      ? `<p class="resale-terms-hint">${isBuyOnceCreator ? "You do not currently hold a copy to list." : "You do not currently hold a transferable copy to list for resale."}</p>`
       : "";
     if (ui.revokeScope && ui.error) {
       return `<section class="resale-panel">
-        <div class="modal-section-title">Resale</div>
+        <div class="modal-section-title">${panelTitle}</div>
         ${noCopyMarkup}
         ${terms.approved_for_all ? permissionMarkup : ""}
         <p class="resale-pending-note" role="status">${escapeHtml(ui.error)}</p>
@@ -2601,7 +2608,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       const revokeMarkup = terms.approved_for_all
         ? `${permissionMarkup}<div class="resale-actions"><button type="button" class="modal-btn secondary" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : "Revoke transfer permission"}</button></div>`
         : "";
-      return `<section class="resale-panel"><div class="modal-section-title">Resale</div>${noCopyMarkup}${revokeMarkup}${noteMarkup}${errorMarkup}</section>`;
+      return `<section class="resale-panel"><div class="modal-section-title">${panelTitle}</div>${noCopyMarkup}${revokeMarkup}${noteMarkup}${errorMarkup}</section>`;
     }
     if (activeListing && !ui.editing) {
       const qtyText = formatTokenDecimal(activeListing.quantity, 0) || "1";
@@ -2611,8 +2618,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         : "";
       return `
         <section class="resale-panel">
-          <div class="modal-section-title">Resale listing</div>
-          <p class="resale-active-summary">Listed for resale: ${escapeHtml(qtyText)} ${qtyText === "1" ? "copy" : "copies"} at ${escapeHtml(activeListing.price_display || "")}</p>
+          <div class="modal-section-title">${activeTitle}</div>
+          <p class="resale-active-summary">${isBuyOnceCreator ? "Listed" : "Listed for resale"}: ${escapeHtml(qtyText)} ${qtyText === "1" ? "copy" : "copies"} at ${escapeHtml(activeListing.price_display || "")}</p>
           <p class="resale-terms-hint">${escapeHtml(proceeds || "Resale estimate unavailable.")}</p>
           <p class="resale-terms-hint">You keep access until someone buys it.</p>
           ${noteMarkup}${errorMarkup}
@@ -2636,7 +2643,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }).join("");
     return `
       <section class="resale-panel">
-        <div class="modal-section-title">${activeListing ? "Update resale listing" : "Sell copy"}</div>
+        <div class="modal-section-title">${formTitle}</div>
         <form class="resale-form" data-resale-form novalidate>
           <div class="resale-form-grid${showQty ? " has-qty" : ""}">
             <div class="resale-field">
@@ -2654,7 +2661,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ${permissionMarkup}
           ${noteMarkup}${errorMarkup}
           <div class="resale-actions">
-            <button type="submit" class="modal-btn primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : activeListing ? "Update listing" : "List for resale"}</button>
+            <button type="submit" class="modal-btn primary"${ui.busy ? ' disabled aria-busy="true"' : ""}>${ui.busy ? "Working…" : submitLabel}</button>
             ${terms.approved_for_all && !activeListing ? `<button type="button" class="modal-btn secondary" data-action="revoke-resale-permission"${ui.busy ? ' disabled aria-busy="true"' : ""}>Revoke transfer permission</button>` : ""}
             ${activeListing ? `<button type="button" class="modal-btn secondary" data-action="cancel-resale-edit"${ui.busy ? " disabled" : ""}>Cancel</button>` : ""}
           </div>
@@ -6488,6 +6495,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         markListingCustodyUnresolved({ item });
       } else if (override) {
         setCardOverride(item, override);
+      }
+      if (code === "foreign" && offerSheetShowingItem(item)) {
+        // The sheet says where it opens, and offers no Open or Download.
+        currentOfferListing.asset.readability = "foreign";
       }
       showToast(downloadRefusalCopy(error), true);
     } finally {
