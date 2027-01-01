@@ -27,9 +27,13 @@ pub(crate) fn subscribed_channel(source: &TrustedSource) -> &str {
     }
 }
 
+/// A canary subscription also follows final releases from its trusted publisher.
+pub(super) fn additional_channel(subscribed: &str) -> Option<&'static str> {
+    (subscribed == "canary").then_some("stable")
+}
+
 /// Preferred Carrier/HTTPS path for the channel head, falling back cleanly when absent.
-pub(crate) fn channel_head_path(source: &TrustedSource) -> Option<String> {
-    let ch = subscribed_channel(source);
+pub(crate) fn channel_head_path(ch: &str) -> Option<String> {
     matches!(ch, "stable" | "canary").then(|| format!("channels/{ch}/release-head.json"))
 }
 
@@ -44,7 +48,7 @@ pub fn find_channel_mismatch(error: &anyhow::Error) -> Option<&ReleaseChannelMis
 /// canary Homes reach each final release; every other subscription is exact.
 pub fn verify_source_channel(source: &TrustedSource, signed_channel: &str) -> anyhow::Result<()> {
     let subscribed = subscribed_channel(source);
-    if subscribed == signed_channel || (subscribed == "canary" && signed_channel == "stable") {
+    if subscribed == signed_channel || additional_channel(subscribed) == Some(signed_channel) {
         return Ok(());
     }
     let message = format!(
@@ -89,7 +93,7 @@ mod tests {
         assert_eq!(mismatch.offered, "canary");
         assert!(err.to_string().contains("switch-channel"));
         assert_eq!(
-            channel_head_path(&stable).as_deref(),
+            channel_head_path(subscribed_channel(&stable)).as_deref(),
             Some("channels/stable/release-head.json")
         );
     }

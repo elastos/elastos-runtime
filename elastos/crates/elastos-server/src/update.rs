@@ -63,9 +63,40 @@ pub async fn discover_carrier_release_head(
     client: &crate::carrier::CarrierClient,
     source: &TrustedSource,
 ) -> anyhow::Result<DiscoveredHead> {
+    discover_subscribed_head(source, |channel| {
+        discover_channel_head(client, source, channel)
+    })
+    .await
+}
+
+async fn discover_subscribed_head<'a, F, Fut>(
+    source: &'a TrustedSource,
+    discover: F,
+) -> anyhow::Result<DiscoveredHead>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: Future<Output = anyhow::Result<(DiscoveredHead, semver::Version)>>,
+{
+    // Publishers retain each channel's last head. Only the signed versions
+    // establish precedence, even when the root announcement has changed.
     let subscribed = channel::subscribed_channel(source);
+    let (head, version) = discover(subscribed).await?;
+    if let Some(other) = channel::additional_channel(subscribed) {
+        let (candidate, offered) = discover(other).await?;
+        if offered.cmp_precedence(&version).is_gt() {
+            return Ok(candidate);
+        }
+    }
+    Ok(head)
+}
+
+async fn discover_channel_head(
+    client: &crate::carrier::CarrierClient,
+    source: &TrustedSource,
+    channel: &str,
+) -> anyhow::Result<(DiscoveredHead, semver::Version)> {
     let announcement = client
-        .release_head_for_channel(Some(subscribed))
+        .release_head_for_channel(Some(channel))
         .await
         .context(UpdateSourceUnavailable)?
         .ok_or_else(|| anyhow::anyhow!("Trusted source returned no release head"))?;
@@ -76,7 +107,7 @@ pub async fn discover_carrier_release_head(
                 .await
                 .context(UpdateSourceUnavailable),
             None => {
-                if let Some(ch_path) = channel::channel_head_path(source) {
+                if let Some(ch_path) = channel::channel_head_path(channel) {
                     if let Ok(bytes) = client.fetch_file(&ch_path).await {
                         return Ok(bytes);
                     }
@@ -123,7 +154,7 @@ async fn resolve_discovered_head<F, Fut>(
     announcement: &serde_json::Value,
     source: &TrustedSource,
     fetch: F,
-) -> anyhow::Result<DiscoveredHead>
+) -> anyhow::Result<(DiscoveredHead, semver::Version)>
 where
     F: FnOnce(Option<String>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
@@ -177,7 +208,8 @@ where
         }
         None => None,
     };
-    Ok(DiscoveredHead { head_cid, bytes })
+    let version = signed_release_version(head["payload"]["version"].as_str().unwrap_or(""))?;
+    Ok((DiscoveredHead { head_cid, bytes }, version))
 }
 
 #[derive(Debug)]
@@ -199,11 +231,15 @@ pub fn installed_release_version(installed: &str) -> anyhow::Result<Option<semve
         .map_err(|_| InvalidInstalledVersion.into())
 }
 
+fn signed_release_version(offered: &str) -> anyhow::Result<semver::Version> {
+    semver::Version::parse(offered)
+        .map_err(|err| anyhow::anyhow!("Invalid signed release version '{offered}': {err}"))
+}
+
 /// An empty installed version is the legacy first-install state. Every
 /// nonempty version must have exact SemVer syntax before it is compared.
 pub fn compare_release_versions(installed: &str, offered: &str) -> anyhow::Result<Ordering> {
-    let offered = semver::Version::parse(offered)
-        .map_err(|err| anyhow::anyhow!("Invalid signed release version '{offered}': {err}"))?;
+    let offered = signed_release_version(offered)?;
     let Some(installed) = installed_release_version(installed)? else {
         return Ok(Ordering::Greater);
     };
@@ -2705,12 +2741,102 @@ mod tests {
             "installed_version": "0.7.0"
         }))
         .unwrap();
+        let (head, release) = discovery_release("stable", "0.7.1");
+        (source, head, release)
+    }
+
+    fn discovery_release(channel: &str, version: &str) -> (Vec<u8>, Vec<u8>) {
         let release = binding_envelope(
-            serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable"}),
+            serde_json::json!({"schema":"elastos.release/v1", "version":version, "channel":channel}),
             "elastos.release.v1",
         );
-        let head = binding_envelope(binding_head(&release), "elastos.release.head.v1");
-        (source, head, release)
+        let mut payload = binding_head(&release);
+        payload["channel"] = serde_json::json!(channel);
+        payload["version"] = serde_json::json!(version);
+        (
+            binding_envelope(payload, "elastos.release.head.v1"),
+            release,
+        )
+    }
+
+    #[tokio::test]
+    async fn discovery_follows_the_newest_signed_head_for_the_subscription() {
+        let (mut source, stable, stable_release) = discovery_fixture();
+        for (subscription, version, expect_stable) in [
+            ("canary", "0.7.1-rc.5", true),
+            ("canary", "0.7.2-rc.1", false),
+            ("stable", "0.7.2-rc.1", true),
+        ] {
+            source.channel = subscription.into();
+            let (canary, canary_release) = discovery_release("canary", version);
+            let selected = discover_subscribed_head(&source, |channel| {
+                let (bytes, release) = match channel {
+                    "stable" => (&stable, &stable_release),
+                    "canary" if subscription == "canary" => (&canary, &canary_release),
+                    _ => panic!("unexpected channel {channel} for {subscription}"),
+                };
+                let announcement = serde_json::json!({
+                    "head_cid": raw_cid(bytes), "release_cid": raw_cid(release),
+                    "version": "0.0.0"
+                });
+                let source = &source;
+                async move {
+                    resolve_discovered_head(&announcement, source, |cid| {
+                        assert_eq!(cid, Some(raw_cid(bytes)));
+                        std::future::ready(Ok(bytes.clone()))
+                    })
+                    .await
+                }
+            })
+            .await
+            .unwrap();
+            let expected = if expect_stable { &stable } else { &canary };
+            assert_eq!(
+                selected.head_cid,
+                Some(raw_cid(expected)),
+                "{subscription} {version}"
+            );
+            assert_eq!(&selected.bytes, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_legacy_root_heads_and_rejects_an_invalid_second_head() {
+        let (mut source, stable, _) = discovery_fixture();
+        let legacy = serde_json::json!({});
+        // A root-only publisher answers each channel query with the same head.
+        for (subscription, published) in [("canary", "stable"), ("jetson-test", "jetson-test")] {
+            source.channel = subscription.into();
+            let (root, _) = discovery_release(published, "0.7.1");
+            let result = discover_subscribed_head(&source, |_| {
+                resolve_discovered_head(&legacy, &source, |cid| {
+                    assert!(cid.is_none());
+                    std::future::ready(Ok(root.clone()))
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.bytes, root);
+            assert!(result.head_cid.is_none());
+        }
+
+        source.channel = "canary".into();
+        let (canary, _) = discovery_release("canary", "0.7.1-rc.5");
+        let payload = serde_json::from_slice::<serde_json::Value>(&stable).unwrap();
+        let untrusted = signed_envelope(8, payload["payload"].clone(), "elastos.release.head.v1");
+        let error = discover_subscribed_head(&source, |channel| {
+            let bytes = if channel == "canary" {
+                &canary
+            } else {
+                &untrusted
+            };
+            resolve_discovered_head(&legacy, &source, move |_| {
+                std::future::ready(Ok(bytes.clone()))
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Signer DID mismatch"));
     }
 
     #[tokio::test]
@@ -2749,7 +2875,7 @@ mod tests {
                 Some(head_cid.clone()),
             ),
         ] {
-            let result = resolve_discovered_head(&announcement, &source, |cid| {
+            let (result, _) = resolve_discovered_head(&announcement, &source, |cid| {
                 assert_eq!(cid, fetch_cid, "{announcement}");
                 std::future::ready(Ok(head.clone()))
             })
@@ -2820,7 +2946,7 @@ mod tests {
         let (source, head, release) = discovery_fixture();
         let release_cid = raw_cid(&release);
         let announcement = serde_json::json!({"head_cid":release_cid,"release_cid":release_cid});
-        let discovered = resolve_discovered_head(&announcement, &source, |_| {
+        let (discovered, _) = resolve_discovered_head(&announcement, &source, |_| {
             std::future::ready(Ok(head.clone()))
         })
         .await
@@ -2898,7 +3024,7 @@ mod tests {
             Box::pin(async move {
                 resolve_discovered_head(&announcement, &source, |_| std::future::ready(Ok(bytes)))
                     .await
-                    .map(Some)
+                    .map(|(head, _)| Some(head))
             })
         });
         let fetch: FetchFn = Box::new(|_| panic!("invalid discovery must stop content fetching"));
@@ -3190,7 +3316,7 @@ mod tests {
                             std::future::ready(Ok(head))
                         })
                         .await
-                        .map(Some)
+                        .map(|(head, _)| Some(head))
                     })
                 });
                 let fetch: FetchFn = Box::new(move |_| {
