@@ -1349,18 +1349,6 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         listing,
         &listing.content_access_id,
     );
-    let attempt_id = match persisted_purchase.as_ref() {
-        Some(existing) => existing.attempt_id.clone(),
-        None => Some(
-            crate::protected_content_market::new_runtime_market_attempt_id()
-                .map_err(purchase_unavailable!())?,
-        ),
-    };
-    let binding = RuntimePurchaseBinding::ListingPackage {
-        listing_sha256: &listing_sha256,
-        mint_id,
-        attempt_id: attempt_id.as_deref(),
-    };
     let localhost_root = crate::auth::principal_localhost_root(&input.principal_id);
     let profile = crate::collaboration_profile_authority::load_profile_authority(
         &state.data_dir,
@@ -1483,6 +1471,20 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
     {
         return Err(purchase_denied_missing!()());
     }
+    // Reuse only a surviving attempt. A former owner buying the same listing
+    // again needs a new Wallet approval after the old purchase is archived.
+    let attempt_id = match persisted_purchase.as_ref() {
+        Some(existing) => existing.attempt_id.clone(),
+        None => Some(
+            crate::protected_content_market::new_runtime_market_attempt_id()
+                .map_err(purchase_unavailable!())?,
+        ),
+    };
+    let binding = RuntimePurchaseBinding::ListingPackage {
+        listing_sha256: &listing_sha256,
+        mint_id,
+        attempt_id: attempt_id.as_deref(),
+    };
     let (mut purchase, buyer_account) = match (persisted_purchase, existing_buyer_account) {
         (Some(existing), Some(buyer_account)) => (existing, buyer_account),
         (None, None) => {

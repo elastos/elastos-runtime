@@ -16514,6 +16514,75 @@ async fn assert_market_buy_starts(
     );
 }
 
+#[tokio::test]
+async fn listing_repurchase_after_resale_requires_one_fresh_wallet_approval() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+    set_mock_protected_content_purchase_access_denied();
+
+    let asset = publish_two_runtime_market_asset().await;
+    let (buyer, mint_id) = buyer_holding_an_imported_listing(&asset).await;
+    let first = start_library_buy(&buyer, mint_id).await;
+    buyer
+        .wallet
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    let signed = buyer
+        .wallet
+        .provider
+        .latest_transaction_signed_transaction()
+        .await
+        .unwrap();
+    reset_mock_chain_broadcast_count(&signed);
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+    let (_, complete) = post_library(
+        buyer.app.clone(),
+        &buyer.library_token,
+        "buy",
+        json!({"mint_id": asset.package.mint_id}),
+    )
+    .await;
+    assert_eq!(complete["status"], "ok", "{complete}");
+    assert_eq!(mock_chain_broadcast_count(&signed), 1);
+
+    // The account sold its copy. Buying the same listing again on the same
+    // terms must never reuse the completed payment or rebroadcast it.
+    set_mock_protected_content_purchase_access_denied();
+    let next = start_library_buy(&buyer, mint_id).await;
+    assert!(next.attempt_id.is_some());
+    assert_ne!(next.attempt_id, first.attempt_id);
+    assert_ne!(
+        next.acquisition_stage.effect_id,
+        first.acquisition_stage.effect_id
+    );
+    assert_ne!(
+        next.acquisition_stage.approval_request_id,
+        first.acquisition_stage.approval_request_id
+    );
+
+    let pending = start_library_buy(&buyer, mint_id).await;
+    assert_eq!(pending.attempt_id, next.attempt_id);
+    assert_eq!(
+        pending.acquisition_stage.effect_id,
+        next.acquisition_stage.effect_id
+    );
+    assert_eq!(
+        buyer
+            .wallet
+            .provider
+            .latest_transaction_approval_request_id()
+            .await
+            .as_deref(),
+        Some(next.acquisition_stage.approval_request_id.as_str())
+    );
+    assert_eq!(mock_chain_broadcast_count(&signed), 1);
+}
+
 /// R41 (NEW-I1): a Library `buy` the person declined is over -- nothing was
 /// signed, so nothing can be paid -- and its record is retired, exactly as a
 /// declined market attempt is (R25). The same item can then be bought from
