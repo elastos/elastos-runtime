@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use elastos_runtime::session::{SessionRegistry, SessionType};
+use subtle::ConstantTimeEq as _;
 
 /// Shared state for the attach endpoint.
 #[derive(Clone)]
@@ -37,7 +38,7 @@ pub async fn attach(
     State(state): State<AttachState>,
     Json(body): Json<AttachRequest>,
 ) -> impl IntoResponse {
-    if body.secret != state.secret {
+    if !bool::from(body.secret.as_bytes().ct_eq(state.secret.as_bytes())) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "invalid attach secret"})),
@@ -128,18 +129,22 @@ mod tests {
     #[tokio::test]
     async fn attach_rejects_wrong_secret() {
         let app = test_router("correct-secret");
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/attach")
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(r#"{"secret":"wrong-secret","scope":"client"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        for candidate in ["correct-secreX", "wrong-length", ""] {
+            let body = serde_json::json!({"secret": candidate, "scope": "client"}).to_string();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/attach")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
     }
 
     /// Verify that the attach route works when merged with other routers

@@ -532,8 +532,18 @@ async fn load_site_head(state: &GatewayState, site_root_uri: &str) -> Option<Sit
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(super) async fn redirect_cid_root(Path(cid): Path<String>) -> Redirect {
-    Redirect::permanent(&format!("/s/{}/", cid))
+pub(super) async fn redirect_cid_root(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(cid): Path<String>,
+) -> Response {
+    if !is_valid_cid(&cid) {
+        return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
+    }
+    if cid_route_admitted(&state, &headers).is_none() {
+        return cid_route_refused();
+    }
+    Redirect::permanent(&format!("/s/{}/", cid)).into_response()
 }
 
 pub(super) async fn serve_cid_root(

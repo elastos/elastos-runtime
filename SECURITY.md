@@ -323,8 +323,16 @@ is separated from threshold key custody:
   The local decrypt provider is the sole boundary that holds ephemeral key
   shares and reconstructs content keys. On Unix it clears core-dump limits
   (`RLIMIT_CORE = 0`), and on Linux it additionally clears process dumpability
-  (`PR_SET_DUMPABLE = 0`). `elastos-server`, browser JS, application capsules,
-  and disk persistence never hold custody keys or raw content encryption keys.
+  (`PR_SET_DUMPABLE = 0`). On macOS, when Runtime itself already runs inside an
+  outer Seatbelt sandbox, macOS forbids nested `sandbox_apply()`, so the decrypt
+  child inherits the outer Seatbelt profile while enforcing `RLIMIT_CORE = 0`,
+  `FD_CLOEXEC`, `RLIMIT_NOFILE = 0`, and `PT_DENY_ATTACH`. On Linux, Landlock
+  filesystem restriction is applied when supported by the host kernel and
+  skipped only on `ENOSYS`/`EOPNOTSUPP`, while `PR_SET_NO_NEW_PRIVS`,
+  `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, and the Seccomp-BPF filter remain
+  mandatory; unsupported platforms fail closed. `elastos-server`, browser JS,
+  application capsules, and disk persistence never hold custody keys or raw
+  content encryption keys.
 - **dKMS quorum & corroborated chain rights:** A 2-of-3 custody quorum releases
   X-Wing-sealed key material only after validating signed Runtime release
   operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)

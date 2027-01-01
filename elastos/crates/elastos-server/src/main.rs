@@ -138,8 +138,8 @@ enum Commands {
     /// Start the runtime daemon with HTTP API
     #[command(hide = true)]
     Serve {
-        /// Address to bind to (use 0.0.0.0:3000 for LAN access)
-        #[arg(short, long, default_value = "0.0.0.0:3000")]
+        /// Address to bind to (default loopback; pass 0.0.0.0:3000 for LAN access)
+        #[arg(short, long, default_value = "127.0.0.1:3000")]
         addr: String,
 
         /// Storage directory

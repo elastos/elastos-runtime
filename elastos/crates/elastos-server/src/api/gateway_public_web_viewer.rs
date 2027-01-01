@@ -1693,7 +1693,7 @@ fn client_ip(
             }
             return value
                 .split(',')
-                .next()
+                .next_back()
                 .map(str::trim)
                 .ok_or(PublicWebViewerError::BadRequest(
                     "invalid forwarded address",
@@ -4066,6 +4066,33 @@ pub(in crate::api) mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Multi-hop chains use the rightmost proxy-appended address so a
+        // client-supplied leftmost hop cannot split the rate-limit bucket.
+        let mut trusted_chain = enabled_config();
+        trusted_chain.trust_forwarded_for = true;
+        trusted_chain.per_ip_requests_per_min = 1;
+        trusted_chain.per_wallet_requests_per_min = 10;
+        let app = router(trusted_chain, MockBackend::new(true)).unwrap();
+        let first_hop = app
+            .clone()
+            .oneshot(forwarded_challenge(
+                &wallet_a,
+                peer(1),
+                "203.0.113.9, 198.51.100.7",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first_hop.status(), StatusCode::OK);
+        let spoofed_hop = app
+            .oneshot(forwarded_challenge(
+                &wallet_b,
+                peer(2),
+                "203.0.113.8, 198.51.100.7",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spoofed_hop.status(), StatusCode::TOO_MANY_REQUESTS);
 
         // Challenges charge no wallet budget; authenticated calls do, across IPs.
         let mut per_wallet = enabled_config();

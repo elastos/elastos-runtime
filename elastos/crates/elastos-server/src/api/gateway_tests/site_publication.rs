@@ -274,6 +274,7 @@ async fn test_invalid_cid_400() {
 #[tokio::test]
 async fn test_cid_without_trailing_slash_redirects() {
     let dir = tempfile::tempdir().unwrap();
+    serve_as_seed(dir.path());
     let state = test_state(dir.path());
     let app = gateway_router(state);
 
@@ -294,6 +295,36 @@ async fn test_cid_without_trailing_slash_redirects() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     assert_eq!(location, format!("/s/{}/", TEST_CIDV1));
+}
+
+#[tokio::test]
+async fn test_cid_redirect_validates_cid_and_gates_non_seed_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let app = gateway_router(state);
+
+    let invalid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/s/not-a-cid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let unauth = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/s/{}", TEST_CIDV1))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
