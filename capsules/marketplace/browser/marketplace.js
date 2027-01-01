@@ -68,6 +68,7 @@ import {
 } from "./src/shop-card.js?v=marketplace-20270101";
 import { parseSubscribePlanAnswer, subscribePlanRequestBody } from "./src/subscribe-plan.js";
 import {
+  autoResumeKeyForAttempt,
   computeResaleSplitPreview,
   earningsTotalBadges,
   formatDeciPercent,
@@ -78,7 +79,7 @@ import {
   shortContractAddress,
   validateResaleForm,
   withdrawAttemptStatusCopy,
-} from "./src/earnings-resale.js?v=marketplace-20261229g";
+} from "./src/earnings-resale.js?v=marketplace-20270101";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js?v=marketplace-20261218c";
 import { createInlineOfferPreview, createPreviewDialog, publicPreview } from "./src/listing-preview.js";
@@ -229,6 +230,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   let catalogReadSeq = 0;
   let earningsPollTimer = 0;
   let resalePollTimer = 0;
+  const autoResumedAttempts = new Set();
   let pendingAutoplayPreviewKey = "";
   const MAX_SEARCH_AUTO_PAGES = 16;
   let searchScanSeq = 0;
@@ -2222,6 +2224,54 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           }
         }, BUY_POLL_MS);
       }
+      if (
+        !afterWithdrawal
+        && !state.earningsBusyKey
+        && pageVisible
+        && shellVisible
+        && state.destination === "media"
+        && state.mediaTab === "earnings"
+        && payload.account
+      ) {
+        const pendingByKey = new Map();
+        for (const attempt of Array.isArray(payload.pending_attempts) ? payload.pending_attempts : []) {
+          if (attempt?.operative && attempt.pay_token) {
+            pendingByKey.set(withdrawalKey(attempt.operative, attempt.pay_token), attempt);
+          }
+        }
+        let scheduled = false;
+        for (const pos of Array.isArray(payload.positions) ? payload.positions : []) {
+          if (scheduled) break;
+          const op = String(pos?.operative || "");
+          for (const reward of Array.isArray(pos?.rewards) ? pos.rewards : []) {
+            const payToken = String(reward?.pay_token || "");
+            const pending = reward?.pending_attempt || pendingByKey.get(withdrawalKey(op, payToken));
+            const resumeKey = autoResumeKeyForAttempt(pending);
+            if (!resumeKey || autoResumedAttempts.has(resumeKey)) continue;
+            autoResumedAttempts.add(resumeKey);
+            const resumeMeta = {
+              operative: op,
+              payToken,
+              title: String(pos?.title || ""),
+              expectedAccount: payload.account,
+            };
+            window.setTimeout(() => {
+              if (
+                pageVisible
+                && shellVisible
+                && state.destination === "media"
+                && state.mediaTab === "earnings"
+                && !state.earningsBusyKey
+                && state.earningsData?.account === resumeMeta.expectedAccount
+              ) {
+                void submitEarningsWithdraw(null, resumeMeta);
+              }
+            }, 0);
+            scheduled = true;
+            break;
+          }
+        }
+      }
     } catch {
       if (readId !== state.earningsReadId) return;
       state.earningsError = "Earnings could not be reached. Try again.";
@@ -2230,9 +2280,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  async function submitEarningsWithdraw(target) {
-    const { operative, payToken, title } = target.dataset;
-    const expectedAccount = target.closest(".earnings-view")?.dataset.account;
+  async function submitEarningsWithdraw(target, resumeMeta = null) {
+    const operative = resumeMeta ? resumeMeta.operative : target.dataset.operative;
+    const payToken = resumeMeta ? resumeMeta.payToken : target.dataset.payToken;
+    const title = resumeMeta ? resumeMeta.title : target.dataset.title;
+    const expectedAccount = resumeMeta
+      ? resumeMeta.expectedAccount
+      : target.closest(".earnings-view")?.dataset.account;
     const busyKey = withdrawalKey(operative, payToken);
     if (!expectedAccount || state.earningsBusyKey) return;
     let accountChangeMessage = "";
@@ -2510,6 +2564,36 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
               void loadResaleTerms(ledger, tokenId, title, { force: true });
             }
           }, BUY_POLL_MS);
+        }
+        const pendingResumeKey = autoResumeKeyForAttempt(payload.pending_attempt);
+        if (
+          pendingResumeKey
+          && !ui.busy
+          && pageVisible
+          && shellVisible
+          && !autoResumedAttempts.has(pendingResumeKey)
+          && currentOfferListing
+          && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key
+        ) {
+          autoResumedAttempts.add(pendingResumeKey);
+          const pendingKind = payload.pending_attempt.kind;
+          window.setTimeout(() => {
+            if (
+              !ui.busy
+              && pageVisible
+              && shellVisible
+              && currentOfferListing
+              && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key
+            ) {
+              if (pendingKind === "revoke") {
+                void submitResaleRevoke(currentOfferListing);
+              } else if (pendingKind === "cancel") {
+                void submitResaleCancel(currentOfferListing);
+              } else {
+                void submitResaleList(currentOfferListing, { resumePending: true });
+              }
+            }
+          }, 0);
         }
         const payTokens = Array.isArray(payload.pay_tokens) ? payload.pay_tokens : [];
         if (!ui.payToken && payTokens.length) {

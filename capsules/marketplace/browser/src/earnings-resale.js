@@ -202,3 +202,16 @@ export function resaleAttemptStatusCopy(attempt) {
       return `${stepPrefix}${actionName} in progress.`;
   }
 }
+
+export function autoResumeKeyForAttempt(attempt) {
+  if (!attempt || typeof attempt !== "object") return "";
+  const id = String(attempt.attempt_id || "").trim();
+  const progress = String(attempt.progress || "").trim();
+  if (!id) return "";
+  if (progress !== "signed_awaiting_broadcast" && progress !== "ready_for_list_step") {
+    return "";
+  }
+  const kind = String(attempt.kind || "withdraw").trim();
+  const stage = String(attempt.stage || "").trim();
+  return `${id}:${kind}:${stage}:${progress}`;
+}

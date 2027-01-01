@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  autoResumeKeyForAttempt,
   computeResaleSplitPreview,
   earningsTotalBadges,
   formatTokenDecimal,
@@ -161,4 +162,65 @@ test("G3: Buy-once items show listing controls only to the creator owner", () =>
   });
   assert.match(creatorUnlistedHtml, /List copy/);
   assert.doesNotMatch(creatorUnlistedHtml, /Sell copy|List for resale/);
+});
+
+test("autoResumeKeyForAttempt selects only signed_awaiting_broadcast and ready_for_list_step once per key", () => {
+  for (const progress of [
+    "awaiting_approval",
+    "awaiting_chain_settlement",
+    "awaiting_external_wallet_result",
+    "outcome_unknown",
+    "",
+    undefined,
+  ]) {
+    assert.equal(autoResumeKeyForAttempt({ attempt_id: "att-1", kind: "list", stage: "list_resale", progress }), "");
+  }
+  assert.equal(autoResumeKeyForAttempt(null), "");
+  assert.equal(autoResumeKeyForAttempt({ progress: "signed_awaiting_broadcast" }), "");
+
+  const withdrawKey = autoResumeKeyForAttempt({
+    attempt_id: "w-1",
+    stage: "withdraw_earnings",
+    progress: "signed_awaiting_broadcast",
+  });
+  const readyKey = autoResumeKeyForAttempt({
+    attempt_id: "r-1",
+    kind: "list",
+    stage: "operator_approval",
+    progress: "ready_for_list_step",
+  });
+  const listSignedKey = autoResumeKeyForAttempt({
+    attempt_id: "r-1",
+    kind: "list",
+    stage: "list_resale",
+    progress: "signed_awaiting_broadcast",
+  });
+  const cancelSignedKey = autoResumeKeyForAttempt({
+    attempt_id: "r-2",
+    kind: "cancel",
+    stage: "cancel_resale",
+    progress: "signed_awaiting_broadcast",
+  });
+  assert.equal(withdrawKey, "w-1:withdraw:withdraw_earnings:signed_awaiting_broadcast");
+  assert.equal(readyKey, "r-1:list:operator_approval:ready_for_list_step");
+  assert.equal(listSignedKey, "r-1:list:list_resale:signed_awaiting_broadcast");
+  assert.equal(cancelSignedKey, "r-2:cancel:cancel_resale:signed_awaiting_broadcast");
+  assert.notEqual(readyKey, listSignedKey);
+
+  // Simulate poll ticks: same key fires once, even if a failure leaves the attempt in place.
+  const seen = new Set();
+  const dispatched = [];
+  const poll = (attempt) => {
+    const key = autoResumeKeyForAttempt(attempt);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    dispatched.push(key);
+  };
+  const step1 = { attempt_id: "r-1", kind: "list", stage: "operator_approval", progress: "ready_for_list_step" };
+  const step2 = { attempt_id: "r-1", kind: "list", stage: "list_resale", progress: "signed_awaiting_broadcast" };
+  poll(step1);
+  poll(step1);
+  poll(step2);
+  poll(step2);
+  assert.deepEqual(dispatched, [readyKey, listSignedKey]);
 });
