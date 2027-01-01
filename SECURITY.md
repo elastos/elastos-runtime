@@ -337,8 +337,9 @@ is separated from threshold key custody:
   X-Wing-sealed key material only after validating signed Runtime release
   operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)
   and corroborated `Head` (`latest`, `requireCanonical: true`) chain rights
-  across at least two independent RPC sources (`chain-provider` uses a 15-second
-  positive-only TTL cache; negative or unbound answers are never cached).
+  across at least two independent RPC sources (`chain-provider` performs a fresh
+  corroborated `Head` read for every key release; no rights cache is used for
+  key-release evidence).
   Viewing sessions remain bounded and renewable (`<= 30 minutes`).
 - **Base security parity and honest trust-model delta vs RC4 (`PoolServedV2`):**
   `LocalProviderV1` preserves Base parity for capability confinement, Carrier
