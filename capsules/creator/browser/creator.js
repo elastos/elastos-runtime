@@ -3610,35 +3610,35 @@ function bootCreatorApp() {
   }
 
   function validateStepChoose() {
-    if (!selectedChannel()) {
-      setActiveStep("step-choose");
-      setStatus("Choose or create a channel before continuing.", "err");
-      els.channel?.focus();
-      return false;
-    }
     if (isPaidMethod()) {
-      const token = selectedPayToken();
-      if (!token) {
-        setActiveStep("step-choose");
-        setStatus("Choose a payment currency before continuing.", "err");
-        els.currency?.focus();
-        return false;
+      const priceRaw = String(els.priceInput?.value || "").trim();
+      if (priceRaw) {
+        const token = selectedPayToken();
+        if (!token) {
+          setActiveStep("step-choose");
+          setStatus("Choose a payment currency before continuing.", "err");
+          els.currency?.focus();
+          return false;
+        }
+        try {
+          scaleAmountToBaseUnits(priceRaw, token.decimals, token.symbol);
+        } catch (err) {
+          setActiveStep("step-choose");
+          setStatus(err?.message || "Enter a valid price before continuing.", "err");
+          els.priceInput?.focus();
+          return false;
+        }
       }
-      try {
-        scaleAmountToBaseUnits(els.priceInput.value, token.decimals, token.symbol);
-      } catch (err) {
-        setActiveStep("step-choose");
-        setStatus(err?.message || "Enter a valid price before continuing.", "err");
-        els.priceInput?.focus();
-        return false;
-      }
-      try {
-        decimalIntegerToHexQuantity(els.copiesInput.value);
-      } catch {
-        setActiveStep("step-choose");
-        setStatus("Enter a whole number of copies (1 or more) before continuing.", "err");
-        els.copiesInput?.focus();
-        return false;
+      const copiesRaw = String(els.copiesInput?.value || "").trim();
+      if (copiesRaw) {
+        try {
+          decimalIntegerToHexQuantity(copiesRaw);
+        } catch {
+          setActiveStep("step-choose");
+          setStatus("Enter a whole number of copies (1 or more) before continuing.", "err");
+          els.copiesInput?.focus();
+          return false;
+        }
       }
     }
     setStatus("");
@@ -4268,8 +4268,6 @@ function bootCreatorApp() {
       els.channel.value = chosen;
     } else if (!restoringDraftChannel && offeredChannels.length > 0) {
       els.channel.value = offeredChannels[0].address;
-    } else if (!restoringDraftChannel && offeredChannels.length === 0 && els.channelCreateConfig && emptyLabel === "No channels found") {
-      els.channelCreateConfig.classList.remove("hidden");
     }
     els.channelManual.classList.toggle(
       "hidden",
