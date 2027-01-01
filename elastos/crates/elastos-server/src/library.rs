@@ -13,6 +13,7 @@ pub(crate) use quorum_listing::{
     listing_publication_recorded, quorum_listing_publication_recorded,
     quorum_listing_recovery_recorded,
 };
+use typed_errors::attach_typed_library_error;
 
 use std::collections::BTreeSet;
 use std::fs;
