@@ -231,9 +231,9 @@ pub(in crate::api::gateway) use self::library_preview_ticket::admitted_library_p
 pub(super) use self::library_transfer::*;
 use self::purchase_display::purchase_approval_reason;
 pub(in crate::api::gateway) use self::purchase_display::{
-    build_purchase_stage_requests, format_hex_token_amount, resolve_purchase_pay_token_display,
-    resolve_recorded_market_purchase_title, sanitize_purchase_display_title,
-    validate_purchase_stage_requests,
+    build_purchase_stage_requests, extract_purchase_approval_reason_title, format_hex_token_amount,
+    resolve_purchase_pay_token_display, resolve_recorded_market_purchase_title,
+    sanitize_purchase_display_title, validate_purchase_stage_requests,
 };
 
 // The creator-mint wire, defined once in the contracts crate and used by both

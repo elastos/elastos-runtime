@@ -8,15 +8,14 @@ use serde_json::{json, Value};
 use super::super::gateway_marketplace_directory::is_evm_address_lowercase;
 use super::super::gateway_provider_proxy::{
     complete_runtime_custody_purchase_stage, resolve_runtime_custody_creator_mint_source,
-    resolve_runtime_custody_wallet_default_account, sanitize_purchase_display_title,
-    RuntimeCustodyPurchaseStageOutcome,
+    resolve_runtime_custody_wallet_default_account, RuntimeCustodyPurchaseStageOutcome,
 };
 use super::super::gateway_wallet_send::wallet_chain_provider_call;
 use super::super::*;
 use super::{
     format_amount_with_unit, market_approval_reason, network_display_label,
     normalize_pay_token_infos, pay_token_info_json, record_principal_earnings_operative,
-    resolve_pay_token_meta,
+    resolve_canonical_market_item_title, resolve_pay_token_meta,
 };
 
 #[path = "gateway_marketplace_resale/revoke.rs"]
@@ -33,7 +32,9 @@ pub(in crate::api::gateway) use store::{resale_lock, resale_stage_error_response
 pub(super) struct MarketplaceResaleTermsRequest {
     pub(super) ledger: String,
     pub(super) token_id: String,
+    /// Accepted for wire compatibility; ignored in favor of canonical Runtime records.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(super) title: Option<String>,
 }
 
@@ -45,7 +46,9 @@ pub(super) struct MarketplaceResaleListRequest {
     pub(super) quantity: String,
     pub(super) price: String,
     pub(super) pay_token: String,
+    /// Accepted for wire compatibility; ignored in favor of canonical Runtime records.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(super) title: Option<String>,
 }
 
@@ -56,7 +59,9 @@ pub(super) struct MarketplaceResaleCancelRequest {
     pub(super) token_id: String,
     #[serde(default)]
     pub(super) quantity: Option<String>,
+    /// Accepted for wire compatibility; ignored in favor of canonical Runtime records.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(super) title: Option<String>,
 }
 
@@ -193,13 +198,20 @@ pub(in crate::api::gateway) async fn marketplace_resale_terms(
     );
     if !operative.is_empty() && (access_balance != "0x0" || !active_listing.is_null() || is_owner) {
         let role_hint = if is_owner { "creator" } else { "reseller" };
+        let canonical_title = resolve_canonical_market_item_title(
+            &state,
+            &launch.context.principal_id,
+            &operative,
+            Some(&ledger),
+            Some(&token_id),
+        );
         let _ = record_principal_earnings_operative(
             &state.data_dir,
             &launch.context.principal_id,
             &operative,
             Some(&ledger),
             Some(&token_id),
-            body.title.as_deref(),
+            canonical_title.as_deref(),
             role_hint,
         );
     }
@@ -455,8 +467,14 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                 .unwrap_or(false);
             let (symbol, decimals) =
                 resolve_pay_token_meta(&pay_tokens, &source.chain_namespace, &pay_token);
-            let clean_title = sanitize_purchase_display_title(body.title.as_deref());
-            let title_label = clean_title.as_deref().unwrap_or("protected item");
+            let verified_title = resolve_canonical_market_item_title(
+                &state,
+                &principal_id,
+                &operative,
+                Some(&ledger),
+                Some(&token_id),
+            );
+            let title_label = verified_title.as_deref().unwrap_or("protected item");
             let price_display = format_amount_with_unit(&price, decimals, &symbol);
             let rates = resale_rate_summary(&price, reseller_cut, royalty_cut);
             let attempt_id = random_attempt_id();
@@ -537,7 +555,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                     };
                     let Some(reason) = market_approval_reason(
                         &format!("{verb} {} of", copy_noun(&quantity)),
-                        title_label,
+                        verified_title.as_deref(),
                         &operative,
                         &format!(" at {price_display} each. {rates} Gas applies"),
                     ) else {
@@ -605,7 +623,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                 ledger: ledger.clone(),
                 token_id: token_id.clone(),
                 operative,
-                title: clean_title,
+                title: verified_title,
                 quantity,
                 price: Some(price),
                 pay_token: Some(pay_token),
@@ -1100,12 +1118,18 @@ pub(in crate::api::gateway) async fn marketplace_resale_cancel(
                     "Malformed cancel transaction.",
                 );
             };
-            let clean_title = sanitize_purchase_display_title(body.title.as_deref());
-            let title_label = clean_title.as_deref().unwrap_or("protected item");
+            let verified_title = resolve_canonical_market_item_title(
+                &state,
+                &principal_id,
+                &operative,
+                Some(&ledger),
+                Some(&token_id),
+            );
+            let title_label = verified_title.as_deref().unwrap_or("protected item");
             let net_label = network_display_label(&source.chain_namespace, &source.network);
             let Some(reason) = market_approval_reason(
                 &format!("Cancel listing for {} of", copy_noun(&cancel_qty)),
-                title_label,
+                verified_title.as_deref(),
                 &operative,
                 &format!(" on {net_label}. Transfer permission stays unchanged. Gas applies"),
             ) else {
@@ -1162,7 +1186,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_cancel(
                 ledger: ledger.clone(),
                 token_id: token_id.clone(),
                 operative,
-                title: clean_title,
+                title: verified_title,
                 quantity: cancel_qty,
                 price: None,
                 pay_token: None,

@@ -13,11 +13,13 @@ use tokio::sync::Mutex;
 
 use super::super::gateway_marketplace_directory::is_evm_address_lowercase;
 use super::super::gateway_provider_proxy::{
-    format_hex_token_amount, sanitize_purchase_display_title,
+    extract_purchase_approval_reason_title, format_hex_token_amount,
+    sanitize_purchase_display_title,
 };
 use super::super::gateway_transaction_effects::{
-    RuntimeTransactionEffectProgress, RuntimeTransactionEffectSnapshot, RuntimeTransactionRequest,
-    TransactionEffectState, NATIVE_TRANSACTION_SOURCE,
+    runtime_transaction_approval_reason, RuntimeTransactionEffectProgress,
+    RuntimeTransactionEffectSnapshot, RuntimeTransactionRequest, TransactionEffectState,
+    NATIVE_TRANSACTION_SOURCE,
 };
 use super::super::*;
 
@@ -112,25 +114,187 @@ pub(super) fn random_attempt_id() -> String {
 }
 
 /// Wallet measures approval reasons in UTF-8 bytes. Only the display title
-/// can shrink. Keep every financial term and the contract identifier intact.
+/// can shrink (or be omitted when unverified). Keep every financial term and
+/// the contract identifier intact.
 pub(super) fn market_approval_reason(
     action: &str,
-    title: &str,
+    title: Option<&str>,
     operative: &str,
     terms: &str,
 ) -> Option<String> {
     let contract = short_hex_address(operative);
     let base = format!("{action} {contract}{terms}");
     let budget = 160usize.checked_sub(base.len())?;
-    let label = if title.len() + 3 <= budget {
-        format!("\"{title}\" ")
-    } else if budget >= 10 {
-        let end = title.floor_char_boundary(budget - 6);
-        format!("\"{}…\" ", title[..end].trim_end())
-    } else {
-        String::new()
+    let label = match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) if title.len() + 3 <= budget => format!("\"{title}\" "),
+        Some(title) if budget >= 10 => {
+            let end = title.floor_char_boundary(budget - 6);
+            let truncated = title[..end].trim_end();
+            if truncated.is_empty() {
+                String::new()
+            } else {
+                format!("\"{truncated}…\" ")
+            }
+        }
+        _ => String::new(),
     };
     Some(format!("{action} {label}{contract}{terms}"))
+}
+
+fn pick_better_title(best: &mut Option<String>, candidate: Option<String>) {
+    let Some(candidate) = candidate else {
+        return;
+    };
+    let should_replace = match best.as_deref() {
+        None => true,
+        Some(existing) => looks_like_raw_filename(existing) && !looks_like_raw_filename(&candidate),
+    };
+    if should_replace {
+        *best = Some(candidate);
+    }
+}
+
+fn optional_field_matches(value: Option<&str>, expected: Option<&str>) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => value
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case(expected)),
+    }
+}
+
+/// Resolves an item's display title strictly from canonical Runtime records
+/// (`protected-content/runtime-listings` or this principal's persisted
+/// `protected-content/market-purchases` effects). Never trusts caller-supplied
+/// request bodies, `earnings_operative_index`, resale records, or withdrawal
+/// attempts.
+pub(in crate::api::gateway) fn resolve_canonical_market_item_title(
+    state: &GatewayState,
+    principal_id: &str,
+    operative: &str,
+    ledger: Option<&str>,
+    token_id: Option<&str>,
+) -> Option<String> {
+    let op_norm = operative.trim().to_ascii_lowercase();
+    if !is_evm_address_lowercase(&op_norm) || op_norm == ZERO_ADDRESS {
+        return None;
+    }
+    let ledger_norm = ledger
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    let token_norm = token_id
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    let mut best = None;
+
+    // Source 1: canonical runtime-listings written by Runtime.
+    let listings_dir = state.data_dir.join("protected-content/runtime-listings");
+    if let Ok(entries) = std::fs::read_dir(listings_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let origin_kind = value.pointer("/origin/kind").and_then(Value::as_str);
+            let allowed_origin = match origin_kind {
+                Some("local_creator") => {
+                    value
+                        .pointer("/origin/principal_id")
+                        .and_then(Value::as_str)
+                        == Some(principal_id)
+                }
+                Some("imported") => true,
+                _ => false,
+            };
+            if !allowed_origin {
+                continue;
+            }
+            let Some(op) = value.pointer("/package/operative").and_then(Value::as_str) else {
+                continue;
+            };
+            if !op.trim().eq_ignore_ascii_case(&op_norm)
+                || !optional_field_matches(
+                    value.pointer("/package/ledger").and_then(Value::as_str),
+                    ledger_norm.as_deref(),
+                )
+                || !optional_field_matches(
+                    value.pointer("/package/token_id").and_then(Value::as_str),
+                    token_norm.as_deref(),
+                )
+            {
+                continue;
+            }
+            let title = sanitize_purchase_display_title(
+                value
+                    .pointer("/package/display_name")
+                    .and_then(Value::as_str),
+            );
+            pick_better_title(&mut best, title);
+        }
+    }
+
+    // Source 2: this principal's persisted market-purchase records and their
+    // Runtime-written approval effects.
+    let purchases_dir = state
+        .data_dir
+        .join("protected-content/market-purchases")
+        .join(principal_hash(principal_id));
+    if let Ok(entries) = std::fs::read_dir(purchases_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if value.get("principal_id").and_then(Value::as_str) != Some(principal_id) {
+                continue;
+            }
+            let Some(op) = value.pointer("/item/operative").and_then(Value::as_str) else {
+                continue;
+            };
+            if !op.trim().eq_ignore_ascii_case(&op_norm)
+                || !optional_field_matches(
+                    value.pointer("/item/ledger").and_then(Value::as_str),
+                    ledger_norm.as_deref(),
+                )
+                || !optional_field_matches(
+                    value.pointer("/item/token_id").and_then(Value::as_str),
+                    token_norm.as_deref(),
+                )
+            {
+                continue;
+            }
+            for effect_ptr in ["/acquisition_stage/effect_id", "/approval_stage/effect_id"] {
+                if let Some(effect_id) = value.pointer(effect_ptr).and_then(Value::as_str) {
+                    if let Some(reason) =
+                        runtime_transaction_approval_reason(state, principal_id, effect_id)
+                    {
+                        pick_better_title(
+                            &mut best,
+                            extract_purchase_approval_reason_title(&reason),
+                        );
+                    }
+                }
+            }
+            pick_better_title(
+                &mut best,
+                sanitize_purchase_display_title(value.get("item_title").and_then(Value::as_str)),
+            );
+        }
+    }
+
+    best
 }
 
 pub(in crate::api::gateway) fn short_hex_address(addr: &str) -> String {

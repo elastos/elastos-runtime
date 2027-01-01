@@ -8,11 +8,11 @@ use serde_json::{json, Value};
 use super::super::super::gateway_marketplace_directory::is_evm_address_lowercase;
 use super::super::super::gateway_provider_proxy::{
     complete_runtime_custody_purchase_stage, resolve_runtime_custody_creator_mint_source,
-    resolve_runtime_custody_wallet_default_account, sanitize_purchase_display_title,
-    RuntimeCustodyPurchaseStageOutcome,
+    resolve_runtime_custody_wallet_default_account, RuntimeCustodyPurchaseStageOutcome,
 };
 use super::super::super::gateway_wallet_send::wallet_chain_provider_call;
 use super::super::super::*;
+use super::super::resolve_canonical_market_item_title;
 use super::store::*;
 
 #[derive(Debug, Deserialize)]
@@ -20,7 +20,9 @@ use super::store::*;
 pub(in crate::api::gateway) struct MarketplaceResaleRevokeRequest {
     pub(super) ledger: String,
     pub(super) token_id: String,
+    /// Accepted for wire compatibility; ignored in favor of canonical Runtime records.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(super) title: Option<String>,
 }
 
@@ -211,8 +213,14 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
                     "Could not verify the resale operator and contract.",
                 );
             }
-            let clean_title = sanitize_purchase_display_title(body.title.as_deref());
-            let title_label = clean_title.as_deref().unwrap_or("protected item");
+            let verified_title = resolve_canonical_market_item_title(
+                &state,
+                &principal_id,
+                &operative,
+                Some(&ledger),
+                Some(&token_id),
+            );
+            let title_label = verified_title.as_deref().unwrap_or("protected item");
             // Both full addresses fit within Wallet's 160-byte UTF-8 reason limit (128 bytes).
             let reason =
                 format!("Revoke {gateway} transfer permission on {operative}. Gas applies");
@@ -262,7 +270,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
                 ledger: ledger.clone(),
                 token_id: token_id.clone(),
                 operative,
-                title: clean_title,
+                title: verified_title,
                 quantity: "0x0".to_string(),
                 price: None,
                 pay_token: None,

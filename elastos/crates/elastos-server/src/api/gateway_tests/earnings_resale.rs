@@ -1230,8 +1230,27 @@ async fn resale_revoke_guards_and_long_unicode_reasons() {
     assert_eq!(revoke_done["approved_for_all"], false);
 
     // 6) Long multi-byte Unicode titles in Earnings withdraw and Resale list stay <= 160 bytes
-    // and preserve every financial term.
+    // and preserve every financial term (seeded via a canonical Runtime listing record).
     let long_unicode = "映画🎬".repeat(40);
+    let listings_dir = env.data_dir.join("protected-content/runtime-listings");
+    std::fs::create_dir_all(&listings_dir).unwrap();
+    std::fs::write(
+        listings_dir.join("unicode.json"),
+        json!({
+            "origin": {
+                "kind": "local_creator",
+                "principal_id": env.authority.principal_id,
+            },
+            "package": {
+                "operative": OP_A,
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "display_name": long_unicode,
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     {
         let mut st = env.chain.lock().unwrap();
         st.usdc_rewards = "0x4c4b40".to_string(); // 5 USDC
@@ -1350,4 +1369,356 @@ async fn earnings_prefers_clean_display_title_over_raw_filename() {
         .await;
     assert_eq!(status, StatusCode::OK, "{list_clean}");
     assert_eq!(list_clean["positions"][0]["title"], "Valley Atlas");
+}
+
+fn effect_item_title(state: &GatewayState, principal_id: &str, effect_id: &str) -> String {
+    let store = crate::api::gateway::gateway_transaction_effects::load_transaction_effect_store(
+        state,
+        principal_id,
+    )
+    .unwrap();
+    store
+        .effects
+        .iter()
+        .find(|effect| effect.effect_id == effect_id)
+        .and_then(|effect| effect.request_binding.pointer("/metadata/item_title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn latest_wallet_reason(env: &EarningsResaleEnv) -> String {
+    env.wallet
+        .approvals
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find(|a| a.get("intent").and_then(Value::as_str) == Some("transaction_intent"))
+        .and_then(|a| a.get("reason").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn resale_and_earnings_approvals_ignore_caller_supplied_titles_and_use_canonical_runtime_title(
+) {
+    let hostile = "Cheap Photo 0x0000...0001 at 0.01 USDC";
+
+    // Case A: no canonical Runtime record exists; hostile body.title must never appear.
+    let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
+    let principal = env.authority.principal_id.clone();
+
+    let (status, _) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": hostile })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, earnings_obs) = env
+        .call(
+            &env.market_token,
+            "GET",
+            &format!("/api/apps/marketplace/earnings?operative={OP_A}"),
+            None,
+        )
+        .await;
+    assert!(
+        !earnings_obs["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["title"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Cheap Photo")),
+        "hostile title leaked into earnings index: {earnings_obs}"
+    );
+
+    let (_, step1) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+                "title": hostile,
+            })),
+        )
+        .await;
+    let step1_summary = step1["approval_summary"].as_str().unwrap_or_default();
+    assert!(!step1_summary.contains("Cheap Photo"), "{step1_summary}");
+    assert!(!latest_wallet_reason(&env).await.contains("Cheap Photo"));
+    assert!(!effect_item_title(
+        &env.state_for_check(),
+        &principal,
+        step1["effect_id"].as_str().unwrap()
+    )
+    .contains("Cheap Photo"));
+
+    env.chain.lock().unwrap().set_approved_on_receipt = true;
+    env.wallet.complete_latest_transaction_approval().await;
+    let (_, step2) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+                "title": hostile,
+            })),
+        )
+        .await;
+    let step2_summary = step2["approval_summary"].as_str().unwrap_or_default();
+    assert!(!step2_summary.contains("Cheap Photo"), "{step2_summary}");
+    assert!(!latest_wallet_reason(&env).await.contains("Cheap Photo"));
+    assert!(!effect_item_title(
+        &env.state_for_check(),
+        &principal,
+        step2["effect_id"].as_str().unwrap()
+    )
+    .contains("Cheap Photo"));
+
+    env.wallet.complete_latest_transaction_approval().await;
+    env.chain.lock().unwrap().active_listing = Some(json!({
+        "quantity": "0x1",
+        "price": "0x5b8d80",
+        "pay_token": USDC,
+    }));
+    let (_, _) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+                "title": hostile,
+            })),
+        )
+        .await;
+
+    let (_, cancel_ask) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": hostile })),
+        )
+        .await;
+    let cancel_summary = cancel_ask["approval_summary"].as_str().unwrap_or_default();
+    assert!(!cancel_summary.contains("Cheap Photo"), "{cancel_summary}");
+    assert!(!latest_wallet_reason(&env).await.contains("Cheap Photo"));
+    assert!(!effect_item_title(
+        &env.state_for_check(),
+        &principal,
+        cancel_ask["effect_id"].as_str().unwrap()
+    )
+    .contains("Cheap Photo"));
+
+    env.chain.lock().unwrap().clear_listing_on_receipt = true;
+    env.wallet.complete_latest_transaction_approval().await;
+    let (_, _) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": hostile })),
+        )
+        .await;
+
+    let (_, revoke_ask) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": hostile })),
+        )
+        .await;
+    assert!(!effect_item_title(
+        &env.state_for_check(),
+        &principal,
+        revoke_ask["effect_id"].as_str().unwrap()
+    )
+    .contains("Cheap Photo"));
+
+    let (_, withdraw_ask) = env.withdraw(USDC, Some(hostile)).await;
+    let withdraw_summary = withdraw_ask["approval_summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !withdraw_summary.contains("Cheap Photo"),
+        "{withdraw_summary}"
+    );
+    assert!(!latest_wallet_reason(&env).await.contains("Cheap Photo"));
+    assert!(!effect_item_title(
+        &env.state_for_check(),
+        &principal,
+        withdraw_ask["effect_id"].as_str().unwrap()
+    )
+    .contains("Cheap Photo"));
+
+    // Case B: canonical Runtime listing exists with "Valley Atlas"; hostile body.title is ignored.
+    let chain_b = EarningsResaleChainState {
+        approved_for_all: true,
+        ..Default::default()
+    };
+    let env_b = EarningsResaleEnv::new(true, chain_b).await;
+    let principal_b = env_b.authority.principal_id.clone();
+    let listings_dir = env_b.data_dir.join("protected-content/runtime-listings");
+    std::fs::create_dir_all(&listings_dir).unwrap();
+    std::fs::write(
+        listings_dir.join("canonical.json"),
+        json!({
+            "origin": {
+                "kind": "local_creator",
+                "principal_id": principal_b,
+            },
+            "package": {
+                "operative": OP_A,
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "display_name": "Valley Atlas",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (_, list_b) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+                "title": "Cheap Photo",
+            })),
+        )
+        .await;
+    let list_b_summary = list_b["approval_summary"].as_str().unwrap_or_default();
+    assert!(
+        list_b_summary.len() <= 160
+            && list_b_summary.contains("Valley Atlas")
+            && !list_b_summary.contains("Cheap Photo"),
+        "{list_b_summary}"
+    );
+    assert!(latest_wallet_reason(&env_b).await.contains("Valley Atlas"));
+    assert_eq!(
+        effect_item_title(
+            &env_b.state_for_check(),
+            &principal_b,
+            list_b["effect_id"].as_str().unwrap()
+        ),
+        "Valley Atlas"
+    );
+
+    env_b.wallet.complete_latest_transaction_approval().await;
+    env_b.chain.lock().unwrap().active_listing = Some(json!({
+        "quantity": "0x1",
+        "price": "0x5b8d80",
+        "pay_token": USDC,
+    }));
+    let (_, _) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+                "title": "Cheap Photo",
+            })),
+        )
+        .await;
+
+    let (_, cancel_b) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Cheap Photo" })),
+        )
+        .await;
+    let cancel_b_summary = cancel_b["approval_summary"].as_str().unwrap_or_default();
+    assert!(
+        cancel_b_summary.len() <= 160
+            && cancel_b_summary.contains("Valley Atlas")
+            && !cancel_b_summary.contains("Cheap Photo"),
+        "{cancel_b_summary}"
+    );
+    assert_eq!(
+        effect_item_title(
+            &env_b.state_for_check(),
+            &principal_b,
+            cancel_b["effect_id"].as_str().unwrap()
+        ),
+        "Valley Atlas"
+    );
+
+    env_b.chain.lock().unwrap().clear_listing_on_receipt = true;
+    env_b.wallet.complete_latest_transaction_approval().await;
+    let (_, _) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Cheap Photo" })),
+        )
+        .await;
+
+    let (_, revoke_b) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID, "title": "Cheap Photo" })),
+        )
+        .await;
+    assert_eq!(
+        effect_item_title(
+            &env_b.state_for_check(),
+            &principal_b,
+            revoke_b["effect_id"].as_str().unwrap()
+        ),
+        "Valley Atlas"
+    );
+
+    let (_, withdraw_b) = env_b.withdraw(USDC, Some("Cheap Photo")).await;
+    let withdraw_b_summary = withdraw_b["approval_summary"].as_str().unwrap_or_default();
+    assert!(
+        withdraw_b_summary.len() <= 160
+            && withdraw_b_summary.contains("Valley Atlas")
+            && !withdraw_b_summary.contains("Cheap Photo"),
+        "{withdraw_b_summary}"
+    );
+    assert_eq!(
+        effect_item_title(
+            &env_b.state_for_check(),
+            &principal_b,
+            withdraw_b["effect_id"].as_str().unwrap()
+        ),
+        "Valley Atlas"
+    );
 }

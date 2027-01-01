@@ -10,8 +10,7 @@ use serde_json::{json, Value};
 use super::gateway_marketplace_directory::is_evm_address_lowercase;
 use super::gateway_provider_proxy::{
     complete_runtime_custody_purchase_stage, resolve_runtime_custody_creator_mint_source,
-    resolve_runtime_custody_wallet_default_account, sanitize_purchase_display_title,
-    RuntimeCustodyPurchaseStageOutcome,
+    resolve_runtime_custody_wallet_default_account, RuntimeCustodyPurchaseStageOutcome,
 };
 use super::gateway_transaction_effects::{
     exact_runtime_transaction_effect_id, runtime_transaction_effect_snapshot,
@@ -35,7 +34,7 @@ use store::*;
 pub(in crate::api::gateway) use store::{
     classify_effect_progress_label, format_amount_with_unit, network_display_label,
     normalize_pay_token_infos, pay_token_info_json, record_principal_earnings_operative,
-    resolve_pay_token_meta, EarningsPayTokenInfo,
+    resolve_canonical_market_item_title, resolve_pay_token_meta, EarningsPayTokenInfo,
 };
 #[cfg(test)]
 pub(in crate::api::gateway) use store::{remove_withdraw_attempt, withdraw_lock};
@@ -52,7 +51,9 @@ pub(super) struct MarketplaceEarningsWithdrawRequest {
     pub(super) operative: String,
     pub(super) pay_token: String,
     pub(super) expected_account: String,
+    /// Accepted for wire compatibility; ignored in favor of canonical Runtime records.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(super) title: Option<String>,
 }
 
@@ -598,13 +599,13 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             };
             let (symbol, decimals) =
                 resolve_pay_token_meta(&pay_tokens, &source.chain_namespace, &pay_token);
-            let clean_title = sanitize_purchase_display_title(body.title.as_deref());
+            let verified_title =
+                resolve_canonical_market_item_title(&state, &principal_id, &operative, None, None);
             let amount_display = format_amount_with_unit(&amount_hex, decimals, &symbol);
             let net_label = network_display_label(&source.chain_namespace, &source.network);
-            let title_label = clean_title.as_deref().unwrap_or("protected asset");
             let Some(approval_reason) = market_approval_reason(
                 &format!("Withdraw all (estimated {amount_display}) from"),
-                title_label,
+                verified_title.as_deref(),
                 &operative,
                 &format!(" to {} on {net_label}. Gas applies", account.address),
             ) else {
@@ -653,7 +654,7 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                 approval_reason: approval_reason.clone(),
                 metadata: json!({
                     "product_operation": PRODUCT_OP_EARNINGS_WITHDRAW,
-                    "item_title": clean_title.clone().unwrap_or_else(|| "Protected item".to_string()),
+                    "item_title": verified_title.clone().unwrap_or_else(|| "Protected item".to_string()),
                     "operative": operative,
                     "pay_token": pay_token,
                     "token_symbol": symbol,
@@ -691,7 +692,7 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
                 symbol,
                 decimals,
                 amount_hex,
-                title: clean_title,
+                title: verified_title,
                 effect_id: tx_request.effect_id.clone(),
                 approval_request_id: super::gateway_transaction_effects::wallet_request_id(
                     &tx_request.effect_id,
