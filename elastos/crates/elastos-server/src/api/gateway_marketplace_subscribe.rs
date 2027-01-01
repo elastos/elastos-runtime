@@ -222,6 +222,89 @@ async fn read_channel_subscription(
     Ok(read)
 }
 
+/// Formats a canonical `0x`-prefixed hex duration in seconds into readable units.
+fn format_subscription_duration_label(duration_hex: &str) -> String {
+    let Some(raw) = duration_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| duration_hex.trim().strip_prefix("0X"))
+    else {
+        return duration_hex.to_string();
+    };
+    let Ok(secs) = u128::from_str_radix(raw, 16) else {
+        return duration_hex.to_string();
+    };
+    let format_unit = |count: u128, singular: &str, plural: &str| {
+        if count == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{count} {plural}")
+        }
+    };
+    if secs > 0 && secs.is_multiple_of(86_400) {
+        format_unit(secs / 86_400, "day", "days")
+    } else if secs > 0 && secs.is_multiple_of(3_600) {
+        format_unit(secs / 3_600, "hour", "hours")
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format_unit(secs / 60, "minute", "minutes")
+    } else {
+        format_unit(secs, "second", "seconds")
+    }
+}
+
+fn format_subscription_amount_label(
+    terms: &RuntimeSubscriptionTerms,
+    token_display: Option<&(String, u8)>,
+) -> String {
+    if let Some((symbol, decimals)) = token_display {
+        let symbol = symbol.trim();
+        if !symbol.is_empty() {
+            if let Some(amount) =
+                super::gateway_provider_proxy::format_hex_token_amount(&terms.price, *decimals)
+            {
+                return format!("{amount} {symbol}");
+            }
+        }
+    }
+    let raw = super::gateway_provider_proxy::format_hex_token_amount(&terms.price, 0)
+        .unwrap_or_else(|| terms.price.clone());
+    format!("{raw} units of {}", terms.pay_token)
+}
+
+fn subscription_approval_reason(
+    record: &RuntimeSubscriptionRecord,
+    stage: &str,
+    amount_label: &str,
+) -> String {
+    let duration = format_subscription_duration_label(&record.terms.duration);
+    if stage == "approval" {
+        format!(
+            "Approve {amount_label} spending limit (step 1 of 2) for channel {} plan #{} ({duration})",
+            record.channel, record.terms.plan_id
+        )
+    } else {
+        format!(
+            "Subscribe to channel {} plan #{} for {amount_label} ({duration})",
+            record.channel, record.terms.plan_id
+        )
+    }
+}
+
+fn extract_subscription_approval_reason_amount_label(reason: &str) -> Option<String> {
+    if let Some(rest) = reason.strip_prefix("Approve ") {
+        let (label, _) = rest.split_once(" spending limit (step 1 of 2) for channel ")?;
+        let label = label.trim();
+        return (!label.is_empty()).then(|| label.to_string());
+    }
+    if reason.starts_with("Subscribe to channel ") {
+        let (_, tail) = reason.split_once(" for ")?;
+        let (label, _) = tail.rsplit_once(" (")?;
+        let label = label.trim();
+        return (!label.is_empty()).then(|| label.to_string());
+    }
+    None
+}
+
 /// The stable request a subscription stage asks the Wallet to sign. Its hash
 /// binds the attempt, so a new attempt is a new effect and a resume is the
 /// same one.
@@ -229,6 +312,7 @@ fn subscription_transaction_request(
     record: &RuntimeSubscriptionRecord,
     account: &RuntimeCustodyCreatorAccount,
     stage: &ResolvedProtectedContentPurchaseStep,
+    amount_label: &str,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
     let operation = match stage.stage.as_str() {
         "approval" => SUBSCRIBE_APPROVAL_OPERATION,
@@ -266,7 +350,7 @@ fn subscription_transaction_request(
         to: stage.to.clone(),
         value: stage.value.clone(),
         data: stage.data.clone(),
-        approval_reason: "Subscribe to a channel".to_string(),
+        approval_reason: subscription_approval_reason(record, &stage.stage, amount_label),
         metadata: serde_json::json!({
             "product_operation": operation,
             "channel": record.channel,
@@ -285,29 +369,37 @@ fn subscription_transaction_request(
 }
 
 /// Rebuild a recorded stage's request and refuse unless it is exactly the
-/// recorded one.
+/// recorded one. Accepts a drifted token display label only when recovered
+/// from this attempt's already-persisted Wallet effect.
 fn recorded_stage_request(
     record: &RuntimeSubscriptionRecord,
     account: &RuntimeCustodyCreatorAccount,
     stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
     expected: &str,
+    live_label: &str,
+    recorded_label: Option<&str>,
 ) -> anyhow::Result<RuntimeTransactionRequest> {
-    let request = subscription_transaction_request(
-        record,
-        account,
-        &ResolvedProtectedContentPurchaseStep {
-            stage: stage.stage.clone(),
-            to: stage.to.clone(),
-            value: stage.value.clone(),
-            data: stage.data.clone(),
-        },
-    )?;
-    if stage.stage != expected
-        || *stage != runtime_custody_purchase_stage_record(expected, &request)?
+    let step = ResolvedProtectedContentPurchaseStep {
+        stage: stage.stage.clone(),
+        to: stage.to.clone(),
+        value: stage.value.clone(),
+        data: stage.data.clone(),
+    };
+    let request = subscription_transaction_request(record, account, &step, live_label)?;
+    if stage.stage == expected
+        && *stage == runtime_custody_purchase_stage_record(expected, &request)?
     {
-        return Err(purchase_denied_missing!()());
+        return Ok(request);
     }
-    Ok(request)
+    if let Some(label) = recorded_label.filter(|label| *label != live_label) {
+        let fallback = subscription_transaction_request(record, account, &step, label)?;
+        if stage.stage == expected
+            && *stage == runtime_custody_purchase_stage_record(expected, &fallback)?
+        {
+            return Ok(fallback);
+        }
+    }
+    Err(purchase_denied_missing!()())
 }
 
 /// The recorded attempt's account. The record keeps the identity, not the
@@ -605,17 +697,24 @@ pub(crate) async fn runtime_subscribe_plan_via_gateway(
         [subscribe] => (None, subscribe),
         _ => return Err(purchase_unavailable_missing!()()),
     };
+    let token_display = super::gateway_provider_proxy::resolve_purchase_pay_token_display(
+        state,
+        &record.chain_namespace,
+        &record.terms.pay_token,
+    )
+    .await;
+    let amount_label = format_subscription_amount_label(&record.terms, token_display.as_ref());
     record.approval_stage = approval
         .map(|step| {
             runtime_custody_purchase_stage_record(
                 "approval",
-                &subscription_transaction_request(&record, &resolved, step)?,
+                &subscription_transaction_request(&record, &resolved, step, &amount_label)?,
             )
         })
         .transpose()?;
     record.subscribe_stage = runtime_custody_purchase_stage_record(
         "subscribe",
-        &subscription_transaction_request(&record, &resolved, subscribe)?,
+        &subscription_transaction_request(&record, &resolved, subscribe, &amount_label)?,
     )?;
     // Recorded before the first Wallet request, create-only: a press that
     // loses the race resumes the attempt that won, so two presses are one.
@@ -717,13 +816,48 @@ async fn drive(
         record.updated_at = crate::auth::now_ts();
         update_runtime_subscription(&state.data_dir, record)
     };
+    let token_display = super::gateway_provider_proxy::resolve_purchase_pay_token_display(
+        state,
+        &record.chain_namespace,
+        &record.terms.pay_token,
+    )
+    .await;
+    let live_label = format_subscription_amount_label(&record.terms, token_display.as_ref());
+    let recorded_label = [
+        record
+            .approval_stage
+            .as_ref()
+            .map(|stage| stage.effect_id.as_str()),
+        Some(record.subscribe_stage.effect_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|effect_id| {
+        runtime_transaction_approval_reason(state, &record.principal_id, effect_id)
+            .and_then(|reason| extract_subscription_approval_reason_amount_label(&reason))
+    });
     let approval_request = record
         .approval_stage
         .as_ref()
-        .map(|stage| recorded_stage_request(&record, &account, stage, "approval"))
+        .map(|stage| {
+            recorded_stage_request(
+                &record,
+                &account,
+                stage,
+                "approval",
+                &live_label,
+                recorded_label.as_deref(),
+            )
+        })
         .transpose()?;
-    let subscribe_request =
-        recorded_stage_request(&record, &account, &record.subscribe_stage, "subscribe")?;
+    let subscribe_request = recorded_stage_request(
+        &record,
+        &account,
+        &record.subscribe_stage,
+        "subscribe",
+        &live_label,
+        recorded_label.as_deref(),
+    )?;
     let (confirmed_approval, confirmed_subscribe) = match &record.progress {
         RuntimeSubscriptionProgress::Complete { .. } => return Ok(complete_answer(&record)),
         RuntimeSubscriptionProgress::Pending {
@@ -897,4 +1031,89 @@ async fn drive(
         return Err(superseded(RuntimeCustodyBuyStage::AccessEvidence, line!()));
     }
     Ok(complete_answer(&record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(price: &str, pay_token: &str, duration: &str) -> RuntimeSubscriptionRecord {
+        RuntimeSubscriptionRecord {
+            schema: RUNTIME_SUBSCRIPTION_SCHEMA_V1.to_string(),
+            principal_id: "principal-test".to_string(),
+            account_id: "acct-test".to_string(),
+            address: "0x1111111111111111111111111111111111111111".to_string(),
+            chain_namespace: "eip155:8453".to_string(),
+            network: "base-mainnet".to_string(),
+            channel: "0x0000000000000000000000000000000000c0ffee".to_string(),
+            terms: RuntimeSubscriptionTerms {
+                plan_id: 3,
+                price: price.to_string(),
+                pay_token: pay_token.to_string(),
+                duration: duration.to_string(),
+            },
+            attempt_id: "0123456789abcdef0123456789abcdef".to_string(),
+            approval_stage: None,
+            subscribe_stage: crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord {
+                stage: String::new(),
+                effect_id: String::new(),
+                approval_request_id: String::new(),
+                request_sha256: String::new(),
+                chain_namespace: String::new(),
+                network: String::new(),
+                to: String::new(),
+                value: String::new(),
+                data: String::new(),
+            },
+            progress: RuntimeSubscriptionProgress::Pending {
+                confirmed_approval: None,
+                confirmed_subscribe: None,
+            },
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn subscription_approval_reason_formats_durations_unknown_tokens_and_round_trips() {
+        assert_eq!(format_subscription_duration_label("0x15180"), "1 day");
+        assert_eq!(format_subscription_duration_label("0x278d00"), "30 days");
+        assert_eq!(format_subscription_duration_label("0x1c20"), "2 hours");
+        assert_eq!(format_subscription_duration_label("0xa8c"), "45 minutes");
+        assert_eq!(format_subscription_duration_label("0x5a"), "90 seconds");
+        assert_eq!(format_subscription_duration_label("0x1"), "1 second");
+
+        let unknown_token = "0x5555555555555555555555555555555555555555";
+        let record = sample_record("0xf4240", unknown_token, "0x278d00");
+        let unknown_label = format_subscription_amount_label(&record.terms, None);
+        assert_eq!(unknown_label, format!("1000000 units of {unknown_token}"));
+
+        let approval_reason = subscription_approval_reason(&record, "approval", &unknown_label);
+        assert_eq!(
+            approval_reason,
+            format!(
+                "Approve 1000000 units of {unknown_token} spending limit (step 1 of 2) for channel 0x0000000000000000000000000000000000c0ffee plan #3 (30 days)"
+            )
+        );
+        assert_eq!(
+            extract_subscription_approval_reason_amount_label(&approval_reason).as_deref(),
+            Some(unknown_label.as_str())
+        );
+
+        let subscribe_reason = subscription_approval_reason(&record, "subscribe", &unknown_label);
+        assert_eq!(
+            subscribe_reason,
+            format!(
+                "Subscribe to channel 0x0000000000000000000000000000000000c0ffee plan #3 for 1000000 units of {unknown_token} (30 days)"
+            )
+        );
+        assert_eq!(
+            extract_subscription_approval_reason_amount_label(&subscribe_reason).as_deref(),
+            Some(unknown_label.as_str())
+        );
+        assert_eq!(
+            extract_subscription_approval_reason_amount_label("Subscribe to a channel"),
+            None
+        );
+    }
 }

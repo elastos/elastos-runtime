@@ -465,3 +465,165 @@ async fn subscribe_plan_refuses_the_zero_channel_at_the_door() {
     );
     assert_eq!(env.wallet_transaction_requests().await, 0);
 }
+
+async fn latest_wallet_tx_reason(env: &ListingEnv) -> String {
+    env.wallet
+        .approvals
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find(|approval| {
+            approval.get("intent").and_then(Value::as_str) == Some("transaction_intent")
+        })
+        .and_then(|approval| approval.get("reason").and_then(Value::as_str))
+        .expect("expected transaction_intent approval")
+        .to_string()
+}
+
+async fn latest_pending_inbox_wallet_entry(env: &ListingEnv) -> Value {
+    let mut marketplace_headers = test_browser_request("localhost:61180", "null")
+        .body(())
+        .unwrap()
+        .headers()
+        .clone();
+    marketplace_headers.insert(
+        "x-elastos-home-token",
+        HeaderValue::from_str(&env.token).unwrap(),
+    );
+    let context = require_home_launch_token_for_any_context(
+        env._dir.path(),
+        &marketplace_headers,
+        &[MARKETPLACE_CAPSULE_ID],
+    )
+    .expect("marketplace launch token context");
+    let now = crate::auth::now_ts();
+    let grant = AuthSessionGrantV1 {
+        schema: AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: context.grant_id.clone(),
+        session_id: context.session_id.clone(),
+        principal_id: context.principal_id.clone(),
+        proof_binding_id: context
+            .proof_binding_id
+            .clone()
+            .unwrap_or_else(|| env.authority.proof_binding_id.clone()),
+        issued_at: now,
+        expires_at: now + 12 * 60 * 60,
+        apps: vec![
+            MARKETPLACE_CAPSULE_ID.to_string(),
+            INBOX_CAPSULE_ID.to_string(),
+        ],
+    };
+    crate::auth::store_session_grant(env._dir.path(), grant.clone()).unwrap();
+    let inbox_token =
+        issue_home_launch_token_for_auth_grant(env._dir.path(), INBOX_CAPSULE_ID, &grant).unwrap();
+    let response = env
+        .app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", inbox_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    json["notifications"]["entries"]
+        .as_array()
+        .expect("notifications entries array")
+        .iter()
+        .find(|entry| entry["kind"] == "wallet_approval_request")
+        .cloned()
+        .expect("expected pending wallet_approval_request entry in Inbox summary")
+}
+
+#[tokio::test]
+async fn subscribe_plan_discloses_terms_in_wallet_and_inbox_for_erc20_and_native() {
+    let expected_approval_reason = format!(
+        "Approve 1 USDC spending limit (step 1 of 2) for channel {CHANNEL} plan #{PLAN_ID} (30 days)"
+    );
+    let expected_erc20_subscribe_reason =
+        format!("Subscribe to channel {CHANNEL} plan #{PLAN_ID} for 1 USDC (30 days)");
+    let expected_native_subscribe_reason =
+        format!("Subscribe to channel {CHANNEL} plan #{PLAN_ID} for 0.01 ETH (30 days)");
+
+    // ERC-20 two-step flow: approval stage then subscribe stage.
+    let token_env = subscribe_env(TOKEN).await;
+    let (_, first) = token_env.subscribe(body(TOKEN)).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    assert_eq!(
+        latest_wallet_tx_reason(&token_env).await,
+        expected_approval_reason
+    );
+    let approval_inbox = latest_pending_inbox_wallet_entry(&token_env).await;
+    assert_eq!(
+        approval_inbox["title"], "Subscription spending limit",
+        "{approval_inbox}"
+    );
+    assert!(
+        approval_inbox["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&expected_approval_reason),
+        "{approval_inbox}"
+    );
+
+    token_env
+        .wallet
+        .complete_latest_transaction_approval()
+        .await;
+    let (_, second) = token_env.subscribe(body(TOKEN)).await;
+    assert_eq!(
+        second["buy_progress"]["stage"], "purchase_approval",
+        "{second}"
+    );
+    assert_eq!(
+        latest_wallet_tx_reason(&token_env).await,
+        expected_erc20_subscribe_reason
+    );
+    let subscribe_inbox = latest_pending_inbox_wallet_entry(&token_env).await;
+    assert_eq!(
+        subscribe_inbox["title"], "Channel subscription",
+        "{subscribe_inbox}"
+    );
+    assert!(
+        subscribe_inbox["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&expected_erc20_subscribe_reason),
+        "{subscribe_inbox}"
+    );
+
+    // Native single-step flow.
+    let native_env = subscribe_env(NATIVE).await;
+    let (_, native_res) = native_env.subscribe(body(NATIVE)).await;
+    assert_eq!(
+        native_res["buy_progress"]["stage"], "purchase_approval",
+        "{native_res}"
+    );
+    assert_eq!(
+        latest_wallet_tx_reason(&native_env).await,
+        expected_native_subscribe_reason
+    );
+    let native_inbox = latest_pending_inbox_wallet_entry(&native_env).await;
+    assert_eq!(
+        native_inbox["title"], "Channel subscription",
+        "{native_inbox}"
+    );
+    assert!(
+        native_inbox["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&expected_native_subscribe_reason),
+        "{native_inbox}"
+    );
+}
