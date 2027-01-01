@@ -270,6 +270,7 @@ verify-release:
 # Validate capsule metadata, component profiles and signed catalog bindings.
 product-data:
     node scripts/check-product-data.mjs
+    node scripts/check-ux-guardrails.mjs
 
 # Verify the checked-in ElastOS Bus contract and real Component fixture
 bus-conformance:
