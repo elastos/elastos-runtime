@@ -1420,6 +1420,13 @@ async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_rang
     assert_eq!(
         init_res
             .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("sandbox; default-src 'none'; media-src 'self'")
+    );
+    assert_eq!(
+        init_res
+            .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
         Some("video/mp4")
@@ -1515,6 +1522,187 @@ async fn test_library_preview_stream_ticket_and_real_ffmpeg_mp4_over_100mib_rang
         .await
         .unwrap();
     assert_eq!(query_token_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn gateway_library_preview_stream_and_inline_download_refuse_active_and_non_media_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+
+    let html_uri = format!("{root}/Documents/evil.html");
+    let encoded_html_uri = html_uri.replace(':', "%3A").replace('/', "%2F");
+    crate::library::test_write_library_file_bytes(
+        dir.path(),
+        &authority.principal_id,
+        &html_uri,
+        b"<html><body><script>window.pwn=1</script></body></html>",
+    )
+    .unwrap();
+
+    let pdf_uri = format!("{root}/Documents/doc.pdf");
+    crate::library::test_write_library_file_bytes(
+        dir.path(),
+        &authority.principal_id,
+        &pdf_uri,
+        b"%PDF-1.4\n",
+    )
+    .unwrap();
+
+    // Mint-time refusal for active HTML and non-media PDF URIs.
+    for blocked_uri in [&html_uri, &pdf_uri] {
+        let mint_res = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/provider/object/preview-stream")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("x-elastos-home-token", &token)
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "uri": blocked_uri })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mint_res.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "preview-stream must refuse non-audio/video URI {blocked_uri}"
+        );
+        let body = axum::body::to_bytes(mint_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("preview_ticket"),
+            "preview-stream must not mint a ticket for {blocked_uri}"
+        );
+    }
+
+    // Inline direct download refusal for HTML even with a valid Library launch token.
+    let inline_html_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!(
+                    "/api/provider/object/download/raw?uri={encoded_html_uri}&disposition=inline"
+                ))
+                .header("x-elastos-home-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inline_html_res.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "inline download must refuse HTML content"
+    );
+
+    // Attachment download remains allowed and carries nosniff + sandbox CSP.
+    let attachment_html_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(format!(
+                    "/api/provider/object/download/raw?uri={encoded_html_uri}"
+                ))
+                .header("x-elastos-home-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(attachment_html_res.status(), StatusCode::OK);
+    assert_eq!(
+        attachment_html_res
+            .headers()
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"evil.html\"")
+    );
+    assert_eq!(
+        attachment_html_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        attachment_html_res
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("sandbox; default-src 'none'")
+    );
+
+    // Serve-time defense-in-depth: directory masquerading as .mp4 resolves to archive MIME.
+    let dir_mp4_uri = format!("{root}/Videos/folder.mp4");
+    crate::library::test_write_library_file_bytes(
+        dir.path(),
+        &authority.principal_id,
+        &format!("{dir_mp4_uri}/index.html"),
+        b"<script>window.pwn=2</script>",
+    )
+    .unwrap();
+    let mint_dir_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/provider/object/preview-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-elastos-home-token", &token)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "uri": dir_mp4_uri })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_dir_res.status(), StatusCode::OK);
+    let mint_dir_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mint_dir_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let dir_stream_url = mint_dir_json["data"]["url"].as_str().unwrap().to_string();
+
+    let dir_inline_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&dir_stream_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dir_inline_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let dir_ticket_no_inline_url = dir_stream_url.replace("&disposition=inline", "");
+    let dir_ticket_no_inline_res = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri(&dir_ticket_no_inline_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dir_ticket_no_inline_res.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 }
 
 #[tokio::test]

@@ -9803,7 +9803,7 @@ fn now_nanos() -> u128 {
 /// `ffmpeg -h demuxer=<name>` / `ffmpeg -h muxer=<name>` (ffmpeg 7.1.1) for the
 /// A/V container formats. Image-only extensions that ffmpeg's `mov` demuxer
 /// also claims (`avif`, `heic`, `heif`) are deliberately NOT treated as media.
-fn mime_for_name(name: &str) -> &'static str {
+pub(crate) fn mime_for_name(name: &str) -> &'static str {
     let lower = name.to_lowercase();
     // Two-part suffix: checked before the single-extension table below.
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {

@@ -7,6 +7,26 @@ use super::{now_ts, HomeLaunchTokenContext};
 
 pub(super) const LIBRARY_PREVIEW_TICKET_TTL_SECS: u64 = 15 * 60;
 const MAX_LIBRARY_PREVIEW_TICKETS: usize = 512;
+pub(super) const INLINE_PREVIEW_MEDIA_CSP: &str = "sandbox; default-src 'none'; media-src 'self'";
+pub(super) const DOWNLOAD_ATTACHMENT_CSP: &str = "sandbox; default-src 'none'";
+
+pub(super) fn is_inline_preview_media_mime(mime: &str) -> bool {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (essence.starts_with("audio/") || essence.starts_with("video/"))
+        && essence.len() > 6
+        && essence
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'+' | b'_'))
+}
+
+pub(super) fn uri_supports_inline_preview_media(uri: &str) -> bool {
+    is_inline_preview_media_mime(crate::library::mime_for_name(uri))
+}
 
 #[derive(Clone)]
 struct LibraryPreviewTicketEntry {
@@ -73,6 +93,9 @@ pub(super) fn resolve_library_preview_ticket(
     };
     if entry.uri != uri {
         anyhow::bail!("home launch token preview ticket does not match requested URI");
+    }
+    if !uri_supports_inline_preview_media(uri) {
+        anyhow::bail!("home launch token preview ticket target is not audio or video media");
     }
     if let Some(proof_binding_id) = entry.context.proof_binding_id.as_deref() {
         let grant = crate::auth::load_active_session_grant(

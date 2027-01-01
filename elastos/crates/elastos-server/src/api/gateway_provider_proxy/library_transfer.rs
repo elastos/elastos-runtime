@@ -616,6 +616,13 @@ pub(in crate::api::gateway) async fn gateway_library_preview_stream(
         Ok(context) => context,
         Err(err) => return gateway_provider_error_response("object", err),
     };
+    if !super::library_preview_ticket::uri_supports_inline_preview_media(uri) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "library preview stream is restricted to audio and video media",
+        )
+            .into_response();
+    }
     let ticket = super::library_preview_ticket::mint_library_preview_ticket(&context, uri);
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("uri", uri)
@@ -788,10 +795,33 @@ pub(in crate::api::gateway) async fn gateway_library_download(
         }
     };
 
+    let effective_inline = inline_disposition && uris.len() == 1 && !has_explicit_archive;
+    if (effective_inline || preview_ticket.is_some())
+        && !super::library_preview_ticket::is_inline_preview_media_mime(&download.mime)
+    {
+        let _ = append_provider_effect_audit(
+            &state.data_dir,
+            ProviderEffectAuditInput {
+                capsule_id: LIBRARY_CAPSULE_ID,
+                event_type: "object.provider.failed",
+                principal_id: &context.principal_id,
+                session_id: &context.session_id,
+                request_id: &request_id,
+                result: "failed",
+                reason: "Library refused inline preview download for non-media content",
+            },
+        );
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "inline preview downloads are restricted to audio and video media",
+        )
+            .into_response();
+    }
+
     let (response, range_ok) = library_download_response(
         download,
         headers.get(RANGE),
-        inline_disposition && uris.len() == 1 && !has_explicit_archive,
+        effective_inline,
         &request_id,
         &receipt_uri,
     );
@@ -897,6 +927,10 @@ fn library_download_response(
         ))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\"")),
     );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
     if inline_disposition {
         // Sandboxed Library frames run under `Cross-Origin-Embedder-Policy: require-corp`
         // in an opaque `"null"` origin, so inline `<video>`/`<audio>` preview streams need
@@ -907,8 +941,13 @@ fn library_download_response(
             HeaderValue::from_static("cross-origin"),
         );
         headers.insert(
-            axum::http::HeaderName::from_static("x-content-type-options"),
-            HeaderValue::from_static("nosniff"),
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(super::library_preview_ticket::INLINE_PREVIEW_MEDIA_CSP),
+        );
+    } else {
+        headers.insert(
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(super::library_preview_ticket::DOWNLOAD_ATTACHMENT_CSP),
         );
     }
     let served_bytes = byte_range
