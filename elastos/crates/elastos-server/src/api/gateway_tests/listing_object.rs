@@ -2831,8 +2831,14 @@ impl Provider for PublicCatStub {
     }
 }
 
-/// Register a public IPFS store holding `files`; returns what it was asked.
+/// Register a public IPFS store holding `files` with explicit sharing consent
+/// enabled; returns what it was asked.
 async fn with_public_store(env: &ListingEnv, files: &[(&str, Vec<u8>)]) -> PublicCatStore {
+    crate::public_ipfs_store::tests::record_consent(
+        &env.state.data_dir,
+        crate::public_metadata_consent::ConsentState::Enabled,
+    )
+    .await;
     let store = Arc::new(std::sync::Mutex::new((
         files
             .iter()
