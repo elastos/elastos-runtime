@@ -17,45 +17,45 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Added
 
-- New Homes create a default wallet during setup so it is included in your first Recovery Kit.
-- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
-- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
-- From Library you can send a file to Creator, follow the four steps to protect and list it, and back up a Recovery Kit before your first sale.
-- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
-- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home. In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
-- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
-- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- During first setup, Home tries to create a default wallet. Your first full Recovery Kit includes the wallet keys Home creates. Save the kit in System > Security. The password is optional. Back up your files separately.
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. Library and Creator accept uploads up to 200 MiB per file. Keep protected documents at or below 100 MiB for Reader.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. You can dismiss a request or choose Leave hosted pool and confirm before you leave.
+- From Library you can send a file to Creator and follow four steps to protect and list it. Creator reminds you to back up your Recovery Kit before you first publish and to save a new kit after each release.
+- When no pool is set up, Home tries to connect to the default hosting pool at startup. In Creator you can also connect with your passkey.
+- Marketplace shows Feed, Channels and My listings under Media. Paste an elastos:// or base.ela.city link to open a shared listing in Home. You can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
+- Site owners can enable the public web viewer API so visitors can use a wallet without signing in to Home. The site supplies the viewing page separately.
+- Inbox has All, Pending, Permissions and History views. The Inbox badge in Home counts pending requests. Choose Review in Wallet to open the matching wallet request.
 - When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
 
 ### Changed
 
-- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
-- Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
-- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Creator checks that the encrypted file is available before listing a protected item. Home plays new items locally. Two members of a three-member pool must be available to open an item.
+- Creator can finish protecting and listing an item with two of the three pool members online. It sends the remaining share when the third returns. Player can continue playback with two members online.
 - New listings, purchases, and opens confirm on the latest block across two network nodes instead of waiting for long chain finality.
 - Creator shows your connected hosting pool before minting, sends encrypted copies to pool members in parallel, and opens finished items directly in Library.
 - Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
 - Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
 - Wallet keeps its text readable and its lists scrollable in narrow windows.
+- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish. An upload can replace a file with the same name in that folder. Use a different name to keep both copies.
+- In Inbox, Review in Wallet opens the request. For Creator mints and payments that use WalletConnect, the request card still lacks an Open WalletConnect button (#754).
 
 ### Fixed
 
 - Updates accept linked program files in the installation's libexec and Browser image folders.
 - Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
 - Runtime components on macOS avoid host aborts when child processes exit.
-- Welcome to Home yields to a compact bottom-left card when you open the top bar, Inbox, Wallet, or an app, and opening an app always closes the Apps panel.
+- Welcome to Home shrinks to a card when you open the top bar, Inbox, Wallet or an app. Opening an app closes the Apps panel.
 - Marketplace opens protected items directly in Elacity Player or Elacity Reader, and removing a default EVM address promotes the sole remaining active EVM address.
 - System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
 - Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
-- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
-- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
-- Marketplace refreshes Explore, Shops, My listings, and channel access across backup network nodes, preserves in-flight purchases, shows clearer wallet send and stock refusals, and lets you resume cleanly after reload.
-- Creator supports free listings, recovers sold-down and interrupted protections reliably across restarts, and keeps Inbox approval prompts concise.
+- Elacity Reader opens supported PDF and EPUB files and renews access as you read. Elacity Player offers Retry after a video playback error.
+- Marketplace refreshes Feed, Channels and My listings through backup network connections. It keeps pending purchases when you reload and explains when a payment fails or an item sells out.
+- Creator shows the last step after an interruption, recovers listings after sales and keeps Inbox approval prompts short. You can also publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel.
 
 ### Security
 
-- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
-- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- When you import a full Recovery Kit, Home checks your passkey and the recovery data before restoring your account.
+- Protected content is on by default. Sharing listing details on public IPFS and hosting a pool each need separate approval in Inbox.
 - Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
 - Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
@@ -65,25 +65,28 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 - Creator guides you through four steps (Choose, Describe, Publish, Done). You can create a channel, save a private draft, resize a cover, set the preview length and check your estimated proceeds.
 - In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
-- Creator and Elacity Reader support EPUB books alongside PDF documents, and Marketplace organizes document releases under the Documents filter including Adult Content filtering.
-- Library supports chunked media uploads up to 200 MiB and displays the upload size limit before transfer.
-- Inbox groups requests and records into Pending, Permissions, and History with direct navigation to the matching item and consistent pending counts across Home.
-- System guides first-run Recovery Kit creation through System Security with explicit passphrase-protected export and restore verification.
+- Creator and Elacity Reader support EPUB books and PDF documents. Marketplace groups them under Documents. In Creator you can mark a listing as Adult content (18+).
+- Library and Creator upload large files in parts, up to 200 MiB per file. Point to Upload in Library to see the limit. Elacity Reader opens protected documents up to 100 MiB.
+- Inbox has All, Pending, Permissions and History views. The Inbox badge in Home counts pending requests. Choose Review in Wallet to open the matching wallet request.
+- In Welcome to Home, choose Finish setup to open System > Security, set up your Profile and save a Recovery Kit. The password is optional. Home checks your passkey when you export the kit and checks the recovery data when you import it. Back up your files separately.
 
 ### Changed
 
-- Since 2.1.0-rc.4, new protected releases use local encrypted playback with independent encrypted content delivery; existing RC4 items remain readable while new releases refuse incompatible hosting pools before publishing.
-- Home connects to the default hosting pool at startup when available, reducing manual setup before publishing or opening shared listings.
-- Marketplace opens Media content first with explicit payment currencies, unclipped mobile filters, faster catalog browsing, and one purchase rule across catalog cards, shared links, and checkout.
+- Since 2.1.0-rc.4, Home plays new protected items locally. It gets the encrypted file separately from permission to open it. You can still open items from 2.1.0-rc.4. Creator checks that the hosting pool supports the new format before publishing.
+- When no pool is set up, Home tries to connect to the default hosting pool at startup.
+- Marketplace opens Media first, with Feed, Channels and My listings. It shows the payment currency and fits the filters on phone screens. The same purchase checks apply to catalog cards, shared links and checkout.
+- Creator lets you publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel.
+- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish. An upload can replace a file with the same name in that folder. Use a different name to keep both copies.
+- In Inbox, Review in Wallet opens the request. For Creator mints and payments that use WalletConnect, the request card still lacks an Open WalletConnect button (#754).
 - Wallet groups multi-asset EVM balances per currency, hides partial USD totals when any held asset lacks a price, displays the Receive address, and reuses Inbox labels for spending limits, purchase payments, and playback access.
 - Inbox and Wallet include verified item titles on purchase approvals, playback approvals, and decision history, and Home keeps approval alerts clear of the Wallet and Inbox panels.
 - Elacity Player and Elacity Reader show a single approval prompt when waiting for Wallet approval and check on-chain ownership before requesting playback approval where possible.
 
 ### Fixed
 
-- Large custom cover images are resized and compressed before publishing so PDF and media uploads stay within request limits.
+- Creator resizes and compresses large custom covers before publishing to reduce the upload size.
 - Creator keeps publishing recovery controls available after a failed background pool refresh, preserves cover artwork during draft saves, and renders recorded terms and split payout receipts from Home state.
-- When a purchase transaction reverts on chain, Marketplace invalidates the stale quote, clears stale pending purchase state, disables stale Buy actions, and fetches live offers when you choose Check availability.
+- If a purchase fails on the blockchain, Marketplace clears the pending purchase and disables Buy for the old offer. Choose Check availability to see current offers.
 - Fresh purchases of unsupported legacy formats are blocked before payment while existing ownership stays preserved, and temporary hosting uncertainty displays a warning without blocking buyer choice.
 - Wallet keeps Send working inside the sandboxed Home frame, preserves transaction request identity across retries and restarts, and keeps unmined sends and WalletConnect transactions pending until mined receipts confirm their outcome.
 - Unrecognized Wallet send or activity outcomes report an unknown status instead of appearing confirmed, and failed last-copy attempts explain that network fees still apply.
@@ -92,8 +95,9 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Security
 
-- Protected playback still requires explicit Wallet approval per bounded viewing session (up to 30 minutes) and verifies ownership before releasing decryption keys; local decryption cannot prevent a modified client from retaining data it already decrypted.
-- The public web viewer for wallet-only playback remains supported, and Home keeps local encrypted content delivery separate from key authorization.
+- Protected content is on by default. Sharing listing details on public IPFS and hosting a pool each need separate approval in Inbox.
+- Home checks ownership and asks for Wallet approval for each viewing session, which lasts up to 30 minutes. A modified player can keep content it has already decrypted.
+- Site owners can enable the public web viewer API so visitors can use a wallet without signing in to Home. The site supplies the viewing page separately.
 - An underlying elliptic-curve cryptographic library vulnerability is fixed in this release.
 - A replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647). Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
