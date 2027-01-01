@@ -2002,8 +2002,7 @@ body[data-home-link="reconnecting"] .notification-center-link {
   background: transparent;
 }
 
-.home-notification-toast[data-answers="here"]:has(.window-question.is-shown) .home-notification-copy,
-.home-notification-toast[data-answers="here"]:has(.window-question.is-shown) .home-notification-action {
+.home-notification-toast[data-answers="here"]:has(.window-question.is-shown) .home-notification-copy {
   display: none;
 }
 

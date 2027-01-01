@@ -204,7 +204,12 @@
         // When an app opened Inbox for its own request, unrelated background
         // prompts (such as Wallet's market-price request) stay on the bell
         // instead of holding Inbox open over that app.
-        if (sourceApp && entry.id !== choice.entryId && entry.source_app !== sourceApp) return false;
+        if (
+          sourceApp
+          && entry.id !== choice.entryId
+          && entry.kind === "external_http_request"
+          && entry.source_app !== sourceApp
+        ) return false;
         return true;
       });
     }

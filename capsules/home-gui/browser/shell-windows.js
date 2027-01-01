@@ -1917,6 +1917,9 @@ export function openTarget(targetId, options = {}) {
     return;
   }
   if (targetId === "inbox") {
+    if (document.querySelector?.("#home-notification-toast:not([hidden])")) {
+      document.querySelector("#home-notification-dismiss")?.click();
+    }
     const caller = shellState.windows.get(options.inboxCaller);
     const host = caller?.node.querySelector(".window-frame");
     if (host && caller.id === shellState.activeWindowId && caller.targetId !== "inbox") {

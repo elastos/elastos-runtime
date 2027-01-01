@@ -214,6 +214,7 @@ function createCycleHarness({ playerReplies }) {
   );
   const inbox = vm.createContext({
     homeParentOrigin: HOME_ORIGIN,
+    presentation: "window",
     state: {
       homeToken: TOKEN,
       readGeneration: 0,
