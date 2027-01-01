@@ -1422,7 +1422,7 @@
       button.type = "button";
       button.className = "entry-action" + (className ? " " + className : "");
       button.textContent = label;
-      button.disabled = elements.refresh.disabled;
+      button.disabled = entryControlsBusy();
       button.addEventListener("click", async () => {
         const choice = state.decision = beginDecision(button);
         try {
@@ -1665,17 +1665,21 @@
       return JSON.stringify(value);
     }
 
+    function entryControlsBusy() {
+      return state.busyOperations > 0 || state.awaitingSummary;
+    }
+
     function setButtonsDisabled(busy) {
       // A manual refresh can finish while the user’s action is still saving.
       state.busyOperations += busy ? 1 : -1;
-      const disabled = state.busyOperations > 0;
       for (const container of [elements.entryRows, elements.entryDetail]) {
         for (const button of container.querySelectorAll("button")) {
-          button.disabled = disabled;
+          button.disabled = entryControlsBusy();
         }
       }
-      elements.refresh.disabled = disabled;
-      if (!disabled && state.awaitingSummary) {
+      // Reloading is safe even when the last list of actions is out of date.
+      elements.refresh.disabled = state.busyOperations > 0;
+      if (!elements.refresh.disabled && state.awaitingSummary) {
         // Preserve the focused dismissal warning if it is already visible.
         if (!state.walletAcknowledgement) renderInbox();
         elements.refreshRequired.hidden = false;

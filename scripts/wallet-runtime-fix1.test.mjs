@@ -72,6 +72,24 @@ test("fix1 JB14 an older Inbox read cannot replace a newer permission decision",
 });
 
 for (const presentation of ["window", "rail"]) {
+  test(`fix1 JB14 ${presentation} keeps the next decision inactive after a wallet acknowledgement`, async t => {
+    const r = await runtimeView(t, "inbox", { presentation, permission: "requested", entries: [entry(), entry("second"), permissionEntry("requested")] });
+    await r.frame.getByRole("button", { name: "Reject", exact: true }).first().click();
+    await r.frame.locator("#refresh:enabled").waitFor({ state: "attached" });
+    if (presentation === "window") {
+      // Keyboard navigation preserves the earlier acknowledgement.
+      await r.frame.locator(".entry-row").first().press("End");
+    }
+    await r.page.route("**/api/apps/inbox/summary", route => route.abort("failed"), { times: 1 });
+    await r.frame.getByRole("button", { name: "Allow", exact: true }).click();
+    await r.frame.locator("#refresh-required").waitFor();
+    assert.equal(r.state.permission, "granted");
+    assert.equal(await r.frame.locator("#entry-split .entry-action:enabled").count(), 0);
+    await event(r);
+    await r.frame.getByRole("button", { name: "Turn off internet access", exact: true }).waitFor();
+    assert.equal(await r.frame.locator("#refresh-required").isVisible(), false);
+  });
+
   test(`fix1 JB14 ${presentation} refresh cannot release an unfinished decision`, { timeout: 20000 }, async t => {
     const r = await runtimeView(t, "inbox", { presentation, permission: "requested", entries: [permissionEntry("requested")] });
     const allow = r.frame.getByRole("button", { name: "Allow", exact: true });
