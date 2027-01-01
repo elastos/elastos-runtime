@@ -977,16 +977,16 @@ chain `Head` (`block = "latest"`, `requireCanonical: true`) across at least
 two independent RPC sources pinned to the lowest common block hash (introduced in
 `PR #748`, replacing the earlier L1-finality wait):
 
-- **Positive-only short TTL cache (`2.1.0-rc.5`):** `capsules/chain-provider`
-  caches corroborated positive `HasAccess(true)` observations (`query_kind =
-  "corroborated_head_rights"`) for up to **15 seconds** (`RIGHTS_CACHE_TTL_SECS`)
-  to prevent redundant RPC volume while keeping ownership checks fresh across
-  active sessions. Negative (`HasAccess(false)`) and `Unbound` observations are
-  **never cached**.
-- **Anti-stale evidence bounds:** Cached evidence preserves its original
-  acquisition timestamp and remains bounded by `MAX_RIGHTS_EVIDENCE_LIFETIME_SECS`
-  (30 seconds) and `operation_expires_at`, plus `evm_status.rpc_telemetry`
-  counters for attempted, succeeded, failed, and cached RPC calls.
+- **Fresh corroborated head read on every key release:** `capsules/chain-provider`
+  performs a fresh corroborated `Head` read for every key-release authorization
+  (`use_cache = false` for `corroborated_head_rights`). Key-release rights
+  evidence is not cached across sessions so revocation takes effect on the next
+  corroborated head and quick reopens always receive a fresh `acquired_at`
+  timestamp.
+- **Anti-stale evidence bounds:** Key-release evidence remains bounded by
+  `MAX_RIGHTS_EVIDENCE_LIFETIME_SECS` (30 seconds) and `operation_expires_at`,
+  with `evm_status.rpc_telemetry` counters tracking attempted, succeeded, failed,
+  and cached RPC calls.
 
 ### Execution policies: `LocalProviderV1` (2.1+) and `PoolServedV2` (legacy RC4)
 
