@@ -616,6 +616,16 @@ async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents
     };
 
     // (a) Pending + changed request_id + same disclosed fee -> reconciles exact existing effect (1 approval).
+    {
+        let mut accounts = wallet_provider.provider.accounts.lock().await;
+        let account = accounts
+            .iter_mut()
+            .find(|a| a["account_id"] == account_id)
+            .unwrap();
+        account["connector_id"] = json!("wallet-metamask");
+        account["proof_type"] = json!("siwe");
+        account["signing_status"] = json!("external_connector_available");
+    }
     let attempt_1 = prep("req-reload-1", "0x11c37937e08000", "5000000000000000");
     let stage_1 = super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
         &state,
@@ -667,6 +677,57 @@ async fn test_channel_create_reconciles_across_reload_and_upgrade_and_reconsents
         .is_none(),
         "changed fee must require fresh consent"
     );
+
+    // An unanswered request can expire. An external wallet that already
+    // received the request can still return a result after a reload.
+    let pending = wallet_provider.provider.approvals.lock().await[0].clone();
+    {
+        let mut approvals = wallet_provider.provider.approvals.lock().await;
+        approvals[0]["status"] = json!("expired");
+        assert_eq!(approvals[0]["connector_id"], "wallet-metamask");
+        approvals[0]["approved_at"] = json!(null);
+    }
+    assert!(
+        super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+            &state,
+            &creator_authority,
+            &reload_same_fee.tx_request,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    wallet_provider.provider.approvals.lock().await[0]["approved_at"] =
+        json!(crate::auth::now_ts() - 2);
+    for reload in [&reload_same_fee, &reload_changed_fee] {
+        let existing =
+            super::gateway_transaction_effects::find_reconcilable_creator_channel_request(
+                &state,
+                &creator_authority,
+                &reload.tx_request,
+            )
+            .await
+            .unwrap()
+            .expect("wait for the original external wallet result");
+        assert_eq!(existing.effect_id, attempt_1.tx_request.effect_id);
+        let outcome = super::gateway_provider_proxy::complete_runtime_custody_purchase_stage(
+            &state,
+            &creator_authority,
+            &existing,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult
+        ));
+    }
+    {
+        let mut approvals = wallet_provider.provider.approvals.lock().await;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["request_id"], pending["request_id"]);
+        approvals[0] = pending;
+    }
 
     // (f) Upgraded pre-H1 pending attempt with undisclosed fee -> requires fresh consent (returns None).
     let mut store = transaction_effect_store_for_test(&state, &authority.principal_id);

@@ -289,6 +289,41 @@ mod approved_request_resume_tests {
     }
 
     #[test]
+    fn native_send_distinguishes_an_empty_history_from_an_unreadable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(dir.path(), None);
+        let principal = "principal:send-history";
+        crate::auth::store_test_principal_root_protection(&state.data_dir, principal);
+        let lookup = || {
+            find_matching_native_send_intent(
+                &state,
+                principal,
+                "effect:send",
+                "account:send",
+                "eip155:8453",
+                "base-mainnet",
+                "0x2222222222222222222222222222222222222222",
+                "0x1",
+            )
+        };
+        assert_eq!(lookup().unwrap(), None);
+        let (root, uri, path) = transaction_effect_location(&state, principal).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            &state.data_dir,
+            principal,
+            &root,
+            &uri,
+            &path,
+            b"invalid JSON",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(lookup().unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn transaction_effect_damaged_store_keeps_guidance_without_disk_path() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_gateway_state(dir.path(), None);

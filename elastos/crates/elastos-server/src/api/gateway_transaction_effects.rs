@@ -425,13 +425,17 @@ pub(in crate::api::gateway) async fn find_reconcilable_creator_channel_request(
             )
         })?;
     let candidate_wei = super::gateway_provider_proxy::format_hex_token_amount(&candidate.value, 0);
+    let mut pending_match = None;
     for effect in pending_effects {
-        let approval_status = approval_list
-            .iter()
-            .find(|a| {
-                a.get("request_id").and_then(Value::as_str) == Some(&effect.approval_request_id)
-            })
-            .and_then(|a| a.get("status").and_then(Value::as_str));
+        let approval = approval_list.iter().find(|a| {
+            a.get("request_id").and_then(Value::as_str) == Some(&effect.approval_request_id)
+        });
+        // A connector may still return a result after its window expires.
+        // Reconcile it before considering any unanswered request after reload.
+        if approval.is_some_and(expired_connector_handoff) {
+            return Ok(reconstruct_creator_channel_request(effect));
+        }
+        let approval_status = approval.and_then(|a| a.get("status").and_then(Value::as_str));
         match approval_status {
             Some("rejected") | Some("declined") | Some("expired") => continue,
             Some("approved") | Some("completed") => {
@@ -450,13 +454,13 @@ pub(in crate::api::gateway) async fn find_reconcilable_creator_channel_request(
                     && stored_wei == candidate_wei
                     && effect.approval_reason == candidate.approval_reason
                 {
-                    return Ok(reconstruct_creator_channel_request(effect));
+                    pending_match.get_or_insert(effect);
                 }
             }
             Some(_) => continue,
         }
     }
-    Ok(None)
+    Ok(pending_match.and_then(reconstruct_creator_channel_request))
 }
 
 /// A wallet approval that will never complete. Callers that poll for
@@ -605,10 +609,7 @@ pub(in crate::api::gateway) fn find_matching_native_send_intent(
     to: &str,
     value: &str,
 ) -> Result<Option<String>, (StatusCode, String)> {
-    let store = match load_transaction_effect_store(state, principal_id) {
-        Ok(store) => store,
-        Err(_) => return Ok(None),
-    };
+    let store = load_transaction_effect_store(state, principal_id)?;
     let Some(existing) = store
         .effects
         .into_iter()
