@@ -434,6 +434,9 @@ export function parseViewerOpenData(data, expectedMintId) {
     codecs,
     segmentCount,
     expiresAt,
+    ...(Number.isSafeInteger(data.read_ahead_segments) && data.read_ahead_segments > 0
+      ? { readAheadSegments: data.read_ahead_segments }
+      : {}),
     ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
@@ -501,6 +504,9 @@ export function parseViewerOpenDataV2(data, expectedMintId) {
     // The codecs of every rendition together, so the presentation rule reads a
     // v2 session the way it reads a v1 one.
     codecs: renditions.map((rendition) => rendition.codecs).join(","),
+    ...(Number.isSafeInteger(data.read_ahead_segments) && data.read_ahead_segments > 0
+      ? { readAheadSegments: data.read_ahead_segments }
+      : {}),
     ...(typeof data.display_title === "string" ? { displayTitle: data.display_title.trim() } : {}),
   };
 }
@@ -724,6 +730,8 @@ export function createPlayerController({
   let homeToken = launchHomeToken;
   let session = null;
   let sessionUsed = false;
+  let highestSegmentRead = -1;
+  let seekPendingInSession = false;
   let objectUrl = "";
   let closed = false;
   let closedAtEnd = false;
@@ -1118,6 +1126,8 @@ export function createPlayerController({
           showPlayerTitle(true);
         }
         sessionUsed = false;
+        highestSegmentRead = -1;
+        seekPendingInSession = false;
         closePromise = null;
         cancelResume();
         resumeStage = "";
@@ -1208,10 +1218,11 @@ export function createPlayerController({
    * segment at rendition 0 (D6), so a renewal met at a later rendition asks
    * the caller to restart the segment (`error.restartSegment`).
    */
-  async function readPart(segmentIndex = null, rendition = 0, originalSession = session) {
+  async function readPart(segmentIndex = null, rendition = 0, originalSession = session, { seek = false } = {}) {
     let stalled = false;
     let earlyWakes = 0;
     let lateWakes = 0;
+    let sendSeek = seek;
     for (;;) {
       // A seek owns the next segment now, including when this read woke
       // from a stall. Let the one segment loop hand back the old session.
@@ -1227,6 +1238,7 @@ export function createPlayerController({
           mint_id: current.mintId,
           viewer_session_handle: current.viewerSessionHandle,
           ...(segmentIndex === null ? {} : { segment_index: segmentIndex }),
+          ...(sendSeek ? { seek: true } : {}),
         });
         const part = parseViewerPartData(data, current.mintId, current.viewerSessionHandle);
         if (stalled) {
@@ -1244,6 +1256,7 @@ export function createPlayerController({
         if (error?.code === POOL_SESSION_RENEWAL_REQUIRED) {
           if (current !== originalSession) throw error;
           if (session === current) await reopenOnce();
+          sendSeek = false;
           if (rendition > 0) {
             const restart = new Error(MEDIA_UNAVAILABLE);
             restart.restartSegment = true;
@@ -1393,8 +1406,24 @@ export function createPlayerController({
     if (!reading) void runReader(renditionBuffers, seekTo);
   }
 
-  /** The old session is handed back and a new one opened, as at a renewal. */
-  async function reopenAtSeek() {
+  /** Reposition within the active session whenever allowed; reopen only when
+   *  the session ended or a PoolServedV2 forward jump exceeds read_ahead_segments. */
+  async function seekSession() {
+    const target = seekTo;
+    if (session && !closed && !failed) {
+      const readAhead = session.readAheadSegments ?? null;
+      const canSeekInSession = !sessionUsed
+        || readAhead === null
+        || highestSegmentRead < 0
+        || target <= highestSegmentRead
+        || target <= Math.max(0, highestSegmentRead - 2) + readAhead;
+      if (canSeekInSession) {
+        seekTo = null;
+        seekPendingInSession = sessionUsed;
+        hideOverlay(playbackStatus());
+        return target;
+      }
+    }
     if (sessionUsed || closed) {
       // Replay may have already handed back the session on 'ended'. Wait
       // for that close before reopening, including when Play follows at once.
@@ -1410,16 +1439,17 @@ export function createPlayerController({
       hideOverlay(playbackStatus());
     }
     // A drag can move the target again while the wallet is open.
-    const target = seekTo;
+    const latest = seekTo;
     seekTo = null;
-    return target;
+    seekPendingInSession = false;
+    return latest;
   }
 
   /**
    * Every rendition of a segment (or its initialization, for null). A
    * seek waits for initialization and can interrupt any later segment.
    */
-  async function readSegment(buffers, segmentIndex) {
+  async function readSegment(buffers, segmentIndex, { seek = false } = {}) {
     const originalSession = session;
     const init = segmentIndex === null;
     if (!init && segmentIndex > 0 && enoughAhead(buffers)) await waitForLookahead(buffers);
@@ -1431,7 +1461,7 @@ export function createPlayerController({
       if (disposed || closed || failed || (!init && seekTo !== null)) return false;
       let part;
       try {
-        part = await readPart(segmentIndex, index, originalSession);
+        part = await readPart(segmentIndex, index, originalSession, { seek: seek && index === 0 });
       } catch (error) {
         if (error?.seekRequested) return false;
         // A renewal met past rendition 0: the segment restarts at 0.
@@ -1475,15 +1505,18 @@ export function createPlayerController({
       while (segmentIndex < longest) {
         if (seekTo !== null) {
           refillingSeek = true;
-          segmentIndex = await reopenAtSeek();
+          segmentIndex = await seekSession();
           continue;
         }
-        if (!(await readSegment(buffers, segmentIndex))) {
+        const useSeek = seekPendingInSession;
+        seekPendingInSession = false;
+        if (!(await readSegment(buffers, segmentIndex, { seek: useSeek }))) {
           if (seekTo !== null) continue;
           return;
         }
         // A new seek can arrive while the final append awaits updateend.
         if (seekTo !== null) continue;
+        highestSegmentRead = Math.max(highestSegmentRead, segmentIndex);
         refillingSeek = false;
         if (autoplay && segmentIndex === 0) {
           // AAC priming shortens the first fragment. Measure the second
@@ -1550,6 +1583,8 @@ export function createPlayerController({
         showPlayerTitle(true);
       }
       sessionUsed = false;
+      highestSegmentRead = -1;
+      seekPendingInSession = false;
       // A page that went away while this open was in flight still opened a
       // session, so it is handed back rather than left to expire on its own.
       if (disposed) {

@@ -1989,12 +1989,9 @@ test("parseViewerOpen accepts valid display_title and rejects invalid values", (
 // D6: a seek back, and a dropped read, after the stabilisation decisions
 // ---------------------------------------------------------------------------
 
-// STAB-39 (J3-F8). A v2 seek into a range the browser evicted reopens the
-// session (the old handle is given back, the open runs again as at a
-// renewal) and reads on from the segment the seek landed in, one back, on
-// the new handle. Nothing is re-read on the old handle: Runtime releases a
-// session's parts in order and never again.
-test("a v2 seek into an evicted range reopens and reads from that segment on the new session", async () => {
+// LocalProviderV1 (read_ahead_segments absent) seeks inside the active session
+// with `seek: true` — zero close_viewer, zero second open_viewer / Wallet prompt.
+test("a v2 seek into an evicted range seeks in-session on the same handle without re-auth", async () => {
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openDataV2({ renditions: [{ ...VIDEO_V2, segment_count: 4 }] }) } },
@@ -2003,20 +2000,9 @@ test("a v2 seek into an evicted range reopens and reads from that segment on the
       partReply("v1"),
       partReply("v2"),
       partReply("v3"),
-      // The seek: close, then the renewal-style reopen.
-      { payload: { status: "ok", data: {} } },
-      {
-        payload: {
-          status: "ok",
-          data: openDataV2({
-            renditions: [{ ...VIDEO_V2, segment_count: 4 }],
-            viewer_session_handle: RENEWED,
-          }),
-        },
-      },
-      partReplyFor("v1", RENEWED),
-      partReplyFor("v2", RENEWED),
-      partReplyFor("v3", RENEWED),
+      partReply("v1-seek"),
+      partReply("v2-seek"),
+      partReply("v3-seek"),
     ],
   });
   const video = world.elements.get("player-video");
@@ -2030,33 +2016,33 @@ test("a v2 seek into an evicted range reopens and reads from that segment on the
   video.currentTime = 25;
   for (const handler of video.listeners.seeking) handler();
   await turns(32);
-  assert.equal(closesOf(world).length, 1, "the old handle is given back");
-  assert.deepEqual(closesOf(world)[0].body, { mint_id: MINT, viewer_session_handle: HANDLE });
-  assert.equal(opensOf(world).length, 2, "one open for the session, one for the seek");
+  assert.equal(closesOf(world).length, 0, "the active session stays open");
+  assert.equal(opensOf(world).length, 1, "no second open or Wallet prompt");
   assert.deepEqual(readsOf(world).slice(5), [
-    [1, RENEWED],
-    [2, RENEWED],
-    [3, RENEWED],
+    [1, HANDLE],
+    [2, HANDLE],
+    [3, HANDLE],
   ]);
-  assert.equal(world.controller.getSession().viewerSessionHandle, RENEWED);
+  const readRequests = world.requests.filter((r) => r.url.endsWith("/read_viewer"));
+  assert.equal(readRequests[5].body.seek, true, "first read after seek carries seek: true");
+  assert.equal(readRequests[6].body.seek, undefined, "subsequent reads resume sequential interleave");
+  assert.equal(world.controller.getSession().viewerSessionHandle, HANDLE);
   assert.equal(world.controller.getState().failed, false);
   assert.equal(world.elements.get("player-overlay").hidden, true, "playing again");
   assert.equal(world.sources()[0].ended, 2, "the stream is ended again after the re-read");
   assert.equal(world.sources().length, 1, "the same media source plays on");
 });
 
-async function evictedVideo(count = 4, close = {}) {
-  const open = (handle) => ({
+async function evictedVideo(count = 4, { handle = HANDLE } = {}) {
+  const open = (sessionHandle) => ({
     payload: { status: "ok", data: openDataV2({
       renditions: [{ ...VIDEO_V2, segment_count: count }],
-      viewer_session_handle: handle,
+      viewer_session_handle: sessionHandle,
     }) },
   });
   const replies = [
-    open(HANDLE), partReply("vinit"),
+    open(handle), partReply("vinit"),
     ...Array.from({ length: count }, (_, i) => partReply("v" + i)),
-    { payload: { status: "ok", data: {} }, ...close },
-    open(RENEWED),
   ];
   const world = harness({ replies });
   const video = world.elements.get("player-video");
@@ -2065,8 +2051,8 @@ async function evictedVideo(count = 4, close = {}) {
   await within(world.controller.startPlayback());
   const [buffer] = world.sources()[0].sourceBuffers;
   buffer.buffered = { length: 1, start: () => 30, end: () => video.duration };
-  function seek(time, indices) {
-    replies.push(...indices.map((i) => partReplyFor("v" + i, RENEWED)));
+  function seek(time, indices, replyHandle = handle) {
+    replies.push(...indices.map((i) => partReplyFor("v" + i, replyHandle)));
     video.currentTime = time;
     video.listeners.seeking[0]();
   }
@@ -2081,42 +2067,43 @@ test("a seek into an earlier buffered island refills the next gap", async () => 
     await turns();
     assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
     assert.equal(video.currentTime, 15);
-    assert.equal(opensOf(world).length, 2);
+    assert.equal(opensOf(world).length, 1);
   } finally {
     world.controller.dispose();
   }
 });
 
-test("a drag while the new session waits for the playhead clears Loading", async () => {
+test("a drag while seeking into a buffered range clears Loading", async () => {
   const { world, buffer, seek } = await evictedVideo(8);
   buffer.buffered = { length: 2, start: i => i ? 50 : 0, end: i => i ? 80 : 40 };
   try {
-    seek(5, []);
+    seek(5, [0, 1, 2, 3, 4, 5, 6, 7]);
     await turns();
-    assert.equal(opensOf(world).length, 2);
-    assert.equal(readsOf(world).length, 9);
-    seek(35, [3, 4, 5, 6, 7]);
-    await turns();
-    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [3, 4, 5, 6, 7]);
-    assert.equal(opensOf(world).length, 2);
+    assert.equal(opensOf(world).length, 1);
     assert.equal(world.elements.get("player-overlay").hidden, true);
   } finally {
     world.controller.dispose();
   }
 });
 
-test("a second drag into a buffered range supersedes a pending seek", async () => {
+test("a second drag during an in-flight seek read supersedes the target on the same session", async () => {
   const gate = Promise.withResolvers();
-  const { world, buffer, seek } = await evictedVideo(8, { wait: gate.promise });
+  const { world, video, buffer, replies } = await evictedVideo(8);
   buffer.buffered = { length: 2, start: i => i ? 70 : 0, end: i => i ? 80 : 20 };
+  replies.push(
+    { ...partReply("v4"), wait: gate.promise },
+    ...Array.from({ length: 7 }, (_, i) => partReply("v" + (i + 1))),
+  );
   try {
-    seek(55, []);
+    video.currentTime = 55;
+    video.listeners.seeking[0]();
     await turns();
-    seek(10, [1, 2, 3, 4, 5, 6, 7]);
+    video.currentTime = 10;
+    video.listeners.seeking[0]();
     gate.resolve();
     await turns();
-    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [1, 2, 3, 4, 5, 6, 7]);
-    assert.equal(opensOf(world).length, 2);
+    assert.deepEqual(readsOf(world).slice(9).map(([index]) => index), [4, 1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(opensOf(world).length, 1);
   } finally {
     gate.resolve();
     world.controller.dispose();
@@ -2125,27 +2112,23 @@ test("a second drag into a buffered range supersedes a pending seek", async () =
 
 test("a second drag during the first seek read still fills the gap after the retained range", async () => {
   const gate = Promise.withResolvers();
-  const { world, video, buffer, seek, replies, open } = await evictedVideo(8);
-  const latest = "d".repeat(64);
-  // The first seek has reopened, but its first read has not yet made
-  // the gap visible. Only the first 20 seconds are buffered.
+  const { world, video, buffer, seek, replies } = await evictedVideo(8);
   buffer.buffered = { length: 1, start: () => 0, end: () => 20 };
   replies.push(
-    { ...partReplyFor("v6", RENEWED), wait: gate.promise },
-    { payload: { status: "ok", data: {} } },
-    open(latest),
-    ...Array.from({ length: 8 }, () => partReplyFor("fresh", latest)),
+    { ...partReply("v6"), wait: gate.promise },
+    ...Array.from({ length: 8 }, () => partReply("fresh")),
   );
   try {
     seek(70, []);
     await turns();
-    assert.deepEqual(readsOf(world).slice(9), [[6, RENEWED]]);
+    assert.deepEqual(readsOf(world).slice(9), [[6, HANDLE]]);
     seek(10, []);
     gate.resolve();
     await turns();
-    const refilled = readsOf(world).filter(([, handle]) => handle === latest).map(([index]) => index);
+    const refilled = readsOf(world).slice(10).map(([index]) => index);
     assert.deepEqual(refilled.filter(i => i >= 2 && i < 6), [2, 3, 4, 5]);
     assert.equal(video.currentTime, 10);
+    assert.equal(opensOf(world).length, 1);
     assert.equal(world.elements.get("player-overlay").hidden, true);
   } finally {
     gate.resolve();
@@ -2161,9 +2144,7 @@ test("a seek during the final append takes precedence over ending the stream", a
       { payload: { status: "ok", data: openDataV2({ renditions }) } },
       partReply("vinit"), partReply("v0"), partReply("v1"), partReply("v2"),
       { ...partReply("v3"), wait: gate.promise },
-      { payload: { status: "ok", data: {} } },
-      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
-      ...[0, 1, 2, 3].map(i => partReplyFor("v" + i, RENEWED)),
+      ...[0, 1, 2, 3].map(i => partReply("v" + i)),
     ],
   });
   const video = world.elements.get("player-video");
@@ -2189,7 +2170,8 @@ test("a seek during the final append takes precedence over ending the stream", a
     finishAppend();
     await within(playing);
     await turns();
-    assert.deepEqual(readsOf(world).slice(5), [0, 1, 2, 3].map(i => [i, RENEWED]));
+    assert.deepEqual(readsOf(world).slice(5), [0, 1, 2, 3].map(i => [i, HANDLE]));
+    assert.equal(opensOf(world).length, 1);
     assert.equal(source.ended, 1);
     assert.equal(world.elements.get("player-overlay").hidden, true);
   } finally {
@@ -2204,9 +2186,7 @@ test("long retained audio cannot block subsequent video segments after a seek", 
     replies: [
       { payload: { status: "ok", data: openDataV2({ renditions }) } },
       ...Array.from({ length: 22 }, (_, i) => partReply(String(i))),
-      { payload: { status: "ok", data: {} } },
-      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
-      ...[1, 2, 3, 4, 5].flatMap(i => ["v", "a"].map(track => partReplyFor(track + i, RENEWED))),
+      ...[1, 2, 3, 4, 5].flatMap(i => ["v", "a"].map(track => partReply(track + i))),
     ],
   });
   await within(world.controller.startPlayback());
@@ -2225,20 +2205,19 @@ test("long retained audio cannot block subsequent video segments after a seek", 
     await turns();
     assert.deepEqual(picture.appended.slice(11).map(text), ["v1", "v2", "v3", "v4", "v5"]);
     assert.deepEqual(audio.appended.slice(11).map(text), ["a1", "a2", "a3", "a4", "a5"]);
+    assert.equal(opensOf(world).length, 1);
     assert.equal(world.controller.getState().retryOffered, false);
   } finally {
     world.controller.dispose();
   }
 });
 
-test("legacy single-buffer playback resumes a paused seek on a fresh session", async () => {
+test("legacy single-buffer playback resumes a paused seek on the same session", async () => {
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openData() } },
       partReply("init"), partReply("first"), partReply("last"),
-      { payload: { status: "ok", data: {} } },
-      { payload: { status: "ok", data: openData({ viewer_session_handle: RENEWED }) } },
-      partReplyFor("first", RENEWED), partReplyFor("last", RENEWED),
+      partReply("first-again"), partReply("last-again"),
     ],
   });
   const video = world.elements.get("player-video");
@@ -2250,9 +2229,10 @@ test("legacy single-buffer playback resumes a paused seek on a fresh session", a
   video.currentTime = 5;
   video.listeners.seeking[0]();
   await turns();
-  assert.deepEqual(readsOf(world).slice(3), [[0, RENEWED], [1, RENEWED]]);
+  assert.deepEqual(readsOf(world).slice(3), [[0, HANDLE], [1, HANDLE]]);
   assert.equal(video.paused, true);
-  assert.equal(closesOf(world).length, 1);
+  assert.equal(closesOf(world).length, 0);
+  assert.equal(opensOf(world).length, 1);
 });
 
 test("a backward seek fills the gap before counting the buffered tail toward lookahead", async () => {
@@ -2266,7 +2246,8 @@ test("a backward seek fills the gap before counting the buffered tail toward loo
   try {
     seek(25, [1, 2]);
     await turns();
-    assert.deepEqual(readsOf(world).slice(9), [[1, RENEWED], [2, RENEWED]]);
+    assert.deepEqual(readsOf(world).slice(9), [[1, HANDLE], [2, HANDLE]]);
+    assert.equal(opensOf(world).length, 1);
     assert.equal(world.controller.getState().retryOffered, false);
   } finally {
     world.controller.dispose();
@@ -2280,7 +2261,8 @@ test("a v2 seek feeds the target segment while play waits for its bytes", async 
   try {
     seek(25, [1, 2, 3]);
     await turns();
-    assert.deepEqual(readsOf(world).slice(5), [[1, RENEWED], [2, RENEWED], [3, RENEWED]]);
+    assert.deepEqual(readsOf(world).slice(5), [[1, HANDLE], [2, HANDLE], [3, HANDLE]]);
+    assert.equal(opensOf(world).length, 1);
   } finally {
     gate.resolve();
     world.controller.dispose();
@@ -2302,13 +2284,33 @@ test("a paused seek preserves pause and follows the next native play", async () 
 
 test("replay after eviction waits for the ended session to close and reopens once", async () => {
   const gate = Promise.withResolvers();
-  const { world, video, seek } = await evictedVideo(4, { wait: gate.promise });
+  const open = (handle) => ({
+    payload: { status: "ok", data: openDataV2({
+      renditions: [{ ...VIDEO_V2, segment_count: 4 }],
+      viewer_session_handle: handle,
+    }) },
+  });
+  const replies = [
+    open(HANDLE), partReply("vinit"),
+    ...Array.from({ length: 4 }, (_, i) => partReply("v" + i)),
+    { payload: { status: "ok", data: {} }, wait: gate.promise },
+    open(RENEWED),
+  ];
+  const world = harness({ replies });
+  const video = world.elements.get("player-video");
+  video.duration = 40;
+  video.paused = false;
+  await within(world.controller.startPlayback());
+  const [buffer] = world.sources()[0].sourceBuffers;
+  buffer.buffered = { length: 1, start: () => 30, end: () => video.duration };
   video.listeners.ended[0]();
   const overlay = world.elements.get("player-overlay");
   assert.equal(overlay.hidden, false);
   const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
   assert.ok(replayBtn, "visible Replay button must be shown on ended");
-  seek(0, [0, 1, 2, 3]);
+  replies.push(...[0, 1, 2, 3].map((i) => partReplyFor("v" + i, RENEWED)));
+  video.currentTime = 0;
+  video.listeners.seeking[0]();
   await turns();
   assert.equal(opensOf(world).length, 1);
   assert.equal(closesOf(world).length, 1);
@@ -2323,16 +2325,13 @@ test("replay after eviction waits for the ended session to close and reopens onc
 
 test("clicking Replay after ended reopens when evicted and clears the overlay", async () => {
   const gate = Promise.withResolvers();
-  const { world, video, replies } = await evictedVideo(4, { wait: gate.promise });
-  const openIndex = replies.findIndex((entry) => entry?.payload?.data?.viewer_session_handle === RENEWED);
-  if (openIndex >= 0) {
-    replies.splice(
-      openIndex + 1,
-      0,
-      partReplyFor("init", RENEWED),
-      ...[0, 1, 2, 3].map((i) => partReplyFor("v" + i, RENEWED)),
-    );
-  }
+  const { world, video, replies } = await evictedVideo(4);
+  replies.push(
+    { payload: { status: "ok", data: {} }, wait: gate.promise },
+    { payload: { status: "ok", data: openDataV2({ renditions: [{ ...VIDEO_V2, segment_count: 4 }], viewer_session_handle: RENEWED }) } },
+    partReplyFor("init", RENEWED),
+    ...[0, 1, 2, 3].map((i) => partReplyFor("v" + i, RENEWED)),
+  );
   video.listeners.ended[0]();
   const overlay = world.elements.get("player-overlay");
   const replayBtn = overlay.childNodes.find((n) => n.textContent === "Replay");
@@ -2473,9 +2472,7 @@ test("a seek can refill evicted video while the audio track still holds the targ
     replies: [
       { payload: { status: "ok", data: openDataV2({ renditions }) } },
       ...Array.from({ length: 18 }, (_, i) => partReply(String(i))),
-      { payload: { status: "ok", data: {} } },
-      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
-      ...["v1", "a1", "v2", "a2"].map((part) => partReplyFor(part, RENEWED)),
+      ...["v1", "a1", "v2", "a2"].map((part) => partReply(part)),
     ],
   });
   await within(world.controller.startPlayback());
@@ -2489,26 +2486,25 @@ test("a seek can refill evicted video while the audio track still holds the targ
     video.listeners.seeking[0]();
     await turns();
     assert.deepEqual(picture.appended.slice(9).map(text), ["v1", "v2"]);
+    assert.equal(opensOf(world).length, 1);
     assert.equal(world.controller.getState().retryOffered, false);
   } finally {
     world.controller.dispose();
   }
 });
 
-test("a v2 seek interrupts a stalled read and starts the target on one new session", async () => {
+test("a v2 seek interrupts a stalled read and continues on the same session", async () => {
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openDataV2({ renditions: [{ ...VIDEO_V2, segment_count: 4 }], expires_at: EXPIRES }) } },
       partReply("vinit"),
       partReply("v0"),
       partReply("v1"),
-      serverLost(), // segment 2 never succeeds on the old session
-      { payload: { status: "ok", data: {} } }, // close old session
-      { payload: { status: "ok", data: openDataV2({ renditions: [{ ...VIDEO_V2, segment_count: 4 }], viewer_session_handle: RENEWED, expires_at: EXPIRES }) } },
-      partReplyFor("v0-again", RENEWED),
-      partReplyFor("v1-again", RENEWED),
-      partReplyFor("v2", RENEWED),
-      partReplyFor("v3", RENEWED),
+      serverLost(), // segment 2 never succeeds
+      partReply("v0-again"),
+      partReply("v1-again"),
+      partReply("v2"),
+      partReply("v3"),
     ],
   });
   const video = world.elements.get("player-video");
@@ -2522,11 +2518,11 @@ test("a v2 seek interrupts a stalled read and starts the target on one new sessi
     video.currentTime = 15; // segment 1, read from one back: segment 0
     for (const handler of video.listeners.seeking) handler();
     await turns(32);
-    assert.equal(closesOf(world).length, 1, "seeking hands back the stalled handle");
-    assert.equal(opensOf(world).length, 2, "one reader performs one seek reopen");
+    assert.equal(closesOf(world).length, 0, "seeking keeps the active session open");
+    assert.equal(opensOf(world).length, 1, "no second open or Wallet prompt");
     assert.deepEqual(readsOf(world), [
       ["init", HANDLE], [0, HANDLE], [1, HANDLE], [2, HANDLE],
-      [0, RENEWED], [1, RENEWED], [2, RENEWED], [3, RENEWED],
+      [0, HANDLE], [1, HANDLE], [2, HANDLE], [3, HANDLE],
     ], "the old stalled read is not retried before the target is read");
     await within(playing);
     assert.deepEqual(world.sources()[0].buffers.map(text), [
@@ -2540,7 +2536,7 @@ test("a v2 seek interrupts a stalled read and starts the target on one new sessi
   }
 });
 
-test("a v2 seek during audio init queues behind the one reader and reopens once", async () => {
+test("a v2 seek during audio init queues behind the one reader and seeks in-session", async () => {
   let releaseInit;
   const initGate = new Promise((resolve) => { releaseInit = resolve; });
   const renditions = [{ ...VIDEO_V2, segment_count: 4 }, { ...AUDIO_V2, segment_count: 4 }];
@@ -2549,11 +2545,9 @@ test("a v2 seek during audio init queues behind the one reader and reopens once"
       { payload: { status: "ok", data: openDataV2({ renditions }) } },
       partReply("vinit"),
       { ...partReply("ainit"), wait: initGate },
-      { payload: { status: "ok", data: {} } },
-      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
-      partReplyFor("v1", RENEWED), partReplyFor("a1", RENEWED),
-      partReplyFor("v2", RENEWED), partReplyFor("a2", RENEWED),
-      partReplyFor("v3", RENEWED), partReplyFor("a3", RENEWED),
+      partReply("v1"), partReply("a1"),
+      partReply("v2"), partReply("a2"),
+      partReply("v3"), partReply("a3"),
     ],
   });
   const video = world.elements.get("player-video");
@@ -2569,11 +2563,11 @@ test("a v2 seek during audio init queues behind the one reader and reopens once"
     assert.equal(closesOf(world).length, 0, "an in-flight init retains its session");
     releaseInit();
     await within(playing);
-    assert.equal(closesOf(world).length, 1);
-    assert.equal(opensOf(world).length, 2, "one seek, one reopen");
+    assert.equal(closesOf(world).length, 0);
+    assert.equal(opensOf(world).length, 1, "one seek, same session");
     assert.deepEqual(readsOf(world), [
       ["init", HANDLE], ["init", HANDLE],
-      [1, RENEWED], [1, RENEWED], [2, RENEWED], [2, RENEWED], [3, RENEWED], [3, RENEWED],
+      [1, HANDLE], [1, HANDLE], [2, HANDLE], [2, HANDLE], [3, HANDLE], [3, HANDLE],
     ], "both inits complete before the seek and one reader keeps rendition order");
     const [v, a] = world.sources()[0].sourceBuffers;
     assert.deepEqual(v.appended.map(text), ["vinit", "v1", "v2", "v3"]);
@@ -2585,6 +2579,68 @@ test("a v2 seek during audio init queues behind the one reader and reopens once"
     world.controller.dispose();
     await within(playing);
   }
+});
+
+test("PoolServedV2 reopens only when seeking forward past read_ahead_segments", async () => {
+  const gate = Promise.withResolvers();
+  const renditions = [{ ...VIDEO_V2, segment_count: 8 }];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions, read_ahead_segments: 2 }) } },
+      partReply("vinit"), partReply("v0"), partReply("v1"),
+      { ...partReply("v2"), wait: gate.promise },
+      // Wait for seek past window (target 5 > highest 1 + 2 = 3): closes & reopens.
+      { payload: { status: "ok", data: {} } },
+      { payload: { status: "ok", data: openDataV2({ renditions, read_ahead_segments: 2, viewer_session_handle: RENEWED }) } },
+      partReplyFor("v5", RENEWED), partReplyFor("v6", RENEWED), partReplyFor("v7", RENEWED),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 80;
+  const playing = world.controller.startPlayback();
+  try {
+    await turns(8);
+    const [buffer] = world.sources()[0].sourceBuffers;
+    buffer.buffered = { length: 1, start: () => 0, end: () => 20 };
+    // Seek to 65s -> segment 6, one back = segment 5 (> 1 + 2).
+    video.currentTime = 65;
+    video.listeners.seeking[0]();
+    gate.resolve();
+    await turns(24);
+    assert.equal(closesOf(world).length, 1);
+    assert.equal(opensOf(world).length, 2);
+    assert.deepEqual(readsOf(world).slice(4), [[5, RENEWED], [6, RENEWED], [7, RENEWED]]);
+  } finally {
+    gate.resolve();
+    world.controller.dispose();
+    await within(playing).catch(() => {});
+  }
+});
+
+test("seek hitting session renewal reopens once and retries without seek flag", async () => {
+  const renditions = [{ ...VIDEO_V2, segment_count: 4 }];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      partReply("vinit"), partReply("v0"), partReply("v1"), partReply("v2"), partReply("v3"),
+      renewalRequired(),
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      partReplyFor("v1", RENEWED), partReplyFor("v2", RENEWED), partReplyFor("v3", RENEWED),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 40;
+  await within(world.controller.startPlayback());
+  const [buffer] = world.sources()[0].sourceBuffers;
+  buffer.buffered = { length: 1, start: () => 30, end: () => 40 };
+  video.currentTime = 25;
+  video.listeners.seeking[0]();
+  await turns(24);
+  const readRequests = world.requests.filter((r) => r.url.endsWith("/read_viewer"));
+  assert.equal(readRequests[5].body.seek, true);
+  assert.equal(readRequests[6].body.seek, undefined);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(world.controller.getSession().viewerSessionHandle, RENEWED);
 });
 
 test("a v2 seek inside what is buffered reads nothing and opens nothing", async () => {

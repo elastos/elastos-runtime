@@ -7002,6 +7002,7 @@ impl DashViewer {
             Some("grant:alpha"),
             segment_index,
             chunk_index,
+            false,
         )
         .await
     }

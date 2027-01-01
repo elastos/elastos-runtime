@@ -518,6 +518,9 @@ enum ObjectProviderRequest {
         /// media session — never accepted and ignored.
         #[serde(default)]
         chunk_index: Option<u32>,
+        /// Reposition the active media session to `segment_index` before reading.
+        #[serde(default)]
+        seek: bool,
     },
     CloseViewer {
         principal_id: String,
@@ -2172,6 +2175,7 @@ async fn handle_runtime_custody_library_request(
             grant_id,
             segment_index,
             chunk_index,
+            seek,
         } => {
             Box::pin(
                 crate::protected_content_runtime::read_runtime_custody_viewer(
@@ -2187,6 +2191,7 @@ async fn handle_runtime_custody_library_request(
                     grant_id.as_deref(),
                     segment_index,
                     chunk_index,
+                    seek,
                 ),
             )
             .await

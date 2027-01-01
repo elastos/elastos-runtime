@@ -638,6 +638,10 @@ pub(crate) struct RuntimeCustodyViewerOpenInput {
     pub grant_id: Option<String>,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RuntimeCustodyViewerRecord {
@@ -652,6 +656,9 @@ pub(super) struct RuntimeCustodyViewerRecord {
     pub(super) expires_at: u64,
     #[serde(default)]
     pub(super) next_media_part_index: u32,
+    /// Total parts decrypted within this active session (bounds repeated seeks).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(super) parts_read: u32,
     pub(super) lifecycle_status: RuntimeCustodyViewerLifecycleStatus,
     pending_close_result: Option<RuntimeCustodyOpenPendingCloseResult>,
     pending_cancel_result: Option<RuntimeCustodyOpenPendingCancelResult>,
@@ -870,6 +877,7 @@ impl RuntimeCustodyViewerRecord {
             viewer_session_handle: hex::encode(input.viewer_session_handle),
             expires_at: input.expires_at,
             next_media_part_index: 0,
+            parts_read: 0,
             lifecycle_status: RuntimeCustodyViewerLifecycleStatus::OpenPending,
             pending_close_result: None,
             pending_cancel_result: None,
@@ -908,6 +916,7 @@ impl RuntimeCustodyViewerRecord {
             viewer_session_handle: hex::encode(session.viewer_session_handle()),
             expires_at: session.expires_at(),
             next_media_part_index: 0,
+            parts_read: 0,
             lifecycle_status: RuntimeCustodyViewerLifecycleStatus::Active,
             pending_close_result: None,
             pending_cancel_result: None,
@@ -1145,11 +1154,64 @@ impl RuntimeCustodyViewerRecord {
         }
     }
 
+    pub(super) fn max_media_parts_budget(total_parts: u32) -> u32 {
+        total_parts.saturating_mul(4).max(128)
+    }
+
+    /// Reposition an active v1 media session to a valid segment so scrubbing
+    /// does not close the session or trigger a fresh wallet/passkey approval.
+    pub(super) fn seek_media_part_index(
+        &mut self,
+        segment_index: Option<u32>,
+        segment_count: u32,
+    ) -> anyhow::Result<()> {
+        let Some(index) = segment_index else {
+            anyhow::bail!("Runtime custody viewer media part is invalid");
+        };
+        if index >= segment_count {
+            anyhow::bail!("Runtime custody viewer media part is invalid");
+        }
+        let total_parts = segment_count.saturating_add(1);
+        if self.parts_read >= Self::max_media_parts_budget(total_parts) {
+            return Err(RuntimeCustodyPoolSessionRenewalRequired::error());
+        }
+        let target = index
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+        self.next_media_part_index = target;
+        self.require_media_part_index(Some(index))
+    }
+
+    /// Reposition an active DASH v2 media session to rendition 0 of a valid
+    /// segment; subsequent reads continue the normal interleave from there.
+    pub(super) fn seek_media_dash_part(
+        &mut self,
+        head: &CencDashMediaIdentityV2,
+        segment_index: Option<u32>,
+    ) -> anyhow::Result<(u8, Option<u32>)> {
+        let Some(index) = segment_index else {
+            anyhow::bail!("Runtime custody viewer media part is invalid");
+        };
+        let counts = runtime_media_dash_counts(head);
+        let Some(total_parts) = runtime_media_dash_part_count(&counts) else {
+            anyhow::bail!("Runtime custody viewer media part is invalid");
+        };
+        let Some(first) = runtime_media_dash_first_part(&counts, Some(index)) else {
+            anyhow::bail!("Runtime custody viewer media part is invalid");
+        };
+        if self.parts_read >= Self::max_media_parts_budget(total_parts) {
+            return Err(RuntimeCustodyPoolSessionRenewalRequired::error());
+        }
+        self.next_media_part_index = first;
+        self.require_media_dash_part(head, Some(index))
+    }
+
     pub(super) fn mark_media_part_read(&mut self, now: u64) -> anyhow::Result<()> {
         self.next_media_part_index = self
             .next_media_part_index
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+        self.parts_read = self.parts_read.saturating_add(1);
         self.updated_at = now;
         Ok(())
     }
@@ -3222,6 +3284,7 @@ pub(crate) async fn read_runtime_custody_viewer(
     grant_id: Option<&str>,
     segment_index: Option<u32>,
     chunk_index: Option<u32>,
+    seek: bool,
 ) -> anyhow::Result<Value> {
     let mint_id = parse_mint_id_hex(mint_id_hex)?;
     let _viewer_lifecycle_guard =
@@ -3313,6 +3376,7 @@ pub(crate) async fn read_runtime_custody_viewer(
             record,
             selector: content_selector,
             now,
+            seek,
         })
         .await;
     }
@@ -3359,7 +3423,13 @@ pub(crate) async fn read_runtime_custody_viewer(
             media_identity,
             segment_index,
         } => {
-            record.require_media_part_index(segment_index)?;
+            if seek {
+                let seg_count = u32::try_from(media_identity.encrypted_segments().len())
+                    .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+                record.seek_media_part_index(segment_index, seg_count)?;
+            } else {
+                record.require_media_part_index(segment_index)?;
+            }
             let selector = if let Some(segment_index) = segment_index {
                 let path = protected_content_segment_path(usize::try_from(segment_index).map_err(
                     |_| anyhow::anyhow!("Runtime custody viewer media part is invalid"),
@@ -3391,7 +3461,11 @@ pub(crate) async fn read_runtime_custody_viewer(
             segment_index,
         } => {
             // Mapped and checked before any fetch or provider call, like v1.
-            let (rendition_index, segment) = record.require_media_dash_part(head, segment_index)?;
+            let (rendition_index, segment) = if seek {
+                record.seek_media_dash_part(head, segment_index)?
+            } else {
+                record.require_media_dash_part(head, segment_index)?
+            };
             let rendition = &head.renditions()[usize::from(rendition_index)];
             let selector = match segment {
                 None => ViewerMediaPartSelectorV1::init_v2(rendition_index)
@@ -3511,6 +3585,7 @@ struct RuntimeCustodyPoolReadInput<'a> {
     record: RuntimeCustodyViewerRecord,
     selector: RuntimeCustodyViewerReadSelector<'a>,
     now: u64,
+    seek: bool,
 }
 
 /// Plan B T4.5: one part of a pool viewer, in the public shape a local read
@@ -3538,13 +3613,20 @@ async fn read_runtime_custody_pool_part(
         mut record,
         selector,
         now,
+        seek,
     } = input;
     let (part, object) = match selector {
         RuntimeCustodyViewerReadSelector::Media {
             media_identity,
             segment_index,
         } => {
-            record.require_media_part_index(segment_index)?;
+            if seek {
+                let seg_count = u32::try_from(media_identity.encrypted_segments().len())
+                    .map_err(|_| anyhow::anyhow!("Runtime custody viewer media part is invalid"))?;
+                record.seek_media_part_index(segment_index, seg_count)?;
+            } else {
+                record.require_media_part_index(segment_index)?;
+            }
             let part = match segment_index {
                 None => ViewerPartIndexV1::MediaV1Init,
                 Some(segment_index) => {
@@ -3562,7 +3644,11 @@ async fn read_runtime_custody_pool_part(
             head,
             segment_index,
         } => {
-            let (rendition, segment) = record.require_media_dash_part(head, segment_index)?;
+            let (rendition, segment) = if seek {
+                record.seek_media_dash_part(head, segment_index)?
+            } else {
+                record.require_media_dash_part(head, segment_index)?
+            };
             let part = match segment {
                 None => ViewerPartIndexV1::DashInit { rendition },
                 Some(index) => ViewerPartIndexV1::DashSegment { rendition, index },

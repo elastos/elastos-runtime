@@ -1274,6 +1274,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1302,6 +1303,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -1325,6 +1327,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         Some(1),
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -1519,6 +1522,7 @@ async fn runtime_custody_viewer_open_read_and_close_reject_wrong_principal_witho
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .expect_err("expected wrong-principal read rejection");
@@ -2113,6 +2117,7 @@ async fn runtime_custody_viewer_expiry_reconciles_exact_cleanup_before_read() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -2291,6 +2296,7 @@ async fn runtime_custody_viewer_read_and_close_reject_substituted_session_withou
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -2380,6 +2386,7 @@ async fn runtime_custody_viewer_read_and_close_reject_malformed_binding_without_
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -3742,6 +3749,7 @@ async fn object_mid_file_decrypt_failure_preserves_the_persisted_cursor() {
         Some("grant:object-mid-file"),
         None,
         Some(5),
+        false,
     )
     .await
     .unwrap_err();
