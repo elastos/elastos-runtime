@@ -385,7 +385,7 @@ test("a channel keeps its state and plans, and never a creator address", () => {
   assert.equal(shopFromAnswer({ address: CHANNEL, state: "admin" }).state, "none");
 });
 
-test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest plan", () => {
+test("a channel card says Yours, Subscribed, or hides Subscribe while native subscriptions are unshipped", () => {
   const plans = [
     { planId: 1, label: "Year", price: "0x2faf080", payToken: USDC },
     { planId: 2, label: "Month", price: "0x4c4b40", payToken: USDC },
@@ -394,15 +394,12 @@ test("a channel card says Yours, Subscribed, or offers Subscribe at its cheapest
   assert.equal(cheapestPlan([]), null);
   assert.match(shopActionMarkup({ address: CHANNEL, state: "owned", plans }, money), /store-row-state">Yours</);
   assert.match(shopActionMarkup({ address: CHANNEL, state: "subscribed", plans }, money), /store-row-state">Subscribed</);
-  const subscribe = shopActionMarkup({ address: CHANNEL, state: "none", plans }, money);
-  assert.match(subscribe, new RegExp(`data-action="subscribe-channel" data-shop="${CHANNEL}"`));
-  assert.match(subscribe, />Subscribe · \$5</);
-  assert.doesNotMatch(subscribe, /disabled|Checking…|Access unknown/);
-  assert.match(shopActionMarkup({ address: CHANNEL, state: "none", plans: [] }, money), />Subscribe</);
+  assert.equal(shopActionMarkup({ address: CHANNEL, state: "none", plans }, money), "");
+  assert.equal(shopActionMarkup({ address: CHANNEL, state: "none", plans: [] }, money), "");
   const monthly = [
     { planId: 1, label: "Month", price: "0x4c4b40", payToken: USDC, duration: { value: 1, unit: "month" } },
   ];
-  assert.match(shopActionMarkup({ address: CHANNEL, state: "none", plans: monthly }, money), />Subscribe · \$5 \/ mo</);
+  assert.equal(shopActionMarkup({ address: CHANNEL, state: "none", plans: monthly }, money), "");
 });
 
 test("Subscribe opens the channel's own page on ela.city", () => {

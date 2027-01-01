@@ -218,6 +218,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // Which market read is the latest. An older read that lands after a newer
   // one started (a refresh during the first load) changes nothing.
   let catalogReadSeq = 0;
+  let earningsPollTimer = 0;
+  let resalePollTimer = 0;
+  let pendingAutoplayPreviewKey = "";
   const MAX_SEARCH_AUTO_PAGES = 16;
   let searchScanSeq = 0;
   let searchScanTimer = 0;
@@ -1543,7 +1546,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       els.mediaTabs.hidden = !state.protectedContent;
     }
     if (els.mediaSubscriptionsShortcut) {
-      els.mediaSubscriptionsShortcut.hidden = !state.protectedContent;
+      // Unfinished Subscriptions stay hidden until native in-Home support ships.
+      els.mediaSubscriptionsShortcut.hidden = true;
     }
     if (typeof syncLibraryShortcuts === "function") {
       syncLibraryShortcuts();
@@ -2191,6 +2195,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       state.earningsData = payload;
       state.earningsLoaded = true;
+      window.clearTimeout(earningsPollTimer);
+      const hasPendingEarnings = (Array.isArray(payload.pending_attempts) && payload.pending_attempts.length > 0)
+        || (Array.isArray(payload.positions) && payload.positions.some((p) =>
+          Array.isArray(p.rewards) && p.rewards.some((r) => Boolean(r.pending_attempt))));
+      if (hasPendingEarnings && state.destination === "media" && state.mediaTab === "earnings") {
+        earningsPollTimer = window.setTimeout(() => {
+          if (state.destination === "media" && state.mediaTab === "earnings") {
+            void loadEarningsData().then(render);
+          }
+        }, BUY_POLL_MS);
+      }
     } catch {
       if (readId !== state.earningsReadId) return;
       state.earningsError = "Earnings could not be reached. Try again.";
@@ -2329,7 +2344,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
                   <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : "Resume withdrawal"}</button>
                 </div>`
               : `<div class="earnings-reward-actions">
-                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw all ${escapeHtml(reward.symbol || "earnings")}`}</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-action="withdraw-earnings" data-operative="${escapeAttr(op)}" data-pay-token="${escapeAttr(payToken)}" data-title="${escapeAttr(title)}"${busy ? ' disabled aria-busy="true"' : ""}>${busy ? "Working…" : `Withdraw ${escapeHtml(amountDisplay || reward.symbol || "earnings")}`}</button>
                 </div>`;
             return `
               <div class="earnings-reward-row">
@@ -2472,6 +2487,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (!ui.busy || payload.pending_attempt) ui.interrupted = false;
         reconcileRevocation(ui, payload, key);
+        window.clearTimeout(resalePollTimer);
+        if (payload.pending_attempt && currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+          resalePollTimer = window.setTimeout(() => {
+            if (currentOfferListing && resaleKey(currentOfferListing.item.ledger, currentOfferListing.item.tokenId) === key) {
+              void loadResaleTerms(ledger, tokenId, title, { force: true });
+            }
+          }, BUY_POLL_MS);
+        }
         const payTokens = Array.isArray(payload.pay_tokens) ? payload.pay_tokens : [];
         if (!ui.payToken && payTokens.length) {
           const activeTok = payload.active_listing?.pay_token;
@@ -2868,6 +2891,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   }
 
   function renderShopsFilterBar() {
+    if (!state.shops.some(isSubscribedShop) && state.shopsFilter !== "subscribed") {
+      return "";
+    }
     const subscribed = state.shopsFilter === "subscribed";
     return `
       <div class="channels-toolbar">
@@ -2976,7 +3002,25 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function channelCategoryLabel(category) {
     const key = String(category || "").trim().toLowerCase();
-    const known = { musics: "Audio", music: "Audio", audio: "Audio", audios: "Audio", videos: "Videos", video: "Video", documents: "Documents", document: "Document", images: "Images", image: "Image", other: "Other" };
+    const known = {
+      musics: "Audio",
+      music: "Audio",
+      audio: "Audio",
+      audios: "Audio",
+      videos: "Videos",
+      video: "Videos",
+      documents: "Documents",
+      document: "Documents",
+      application: "Documents",
+      text: "Documents",
+      pdf: "Documents",
+      ebook: "Documents",
+      book: "Documents",
+      books: "Documents",
+      images: "Images",
+      image: "Images",
+      other: "Other",
+    };
     return known[key] || titleCase(category);
   }
 
@@ -2986,8 +3030,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const items = loading ? [] : channelItemsFor(shop.address);
     const more = !loading && state.catalogReady && !state.catalogNeedsApproval && items.length < shop.itemsCount
       ? catalogMoreMarkup() : "";
-    const categories = shop.categories
-      .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
+    const categories = [...new Set(shop.categories.map((category) => channelCategoryLabel(category)).filter(Boolean))]
+      .map((label) => `<span class="store-row-fact">${escapeHtml(label)}</span>`)
       .join("");
     const backLabel = state.shopsFilter === "subscribed" ? "&larr; Subscribed channels" : "&larr; All channels";
     els.storeSections.innerHTML = `
@@ -3037,8 +3081,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // person may recognise, and it is the only durable thing on the card.
   function renderShopRow(shop) {
     const itemLabel = shop.itemsCount === 1 ? "1 item" : `${shop.itemsCount} items`;
-    const categories = shop.categories
-      .map((category) => `<span class="store-row-fact">${escapeHtml(channelCategoryLabel(category))}</span>`)
+    const categories = [...new Set(shop.categories.map((category) => channelCategoryLabel(category)).filter(Boolean))]
+      .map((label) => `<span class="store-row-fact">${escapeHtml(label)}</span>`)
       .join("");
     return `
       <article class="store-row store-row-static store-row-shop" data-shop="${escapeAttr(shop.address)}">
@@ -3977,6 +4021,14 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     slot.innerHTML = `<div class="offer-preview-hero">${stageHtml}</div>`;
     slot.hidden = false;
     bindAppActions(slot);
+    if (preview && pendingAutoplayPreviewKey && pendingAutoplayPreviewKey === catalogLedgerKey(listing.item)) {
+      pendingAutoplayPreviewKey = "";
+      const previewBtn = slot.querySelector('[data-action="play-preview"]');
+      const stage = slot.querySelector(".offer-preview-stage");
+      if (previewBtn && stage) {
+        void inlinePreview.play(previewBtn, stage, marketItemKey(listing.item));
+      }
+    }
   }
 
   // Reads each item's published metadata document from this Home's own node,
@@ -4838,14 +4890,23 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       } else {
         knownAccessSubjects.delete(chainNamespace);
       }
-      if (typeof state !== "undefined" && Array.isArray(state.catalog)) {
-        const chainKey = chainNamespace.toLowerCase();
-        for (const row of state.catalog) {
-          const rowChain = String(row?.chainNamespace || "").toLowerCase();
-          if (row?.cardAction === "open" && (!rowChain || rowChain === chainKey)) {
-            row.cardAction = "buy";
+      if (typeof state !== "undefined") {
+        if (Array.isArray(state.mediaListings)) {
+          state.mediaListings = [];
+        }
+        if (Array.isArray(state.catalog)) {
+          const chainKey = chainNamespace.toLowerCase();
+          for (const row of state.catalog) {
+            const rowChain = String(row?.chainNamespace || "").toLowerCase();
+            if (row?.cardAction === "open" && (!rowChain || rowChain === chainKey)) {
+              row.cardAction = "buy";
+            }
           }
         }
+      }
+      if (typeof currentOfferListing !== "undefined" && typeof refreshOfferSheetItem === "function"
+          && currentOfferListing && String(currentOfferListing.item?.chainNamespace || "").toLowerCase() === chainNamespace.toLowerCase()) {
+        void refreshOfferSheetItem(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, {});
       }
       for (const [other, pending] of [...pendingOfferBuys.entries()]) {
         if (pending.body?.item?.chain_namespace === chainNamespace && pending.subject !== next && !pending.paused) {
@@ -5126,7 +5187,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             ? `<button class="modal-btn primary" type="button" data-action="refresh-availability" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check availability</button>`
             : ""}
           ${download
-            ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
+            ? `<button class="modal-btn primary" type="button" data-action="open-catalog-item" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Open</button>
+               <button class="modal-btn secondary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
             : ""}
         </div>
       </footer>
@@ -5502,10 +5564,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           markListingCustodyUnresolved(listing);
         }
         showToast(offerCompletionMessage(outcome.adoption), false);
-        if (offerSheetShowingItem(listing.item)) {
-          closeDetail();
-        }
         await Promise.all([loadMediaData(), state.catalogLoaded ? loadCatalogItems() : Promise.resolve()]);
+        if (typeof refreshOfferSheetItem === "function" && offerSheetShowingItem(listing.item)) {
+          await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId, {});
+        }
         render();
         return;
       }
@@ -6760,7 +6822,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           if (inlineStage) {
             void inlinePreview.play(target, inlineStage, currentOfferListing ? marketItemKey(currentOfferListing.item) : "");
           } else {
-            void previewDialog.play(target);
+            const card = target.closest(".pc2-card");
+            const actionEl = card?.querySelector("[data-ledger][data-token]");
+            const ledger = actionEl?.dataset.ledger || "";
+            const tokenId = actionEl?.dataset.token || "";
+            if (ledger && tokenId) {
+              pendingAutoplayPreviewKey = catalogLedgerKey({ ledger, tokenId });
+              buyCatalogItem(ledger, tokenId, { forceLive: true });
+            } else {
+              void previewDialog.play(target);
+            }
           }
         }
         if (action === "retry-market") {
@@ -6825,11 +6896,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           });
         }
         if (action === "approve-shops") {
-          // Approving is the Inbox's job, not this page's: it is an operator
-          // decision about letting this Home talk to an outside service, and
-          // it is recorded there with who allowed it. Asking for the list
-          // already raised the request, so this says where it is waiting and
-          // then becomes the way back.
           if (state.shopsAwaitingApproval) {
             loadShopsData().then(render).catch((error) => {
               showToast(publicError(error.message, "Couldn’t load channels."), true);
@@ -6837,6 +6903,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
             return;
           }
           state.shopsAwaitingApproval = true;
+          openInboxFromMarketplace();
           renderSections();
         }
         if (action === "see-all") {

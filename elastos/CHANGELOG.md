@@ -13,7 +13,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
 
-## [2.1.0] - 2026-12-27
+## [2.1.0] - 2027-01-01
 
 ### Added
 
@@ -59,7 +59,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
 - Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
-## [2.1.0-rc.5] - 2026-12-27
+## [2.1.0-rc.5] - 2027-01-01
 
 ### Added
 

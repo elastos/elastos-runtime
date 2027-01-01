@@ -94,18 +94,15 @@ export function formatPlanDuration(duration) {
  * The card's control. `formatPrice({price, payToken})` is the page's own
  * price formatter, so a plan reads like every other price on the page.
  */
-export function shopActionMarkup(shop, formatPrice) {
+export function shopActionMarkup(shop) {
   if (shop.state === "owned") {
     return `<span class="store-row-state">Yours</span>`;
   }
   if (shop.state === "subscribed") {
     return `<span class="store-row-state">Subscribed</span>`;
   }
-  const plan = cheapestPlan(shop.plans);
-  const money = plan ? formatPrice({ price: plan.price, payToken: plan.payToken }) : null;
-  const interval = plan ? formatPlanDuration(plan.duration) : "";
-  const price = money ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}${interval ? ` ${interval}` : ""}` : "";
-  return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" title="Subscribe on ela.city">Subscribe${escapeHtml(price)}</button>`;
+  // Subscriptions stay hidden in Home until native in-Home subscription flows ship.
+  return "";
 }
 
 /** The channel's own page on ela.city, or "" for anything but an address. */
