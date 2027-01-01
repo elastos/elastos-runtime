@@ -642,8 +642,9 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+/// Stored on disk: fields added by a later version are ignored here so a
+/// downgrade or Undo still loads the record; `validate` checks known fields.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RuntimeCustodyViewerRecord {
     pub(super) schema: String,
     pub(super) principal_id: String,

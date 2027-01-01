@@ -2084,8 +2084,13 @@ fn seek_media_dash_part_and_v1_reposition_within_budget() {
     let v1_nonzero_json = serde_json::to_value(&v1).expect("v1 record encodes");
     assert_eq!(v1_nonzero_json.get("parts_read"), Some(&json!(1)));
     let v1_round_trip: super::RuntimeCustodyViewerRecord =
-        serde_json::from_value(v1_nonzero_json).expect("v1 record decodes");
+        serde_json::from_value(v1_nonzero_json.clone()).expect("v1 record decodes");
     assert_eq!(v1_round_trip.parts_read, 1);
+    let mut with_future_field = v1_nonzero_json;
+    with_future_field["future_field"] = json!(true);
+    let forward_compat: super::RuntimeCustodyViewerRecord =
+        serde_json::from_value(with_future_field).expect("future field is ignored");
+    assert_eq!(forward_compat.parts_read, 1);
     v1.seek_media_part_index(Some(0), 4).unwrap();
     assert_eq!(v1.next_media_part_index, 1);
     assert!(v1.seek_media_part_index(None, 4).is_err());
