@@ -1042,25 +1042,34 @@ async function run() {
     // Plain .md and .txt files in the Documents folder list beside Documents'
     // own, by the same sort and search, and open as Library files.
     resetDocumentsFixture();
-    const filesPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const filesPage = await browser.newPage({
+      viewport: { width: 1280, height: 900 }, locale: "en-US", timezoneId: "UTC",
+    });
     trackPage(filesPage, consoleErrors, pageErrors, failedRequests, errorResponses);
     try {
-      await filesPage.goto(`http://127.0.0.1:${port}/apps/documents/?home_origin=${encodeURIComponent("https://home.example")}#home_token=documents-layout-token`);
       const fileItem = filesPage.locator(`.document-list-item[data-object-uri="${folderFile.uri}"]`);
-      await fileItem.waitFor();
-      const rows = await filesPage.evaluate(() => [...document.querySelectorAll(".document-list-item")]
-        .map((item) => ({ text: item.innerText.replace(/\s+/g, " ").trim(), tooltip: item.title,
-          title: item.querySelector(".document-list-title")?.textContent || "",
-          meta: item.querySelector(".document-list-meta")?.textContent || "" })));
-      assert(JSON.stringify(rows.map((row) => row.title)) === JSON.stringify(["Alpha", "Beta", "Plain"]),
-        `Each row shows its title once, without .md or .txt, sorted by time. Got ${JSON.stringify(rows)}`);
-      // One quiet line: the time, short; the folder only for a subfolder of Documents.
-      const shortDate = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-      assert(rows[0].meta === shortDate(1_780_000_600) && rows[0].text === `Alpha ${rows[0].meta}` && rows[0].tooltip === "alpha.md",
-        `A Documents row shows its title and time only. Got ${JSON.stringify(rows[0])}`);
-      assert(rows[2].meta === `Notes · ${shortDate(folderFile.updated_at)}` && rows[2].text === `Plain ${rows[2].meta}` &&
-        rows[2].tooltip === folderFile.path,
-        `A file in a subfolder shows the folder before the time. Got ${JSON.stringify(rows[2])}`);
+      async function checkFileRows(alphaDate, plainDate) {
+        await fileItem.waitFor();
+        const rows = await filesPage.evaluate(() => [...document.querySelectorAll(".document-list-item")]
+          .map((item) => ({ text: item.innerText.replace(/\s+/g, " ").trim(), tooltip: item.title,
+            title: item.querySelector(".document-list-title")?.textContent || "",
+            meta: item.querySelector(".document-list-meta")?.textContent || "" })));
+        assert(JSON.stringify(rows.map((row) => row.title)) === JSON.stringify(["Alpha", "Beta", "Plain"]),
+          `Each row shows its title once, without .md or .txt, sorted by time. Got ${JSON.stringify(rows)}`);
+        assert(rows[0].meta === alphaDate && rows[0].text === `Alpha ${alphaDate}` && rows[0].tooltip === "alpha.md",
+          `Expected Alpha ${alphaDate} with its file name as tooltip. Got ${JSON.stringify(rows[0])}`);
+        assert(rows[2].meta === `Notes · ${plainDate}` && rows[2].text === `Plain Notes · ${plainDate}` &&
+          rows[2].tooltip === folderFile.path,
+          `Expected Plain Notes · ${plainDate} with its path as tooltip. Got ${JSON.stringify(rows[2])}`);
+      }
+      // The same May rows gain a year when opened in January.
+      await filesPage.clock.setFixedTime(new Date("2026-12-31T23:59:00Z"));
+      await filesPage.goto(`http://127.0.0.1:${port}/apps/documents/?home_origin=${encodeURIComponent("https://home.example")}#home_token=documents-layout-token`);
+      await checkFileRows("May 28", "May 17");
+      await filesPage.clock.setFixedTime(new Date("2027-01-01T00:01:00Z"));
+      await filesPage.reload();
+      await checkFileRows("May 28, 2026", "May 17, 2026");
+
       await filesPage.locator("#sidebar-search").fill("notes/plain");
       await filesPage.waitForFunction((uri) => {
         const rows = document.querySelectorAll(".document-list-item");
