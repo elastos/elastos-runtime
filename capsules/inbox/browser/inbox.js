@@ -17,6 +17,8 @@
       walletconnectInternet: null,
       walletSession: false,
       readGeneration: 0,
+      awaitingSummary: false,
+      busyOperations: 0,
       refreshAgain: false,
       railVisit: 0,
       decision: null,
@@ -34,6 +36,7 @@
       permissionsCount: document.getElementById("permissions-count"),
       historyCount: document.getElementById("history-count"),
       refresh: document.getElementById("refresh"),
+      refreshRequired: document.getElementById("refresh-required"),
       entryRows: document.getElementById("entry-rows"),
       entryDetail: document.getElementById("entry-detail"),
       entrySplit: document.getElementById("entry-split"),
@@ -82,8 +85,9 @@
           && typeof data.query.notification_id === "string" && /^[a-zA-Z0-9:._-]{1,256}$/.test(data.query.notification_id)) {
           busy = true;
           try {
+            const generation = state.readGeneration;
             const payload = await api("/api/apps/inbox/summary");
-            if (current() && !elements.refresh.disabled) {
+            if (current() && !elements.refresh.disabled && generation === state.readGeneration && !state.awaitingSummary) {
               state.entries = inboxEntries(payload);
               state.historyEntries = approvalHistoryEntries(payload);
               state.walletSession = payload.wallet_session === true;
@@ -114,7 +118,7 @@
     }
 
     function setStatus(text) {
-      const message = String(text || "").trim();
+      const message = state.awaitingSummary ? "" : String(text || "").trim();
       elements.statusText.textContent = message
         ? publicInboxText(message, "Inbox action could not be completed.")
         : "";
@@ -581,6 +585,12 @@
         method: "POST",
         body: JSON.stringify(Object.assign({ action_id: actionId }, fields)),
       });
+      // Only a summary started after a saved action can offer the next choice.
+      // Automatic read receipts do not change the available actions.
+      if (!actionId.startsWith("notification-read:")) {
+        state.readGeneration++;
+        state.awaitingSummary = true;
+      }
       if (choice) choice.saved = true;
       return result;
     }
@@ -599,6 +609,10 @@
         try { permission = await api("/api/apps/wallet-walletconnect/internet"); } catch (_) {}
       }
       if (generation !== state.readGeneration) return;
+      if (state.awaitingSummary && !Array.isArray(payload.notifications?.entries)) {
+        throw new Error(elements.refreshRequired.textContent);
+      }
+      state.awaitingSummary = false;
       state.entries = entries;
       state.historyEntries = approvalHistoryEntries(payload);
       state.walletSession = payload.wallet_session === true;
@@ -840,7 +854,8 @@
     }
 
     function renderInbox() {
-      const entries = filteredEntries();
+      if (!state.awaitingSummary) elements.refreshRequired.hidden = true;
+      const entries = state.awaitingSummary ? [] : filteredEntries();
       const pendingCount = pendingRequestEntries().length;
       const permissionsCount = permissionEntries().length;
       const historyCount = mergedHistoryEntries().length;
@@ -882,7 +897,7 @@
         );
       }
       const empty = entries.length === 0 && !state.walletAcknowledgement;
-      elements.emptyState.classList.toggle("hidden", !empty);
+      elements.emptyState.classList.toggle("hidden", !empty || state.awaitingSummary);
       elements.entrySplit.classList.toggle("hidden", empty);
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
@@ -1407,6 +1422,7 @@
       button.type = "button";
       button.className = "entry-action" + (className ? " " + className : "");
       button.textContent = label;
+      button.disabled = elements.refresh.disabled;
       button.addEventListener("click", async () => {
         const choice = state.decision = beginDecision(button);
         try {
@@ -1649,13 +1665,21 @@
       return JSON.stringify(value);
     }
 
-    function setButtonsDisabled(disabled) {
+    function setButtonsDisabled(busy) {
+      // A manual refresh can finish while the user’s action is still saving.
+      state.busyOperations += busy ? 1 : -1;
+      const disabled = state.busyOperations > 0;
       for (const container of [elements.entryRows, elements.entryDetail]) {
         for (const button of container.querySelectorAll("button")) {
           button.disabled = disabled;
         }
       }
       elements.refresh.disabled = disabled;
+      if (!disabled && state.awaitingSummary) {
+        // Preserve the focused dismissal warning if it is already visible.
+        if (!state.walletAcknowledgement) renderInbox();
+        elements.refreshRequired.hidden = false;
+      }
     }
 
     function openSource(sourceApp, query = {}) {
@@ -1672,6 +1696,7 @@
     }
 
     function markVisibleRead() {
+      const generation = state.readGeneration;
       const unreadIds = state.entries
         .filter((entry) => entry && entry.id && !entry.read
           && entry.kind !== "wallet_approval_request"
@@ -1685,6 +1710,7 @@
       Promise.all(
         unreadIds.map((id) => inboxAction("notification-read:" + id).catch(() => null)),
       ).then(() => {
+        if (generation !== state.readGeneration) return;
         const unreadIdSet = new Set(unreadIds);
         for (const entry of state.entries) {
           if (unreadIdSet.has(entry.id)) {

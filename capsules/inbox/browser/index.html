@@ -271,6 +271,10 @@
       outline-offset: 2px;
     }
 
+    #refresh-required {
+      margin: 12px 16px;
+    }
+
     .entry-split {
       display: grid;
       grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
@@ -794,6 +798,7 @@
         <button id="refresh" class="action-secondary" type="button">Refresh</button>
       </div>
 
+      <p id="refresh-required" role="status" hidden>Refresh Inbox to see the latest requests.</p>
       <div id="entry-split" class="entry-split">
         <section id="entry-rows" class="entry-rows" role="listbox" aria-label="Inbox entries"></section>
         <section id="entry-detail" class="entry-detail" aria-live="polite"></section>
@@ -824,6 +829,6 @@
       <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=inbox-20261231a"></script>
+  <script src="./inbox.js?v=inbox-20270101a"></script>
 </body>
 </html>

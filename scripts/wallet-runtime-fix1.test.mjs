@@ -71,6 +71,92 @@ test("fix1 JB14 an older Inbox read cannot replace a newer permission decision",
   assert.equal(await r.frame.getByRole("button",{name:"Allow",exact:true}).count(),0);
 });
 
+for (const presentation of ["window", "rail"]) {
+  test(`fix1 JB14 ${presentation} refresh cannot release an unfinished decision`, { timeout: 20000 }, async t => {
+    const r = await runtimeView(t, "inbox", { presentation, permission: "requested", entries: [permissionEntry("requested")] });
+    const allow = r.frame.getByRole("button", { name: "Allow", exact: true });
+    await allow.waitFor();
+    const inbox = await (await r.page.locator("#app").elementHandle()).contentFrame();
+    let received;
+    const held = new Promise(resolve => { received = resolve; });
+    await r.page.route("**/api/apps/inbox/actions", route => received(route), { times: 1 });
+    await allow.click();
+    const saving = await held;
+    assert.match(saving.request().postDataJSON().action_id, /^walletconnect-internet-allow:/);
+    await inbox.evaluate(() => triggerRefresh());
+    const during = await r.frame.locator("#entry-split .entry-action:enabled").count();
+    let release, entered;
+    const next = new Promise(resolve => { entered = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    r.state.beforeInboxSummary = async () => { entered(); await gate; };
+    r.state.entries = [permissionEntry("granted")];
+    r.state.permission = "granted";
+    await saving.fulfill({ json: { message: "Saved." }, headers: { "access-control-allow-origin": "*" } });
+    await next;
+    const after = await r.frame.locator("#entry-split .entry-action:enabled").count();
+    release();
+    await r.frame.getByRole("button", { name: "Turn off internet access", exact: true }).waitFor();
+    assert.deepEqual([during, after], [0, 0]);
+  });
+
+  test(`fix1 JB14 ${presentation} preserves dismissal focus if refresh fails`, async t => {
+    const r = await runtimeView(t, "inbox", { presentation, entries: [entry()] });
+    const reject = r.frame.getByRole("button", { name: "Reject", exact: true });
+    await reject.waitFor();
+    await r.page.route("**/api/apps/inbox/actions", route => route.fulfill({
+      json: { message: "Request dismissed." }, headers: { "access-control-allow-origin": "*" },
+    }), { times: 1 });
+    await r.page.route("**/api/apps/inbox/summary", route => route.abort("failed"), { times: 1 });
+    await reject.click();
+    const warning = r.frame.locator('#entry-split [role="status"]').filter({ hasText: "This does not cancel" });
+    await warning.waitFor();
+    await r.frame.locator("#refresh:enabled").waitFor({ state: "attached" });
+    assert.equal(await warning.evaluate(el => document.activeElement === el), true);
+    assert.equal(await r.frame.getByText("Refresh Inbox to see the latest requests.", { exact: true }).isVisible(), true);
+  });
+
+  test(`fix1 JB14 ${presentation} keeps saved decisions inactive until Inbox can refresh`, { timeout: 20000 }, async t => {
+    const r = await runtimeView(t, "inbox", { presentation, permission: "requested", entries: [permissionEntry("requested")] });
+    const allow = r.frame.getByRole("button", { name: "Allow", exact: true });
+    await allow.waitFor();
+    const inbox = await (await r.page.locator("#app").elementHandle()).contentFrame();
+    let releaseOld, entered;
+    const held = new Promise(resolve => { entered = resolve; });
+    const gate = new Promise(resolve => { releaseOld = resolve; });
+    r.state.beforeInboxSummary = async () => { r.state.beforeInboxSummary = null; entered(); await gate; };
+    await event(r);
+    await held;
+    await allow.click();
+    await inbox.waitForFunction(() => state.refreshAgain);
+    assert.equal(r.state.permission, "granted");
+
+    // The old response finishes after the decision. Keep the new one pending.
+    let capture;
+    const nextRead = new Promise(resolve => { capture = resolve; });
+    await r.page.route("**/api/apps/inbox/summary", route => capture(route), { times: 1 });
+    releaseOld();
+    const pending = await nextRead;
+    const actions = r.frame.locator("#entry-split .entry-action:enabled");
+    const during = await actions.count();
+    await pending.abort("failed");
+    await inbox.waitForFunction(() => !state.refreshInFlight && !document.querySelector("#refresh").disabled);
+    assert.equal(during, 0);
+    assert.equal(await r.frame.getByText("Refresh Inbox to see the latest requests.", { exact: true }).isVisible(), true);
+    assert.equal(await actions.count(), 0);
+    if (presentation === "window") {
+      await r.frame.locator('[data-filter="review"]').click();
+      assert.equal(await actions.count(), 0);
+      await r.frame.locator('[data-filter="all"]').click();
+      await r.frame.locator("#refresh").click();
+    } else {
+      await event(r);
+    }
+    await r.frame.getByRole("button", { name: "Turn off internet access", exact: true }).waitFor();
+    assert.equal(await allow.count(), 0);
+    assert.equal(r.calls.filter(c => c.input?.action_id?.startsWith("walletconnect-internet-")).length, 1);
+  });
+}
+
 test("fix1 Wallet keeps focus and scroll in Send during a balance refresh and clears the acknowledgement on leaving it", async t => {
   const managed={account_id:"managed",chain_namespace:"eip155:20",address:"0x3333333333333333333333333333333333333333",proof_type:"managed_evm",label:"Travel"};
   const r=await runtimeView(t,"wallet",{approvals:[request()],accounts:[managed,{account_id:request().account_id,chain_namespace:"eip155:20",address:request().address,proof_type:"siwe",connector_id:"wallet-metamask"}],balance:true});
