@@ -22,7 +22,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. You can dismiss a request or choose Leave hosted pool and confirm before you leave.
 - From Library you can send a file to Creator and follow four steps to protect and list it. Creator reminds you to back up your Recovery Kit before you first publish and to save a new kit after each release.
 - When no pool is set up, Home tries to connect to the default hosting pool at startup. In Creator you can also connect with your passkey.
-- Marketplace shows Feed, Channels and My listings under Media. Paste an elastos:// or base.ela.city link to open a shared listing in Home. You can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
+- Marketplace shows Feed, Channels and My listings under Media. Paste an elastos:// or base.ela.city link to open a shared listing in Home. You can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing. You can subscribe to a channel plan from Channels and filter your subscribed channels in Subscriptions.
 - Site owners can enable the public web viewer API so visitors can use a wallet without signing in to Home. The site supplies the viewing page separately.
 - Inbox has All, Pending, Permissions and History views. The Inbox badge in Home counts pending requests. Choose Review in Wallet to open the matching wallet request.
 - When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
@@ -36,8 +36,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
 - Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
 - Wallet keeps its text readable and its lists scrollable in narrow windows.
-- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish. An upload can replace a file with the same name in that folder. Use a different name to keep both copies.
-- In Inbox, Review in Wallet opens the request. For Creator mints and payments that use WalletConnect, the request card still lacks an Open WalletConnect button (#754).
+- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish.
+- In Inbox, Review in Wallet opens the request, including an Open WalletConnect button on WalletConnect requests.
 
 ### Fixed
 
@@ -51,6 +51,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Elacity Reader opens supported PDF and EPUB files and renews access as you read. Elacity Player offers Retry after a video playback error.
 - Marketplace refreshes Feed, Channels and My listings through backup network connections. It keeps pending purchases when you reload and explains when a payment fails or an item sells out.
 - Creator shows the last step after an interruption, recovers listings after sales and keeps Inbox approval prompts short. You can also publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel.
+- Seeking inside an active video playback session stays signed in, unified-sidebar windows drag across their full top bar, Library keeps existing files on same-name uploads, resale and earnings withdrawals resume automatically after Wallet approval, and Test-channel Homes follow newer stable releases automatically (#564).
 
 ### Security
 
@@ -64,7 +65,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 ### Added
 
 - Creator guides you through four steps (Choose, Describe, Publish, Done). You can create a channel, save a private draft, resize a cover, set the preview length and check your estimated proceeds.
-- In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing.
+- In Marketplace you can withdraw available earnings to your wallet. If your copy allows resale, you can list it, change the price or cancel the listing. You can subscribe to a channel plan from Channels and filter your subscribed channels in Subscriptions.
 - Creator and Elacity Reader support EPUB books and PDF documents. Marketplace groups them under Documents. In Creator you can mark a listing as Adult content (18+).
 - Library and Creator upload large files in parts, up to 200 MiB per file. Point to Upload in Library to see the limit. Elacity Reader opens protected documents up to 100 MiB.
 - Inbox has All, Pending, Permissions and History views. The Inbox badge in Home counts pending requests. Choose Review in Wallet to open the matching wallet request.
@@ -76,8 +77,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - When no pool is set up, Home tries to connect to the default hosting pool at startup.
 - Marketplace opens Media first, with Feed, Channels and My listings. It shows the payment currency and fits the filters on phone screens. The same purchase checks apply to catalog cards, shared links and checkout.
 - Creator lets you publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel.
-- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish. An upload can replace a file with the same name in that folder. Use a different name to keep both copies.
-- In Inbox, Review in Wallet opens the request. For Creator mints and payments that use WalletConnect, the request card still lacks an Open WalletConnect button (#754).
+- Library can still lose a save if you edit the same file in two windows or rename, move or delete it during a save (#480). Use one window and wait for the save or upload to finish.
+- In Inbox, Review in Wallet opens the request, including an Open WalletConnect button on WalletConnect requests.
 - Wallet groups multi-asset EVM balances per currency, hides partial USD totals when any held asset lacks a price, displays the Receive address, and reuses Inbox labels for spending limits, purchase payments, and playback access.
 - Inbox and Wallet include verified item titles on purchase approvals, playback approvals, and decision history, and Home keeps approval alerts clear of the Wallet and Inbox panels.
 - Elacity Player and Elacity Reader show a single approval prompt when waiting for Wallet approval and check on-chain ownership before requesting playback approval where possible.
@@ -92,6 +93,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Unrecognized Wallet send or activity outcomes report an unknown status instead of appearing confirmed, and failed last-copy attempts explain that network fees still apply.
 - Upgrades from 2.0.2 and 2.1.0-rc.4 migrate verified update records and preserve identity, credentials, and user settings, and interrupted setup verifies the selected runtime binary.
 - Home recovers dock clicks after browser tab switches, keeps shared-link navigation focused cleanly across Chromium and Brave, and clears duplicate playback prompts across Player and Reader.
+- Seeking inside an active video playback session stays signed in, unified-sidebar windows drag across their full top bar, Library keeps existing files on same-name uploads, channel creation records the creator revenue split, resale and earnings withdrawals resume automatically after Wallet approval, and Test-channel Homes follow newer stable releases automatically (#564).
 
 ### Security
 
