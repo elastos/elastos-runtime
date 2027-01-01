@@ -179,13 +179,16 @@ export function createWalletSendFlow({
   function renderSendAssetStep(account) {
     const sendableAssets = account.assets.filter((asset) => !asset.token_address);
     if (sendableAssets.length === 0) {
+      const hasTokens = account.assets.some((asset) => Boolean(asset.token_address));
       openFlowModal(
         "Send",
         account.name,
         [
           textNode(
             "p",
-            "This address is unfunded for native sends. Receive native assets before sending.",
+            hasTokens
+              ? "Wallet can send ETH and ELA. USDC sending is not available yet."
+              : "This address is unfunded for native sends. Receive native assets before sending.",
             "wallet-flow-hint",
           ),
         ],
@@ -193,16 +196,29 @@ export function createWalletSendFlow({
       );
       return;
     }
+    const availableSendable = sendableAssets.filter(
+      (asset) => asset.unavailable !== true && asset.amount !== null && asset.amount !== undefined,
+    );
+    if (sendableAssets.length === 1 && availableSendable.length === 1) {
+      renderSendForm(account, availableSendable[0]);
+      return;
+    }
     openFlowModal(
       "Send",
       "Choose an asset",
-      sendableAssets.map((asset) =>
-        flowRow(
-          `${formatAmount(asset.amount)} ${asset.symbol}`,
+      sendableAssets.map((asset) => {
+        const unavailable = asset.unavailable === true || asset.amount === null || asset.amount === undefined;
+        const row = flowRow(
+          unavailable ? `Unavailable ${asset.symbol}` : `${formatAmount(asset.amount)} ${asset.symbol}`,
           asset.network || account.name,
-          () => renderSendForm(account, asset),
-        ),
-      ),
+          unavailable ? () => {} : () => renderSendForm(account, asset),
+        );
+        if (unavailable) {
+          row.disabled = true;
+          row.setAttribute?.("aria-disabled", "true");
+        }
+        return row;
+      }),
     );
   }
 

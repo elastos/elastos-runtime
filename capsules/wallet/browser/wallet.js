@@ -320,7 +320,7 @@ function boot() {
     try {
       await refreshWalletMarketState();
     } catch {
-      showStatus("Couldn’t update balances.", "error");
+      showStatus("Couldn’t update balances.", "error", { safe: true });
     } finally {
       balanceRetryNode.disabled = false;
     }

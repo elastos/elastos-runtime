@@ -143,6 +143,8 @@ export function createWalletRequests({
       actions.append(actionButton("Open UniSat", "walletOpenMethod", "wallet-unisat"));
     } else if (connectorId === "wallet-metamask") {
       actions.append(actionButton("Open MetaMask", "walletOpenMethod", connectorId));
+    } else if (connectorId === "wallet-walletconnect" && readText(request.intent) !== "browser_typed_data_sign") {
+      actions.append(actionButton("Open WalletConnect", "walletOpenMethod", connectorId));
     }
     const reject = actionButton(approvedTransaction ? "Dismiss" : "Reject", "walletRequestReject", requestId, true);
     if (approvedTransaction) reject.dataset.walletApprovedTransaction = "true";
@@ -263,6 +265,7 @@ export function createWalletRequests({
         accountAccess ? "Account access allowed." : "Request signed.",
         transactionIntent ? "muted" : "success",
       );
+      clearRequestSelection();
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {

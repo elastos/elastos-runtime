@@ -3422,11 +3422,17 @@ function bootCreatorApp() {
         requireSourceFile();
         return;
       }
+      if ((targetId === "step-describe" || targetId === "step-publish") && !listed && !validateStepChoose()) {
+        return;
+      }
       navigateToStep(targetId);
     });
     els.btnToStep2?.addEventListener("click", () => {
       if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
+        return;
+      }
+      if (!listed && !validateStepChoose()) {
         return;
       }
       navigateToStep("step-describe");
@@ -3435,6 +3441,9 @@ function bootCreatorApp() {
     els.btnToStep3?.addEventListener("click", () => {
       if (!selectedFile && !resumeTarget && !listed) {
         requireSourceFile();
+        return;
+      }
+      if (!listed && !validateStepChoose()) {
         return;
       }
       navigateToStep("step-publish");
@@ -3500,6 +3509,7 @@ function bootCreatorApp() {
         return;
       }
       offerChannelRecheck();
+      openInboxFromHome();
       els.channelHint.textContent =
         "Approve “Creator requests your channel list” in your Inbox, then choose Check again.";
     });
@@ -3599,6 +3609,42 @@ function bootCreatorApp() {
     refreshSubmitEnabled();
   }
 
+  function validateStepChoose() {
+    if (!selectedChannel()) {
+      setActiveStep("step-choose");
+      setStatus("Choose or create a channel before continuing.", "err");
+      els.channel?.focus();
+      return false;
+    }
+    if (isPaidMethod()) {
+      const token = selectedPayToken();
+      if (!token) {
+        setActiveStep("step-choose");
+        setStatus("Choose a payment currency before continuing.", "err");
+        els.currency?.focus();
+        return false;
+      }
+      try {
+        scaleAmountToBaseUnits(els.priceInput.value, token.decimals, token.symbol);
+      } catch (err) {
+        setActiveStep("step-choose");
+        setStatus(err?.message || "Enter a valid price before continuing.", "err");
+        els.priceInput?.focus();
+        return false;
+      }
+      try {
+        decimalIntegerToHexQuantity(els.copiesInput.value);
+      } catch {
+        setActiveStep("step-choose");
+        setStatus("Enter a whole number of copies (1 or more) before continuing.", "err");
+        els.copiesInput?.focus();
+        return false;
+      }
+    }
+    setStatus("");
+    return true;
+  }
+
   function requireSourceFile() {
     setActiveStep("step-choose");
     setStatus("Choose a file before continuing.", "err");
@@ -3610,6 +3656,7 @@ function bootCreatorApp() {
     drafts.detach();
     showFeeReplacement();
     selectedFile = file;
+    if (els.legalAttest) els.legalAttest.checked = false;
     resumeTarget = null;
     retryLast = null;
     termsEditedAfterFailure = false;
@@ -3971,6 +4018,10 @@ function bootCreatorApp() {
       card.setAttribute("aria-pressed", String(selected));
     });
     els.priceRow.classList.toggle("hidden", !isPaidMethod());
+    const copiesField = els.copiesInput?.closest?.(".field");
+    if (copiesField) copiesField.classList.toggle("hidden", !isPaidMethod());
+    const proceedsPreview = document.querySelector?.("#proceeds-preview");
+    if (proceedsPreview) proceedsPreview.hidden = !isPaidMethod();
     els.resellField.classList.toggle("hidden", accessMethod !== "buy_and_resell");
     els.royaltyField.classList.toggle("hidden", !isPaidMethod());
     // What each method actually does on chain, since the difference is not
@@ -4217,6 +4268,8 @@ function bootCreatorApp() {
       els.channel.value = chosen;
     } else if (!restoringDraftChannel && offeredChannels.length > 0) {
       els.channel.value = offeredChannels[0].address;
+    } else if (!restoringDraftChannel && offeredChannels.length === 0 && els.channelCreateConfig && emptyLabel === "No channels found") {
+      els.channelCreateConfig.classList.remove("hidden");
     }
     els.channelManual.classList.toggle(
       "hidden",
@@ -5835,12 +5888,20 @@ function bootCreatorApp() {
       price: els.priceInput?.value,
       symbol: token?.symbol,
     });
+    const confirmedPublic = published?.public_metadata_published === true
+      || published?.catalog_visible === true
+      || (publicMetadataGateState === "ready" && published?.public_metadata_status === "published");
+    const visibilityText = confirmedPublic
+      ? "Public in Marketplace"
+      : lastListingShareLink
+      ? "Available by link"
+      : "Minted on your Home";
     const entries = [
       ["Title", recordedTitle || els.title?.value.trim() || "Protected content"],
       ["Channel", channelLabel],
       ["Terms", termsText],
       ["Your proceeds", proceedsText],
-      ["Visibility", publicMetadataGateState === "ready" ? "Public in Marketplace" : "Shareable link only"],
+      ["Visibility", visibilityText],
     ];
     els.receiptSummaryGrid.replaceChildren(...entries.map(([label, value]) => {
       const wrap = document.createElement("div");

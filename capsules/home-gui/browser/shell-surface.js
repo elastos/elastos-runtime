@@ -2642,6 +2642,7 @@ const ANSWERED_IN_NOTICE = new Set([
   "external_http_request",
 ]);
 let endNoticeQuestion = null;
+let noticeQuestionBusy = false;
 
 export function maybeShowInboxRequestToast(previousSummary, summary) {
   if (!previousSummary || !targetById(summary, "inbox")) {
@@ -2703,6 +2704,7 @@ function showHomeNotificationToast(entry) {
   homeNotificationAction.textContent = "Review";
   endNoticeQuestion?.();
   endNoticeQuestion = null;
+  noticeQuestionBusy = false;
   const answerHere = ANSWERED_IN_NOTICE.has(entry?.kind) && inboxRailAvailable() && Boolean(entry?.id);
   homeNotificationToast.dataset.answers = answerHere ? "here" : "inbox";
   if (answerHere) {
@@ -2712,6 +2714,10 @@ function showHomeNotificationToast(entry) {
         if (homeNotificationToast) {
           homeNotificationToast.dataset.answers = "inbox";
         }
+      },
+      busy: (isBusy) => {
+        noticeQuestionBusy = isBusy;
+        if (!isBusy) keepHomeNotificationToast();
       },
     });
   }
@@ -2723,7 +2729,7 @@ function showHomeNotificationToast(entry) {
 function keepHomeNotificationToast() {
   window.clearTimeout(homeNotificationToastTimer);
   homeNotificationToastTimer = window.setTimeout(() => {
-    if (homeNotificationToast?.matches?.(":hover, :focus-within")) {
+    if (noticeQuestionBusy || homeNotificationToast?.matches?.(":hover, :focus-within")) {
       keepHomeNotificationToast();
     } else {
       hideHomeNotificationToast();
@@ -2757,6 +2763,7 @@ export function hideHomeNotificationToast() {
   }
   endNoticeQuestion?.();
   endNoticeQuestion = null;
+  noticeQuestionBusy = false;
   delete homeNotificationToast.dataset.answers;
   window.clearTimeout(homeNotificationToastTimer);
   homeNotificationToast._overlayInvoker = null;

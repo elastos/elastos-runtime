@@ -1356,7 +1356,7 @@ h3 {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--surface-2, rgba(255, 255, 255, 0.08));
+  background: var(--chip, var(--el-inset));
   color: var(--ink-mute);
 }
 
@@ -2239,8 +2239,20 @@ textarea {
    Clean-room MIT implementation keeping every Runtime guard and control.
    ========================================================================== */
 .wallet-page {
-  max-width: 620px;
+  max-width: 960px;
   margin-inline: auto;
+}
+
+.wallet-page > .wallet-section {
+  padding-inline: 0;
+}
+
+.wallet-method-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  flex: 0 0 auto;
 }
 
 .wallet-hero-face-front .wallet-hero-row {

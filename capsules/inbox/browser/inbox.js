@@ -1471,6 +1471,7 @@
       button.disabled = entryControlsBusy();
       button.addEventListener("click", async () => {
         const choice = state.decision = beginDecision(button);
+        if (presentation === "question") postQuestionState({ state: "busy", busy: true });
         try {
           await onClick(button);
           if (choice?.saved && state.refreshInFlight) await state.refreshInFlight;
@@ -1485,6 +1486,7 @@
           setStatus(error.message || "Action failed.");
         } finally {
           if (state.decision === choice) state.decision = null;
+          if (presentation === "question") postQuestionState({ state: "busy", busy: false });
         }
       });
       return button;

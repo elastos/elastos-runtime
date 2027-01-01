@@ -632,10 +632,10 @@
 
     .content[data-view="grid"] {
       display: grid;
-      grid-template-columns: repeat(auto-fill, 120px);
+      grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
       align-content: start;
-      gap: 0;
-      padding: 5px 0 0;
+      gap: 12px;
+      padding: 12px;
     }
 
     .content[data-view="list"] {

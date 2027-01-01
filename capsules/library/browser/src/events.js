@@ -150,6 +150,12 @@ export function bindLibraryEvents({
   });
   elements.content.addEventListener("click", (event) => {
     if (isNameEditorTarget(event.target)) return;
+    const openButton = event.target.closest?.('[data-action="open-item"]');
+    if (openButton?.dataset.uri) {
+      const object = objectByUri(openButton.dataset.uri);
+      if (object) openObject(object).catch(showError);
+      return;
+    }
     const item = event.target.closest(".item");
     if (!item?.dataset.uri) {
       clearSelection();

@@ -215,11 +215,11 @@ textarea {
   color: #ffffff;
 }
 
-.stepper-item.done {
+.stepper-item.done:not(.active) {
   color: var(--ink);
 }
 
-.stepper-item.done .stepper-num {
+.stepper-item.done:not(.active) .stepper-num {
   background: var(--good);
   border-color: var(--good);
   color: #0b1116;
@@ -462,6 +462,10 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.proceeds-box[hidden] {
+  display: none;
 }
 
 .proceeds-head {
@@ -1439,7 +1443,7 @@ textarea {
    Clean-room MIT implementation keeping every Runtime guard and control.
    ========================================================================== */
 #creator-shell {
-  max-width: clamp(740px, 84vw, 880px);
+  max-width: min(1040px, 100%);
   margin-inline: auto;
   padding: 0 18px 30px;
 }
@@ -1478,7 +1482,7 @@ textarea {
 
 #creator-form {
   width: 100%;
-  max-width: clamp(600px, 73vw, 760px);
+  max-width: min(1040px, 100%);
   margin: 0 auto;
 }
 
@@ -1600,7 +1604,7 @@ textarea {
 
 #step-choose #file-actions {
   gap: 12px;
-  margin: -10px 0 -4px;
+  margin: 4px 0 0;
   justify-content: flex-end;
 }
 

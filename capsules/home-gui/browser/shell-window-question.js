@@ -52,6 +52,8 @@ function onQuestionMessage(event) {
     arrange(record);
     record.layer?.classList.add("is-shown");
     record.shown = true;
+  } else if (message.state === "busy") {
+    record.busy?.(Boolean(message.busy));
   } else if (message.state === "over") {
     finish(record);
     record.over?.();
@@ -88,7 +90,7 @@ async function mount(record) {
  * Mounts one pending Inbox request inside `host` (typically the notification toast).
  * Returns a cleanup callback that tears down the iframe if dismissed externally.
  */
-export function askInNotice(host, notificationId, { over, failed } = {}) {
+export function askInNotice(host, notificationId, { over, failed, busy } = {}) {
   if (!host || !notificationId || typeof document === "undefined") {
     failed?.();
     return () => {};
@@ -112,6 +114,7 @@ export function askInNotice(host, notificationId, { over, failed } = {}) {
     frame,
     over,
     failed,
+    busy,
     height: 0,
     shown: false,
   };
