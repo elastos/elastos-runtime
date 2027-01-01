@@ -33,6 +33,7 @@ import {
   hideWindowSnapPreview,
   attachWindowDrag,
   attachWindowResize,
+  bindIframeWindowDrag,
 } from "./shell-window-geometry.js?v=home-20261101d";
 import {
   agentSpaceEngaged,
@@ -438,6 +439,21 @@ export async function launchHomeTarget(targetId, query = {}) {
   return launched;
 }
 
+let iframeWindowDragBound = false;
+
+function windowEntryForIframeSource(source) {
+  if (!source) {
+    return null;
+  }
+  for (const entry of shellState.windows.values()) {
+    const frameWindow = entry.frame?.contentWindow || entry.node?.querySelector("iframe")?.contentWindow;
+    if (frameWindow && frameWindow === source) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 export function configureWindowHooks(nextHooks) {
   if (windowHooks) {
     throw new Error("Home window hooks are already configured");
@@ -448,6 +464,15 @@ export function configureWindowHooks(nextHooks) {
     }
   }
   windowHooks = Object.freeze({ ...nextHooks });
+  if (!iframeWindowDragBound) {
+    iframeWindowDragBound = true;
+    bindIframeWindowDrag({
+      findWindowBySource: windowEntryForIframeSource,
+      focusWindow,
+      toggleWindowMaximize,
+      onWindowGeometryChange: persistBrowserSession,
+    });
+  }
 }
 
 function requireWindowHooks() {

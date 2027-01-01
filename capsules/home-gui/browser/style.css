@@ -5644,6 +5644,11 @@ body[data-form-factor="phone"] .window.window-active {
   height: 100% !important;
 }
 
+body.shell-iframe-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* Continuous standard: titlebar fill matches frame (Wallet / Archive / GBA /
    connectors). Soft hairline only — no frosted second band. */
 .window.window-chrome-continuous .window-head {

@@ -51,7 +51,6 @@ import {
   focusModeEnabled,
   pushUiPreferencesToFrameWindow,
   escapeHtml,
-  shellInteractionActive,
 } from "./shell-core.js?v=home-20261101d";
 import {
   browserWindowEntries,
@@ -638,8 +637,63 @@ function glideDockSlots(slotsBefore) {
   }
 }
 
+// Hold redraws of icons while a pointer is pressed on them (matches v3
+// `waitsForIconPress`): a background summary refresh must never replace a
+// button between pointerdown and pointerup.
+const ICON_PLACES = "#taskbar-targets, #launcher-grid, #desktop-shortcuts, #phone-home";
+const iconPresses = new Set();
+const redrawsAfterPress = new Set();
+let iconPressGuardBound = false;
+
+function waitsForIconPress(redraw) {
+  if (iconPresses.size === 0) {
+    return false;
+  }
+  redrawsAfterPress.add(redraw);
+  return true;
+}
+
+function endIconPress(pointerId) {
+  if (!iconPresses.delete(pointerId)) {
+    return;
+  }
+  // The click arrives right after pointerup, before this timer fires.
+  window.setTimeout(() => {
+    if (iconPresses.size > 0) {
+      return;
+    }
+    const redraws = [...redrawsAfterPress];
+    redrawsAfterPress.clear();
+    for (const redraw of redraws) {
+      if (shellState.currentSummary) {
+        redraw(shellState.currentSummary);
+      }
+    }
+  }, 0);
+}
+
+function bindIconPressGuard() {
+  if (iconPressGuardBound) {
+    return;
+  }
+  iconPressGuardBound = true;
+  document.addEventListener("pointerdown", (event) => {
+    if (event.target.closest?.(ICON_PLACES)) {
+      iconPresses.add(event.pointerId);
+    }
+  }, true);
+  document.addEventListener("pointerup", (event) => {
+    endIconPress(event.pointerId);
+  }, true);
+  document.addEventListener("pointercancel", (event) => {
+    endIconPress(event.pointerId);
+  }, true);
+  window.addEventListener("blur", () => {
+    [...iconPresses].forEach(endIconPress);
+  });
+}
+
 let lastTaskbarSignature = "";
-let taskbarDeferTimer = 0;
 
 function computeTaskbarSignature(summary) {
   const pinnedIds = new Set(shellState.shellLayoutState.taskbar);
@@ -663,18 +717,9 @@ export function renderTaskbar(summary) {
     syncAssistantFaceAvailability(summary);
     return;
   }
-  // Never destroy a dock button between pointerdown and pointerup during a
-  // tab-switch summary refresh; re-render once the active interaction clears.
-  if (populated && shellInteractionActive()) {
-    window.clearTimeout(taskbarDeferTimer);
-    taskbarDeferTimer = window.setTimeout(() => {
-      taskbarDeferTimer = 0;
-      renderTaskbar(shellState.currentSummary);
-    }, 180);
+  if (populated && waitsForIconPress(renderTaskbar)) {
     return;
   }
-  window.clearTimeout(taskbarDeferTimer);
-  taskbarDeferTimer = 0;
   // Motion only between two populated docks (pin/unpin, running set). The
   // first population on load renders at its final width: easing from the
   // empty pill would slide the icons in from outside it.
@@ -3117,6 +3162,7 @@ export function bindShellSurfaceDom(options = {}) {
     return;
   }
   shellSurfaceDomBound = true;
+  bindIconPressGuard();
   registerShellPopover("launcher", () => hideLauncher());
   registerShellPopover("context-menu", () => hideDesktopContextMenu());
   registerShellPopover("notification-toast", () => hideHomeNotificationToast());
