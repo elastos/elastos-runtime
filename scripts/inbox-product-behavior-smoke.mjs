@@ -278,6 +278,24 @@ function extractInboxScript(html) {
   return fs.readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8");
 }
 
+function inboxNodes() {
+  return new Map([
+    ["locked-shell", new FakeElement("section")],
+    ["inbox-shell", new FakeElement("section")],
+    ["status-text", new FakeElement("p")],
+    ["pending-count", new FakeElement("strong")],
+    ["review-count", new FakeElement("strong")],
+    ["refresh", new FakeElement("button")],
+    ["refresh-required", new FakeElement("p")],
+    ["entry-rows", new FakeElement("section")],
+    ["entry-detail", new FakeElement("section")],
+    ["entry-split", new FakeElement("div")],
+    ["empty-state", new FakeElement("section")],
+    ["empty-title", new FakeElement("h2")],
+    ["list-title", new FakeElement("h1")],
+  ]);
+}
+
 async function runInboxHomeChromeSmoke() {
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
   const inboxScript = extractInboxScript(inbox);
@@ -290,20 +308,7 @@ async function runInboxHomeChromeSmoke() {
   const filterReview = new FakeElement("button");
   filterReview.className = "summary-card";
   filterReview.dataset.filter = "review";
-  const nodes = new Map([
-    ["locked-shell", new FakeElement("section")],
-    ["inbox-shell", new FakeElement("section")],
-    ["status-text", new FakeElement("p")],
-    ["pending-count", new FakeElement("strong")],
-    ["review-count", new FakeElement("strong")],
-    ["refresh", new FakeElement("button")],
-    ["entry-rows", new FakeElement("section")],
-    ["entry-detail", new FakeElement("section")],
-    ["entry-split", new FakeElement("div")],
-    ["empty-state", new FakeElement("section")],
-    ["empty-title", new FakeElement("h2")],
-    ["list-title", new FakeElement("h1")],
-  ]);
+  const nodes = inboxNodes();
   const windowListeners = new Map();
   const documentListeners = new Map();
   const topFrame = {
@@ -741,20 +746,7 @@ async function runInboxHomeChromeSmoke() {
 async function runInboxLaunchSelectionSmoke() {
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
   const inboxScript = extractInboxScript(inbox);
-  const nodes = new Map([
-    ["locked-shell", new FakeElement("section")],
-    ["inbox-shell", new FakeElement("section")],
-    ["status-text", new FakeElement("p")],
-    ["pending-count", new FakeElement("strong")],
-    ["review-count", new FakeElement("strong")],
-    ["refresh", new FakeElement("button")],
-    ["entry-rows", new FakeElement("section")],
-    ["entry-detail", new FakeElement("section")],
-    ["entry-split", new FakeElement("div")],
-    ["empty-state", new FakeElement("section")],
-    ["empty-title", new FakeElement("h2")],
-    ["list-title", new FakeElement("h1")],
-  ]);
+  const nodes = inboxNodes();
   const filterAll = new FakeElement("button");
   filterAll.className = "summary-card active";
   filterAll.dataset.filter = "all";
@@ -825,20 +817,7 @@ async function runInboxLaunchSelectionSmoke() {
 async function runInboxMissingLaunchSelectionSmoke() {
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
   const inboxScript = extractInboxScript(inbox);
-  const nodes = new Map([
-    ["locked-shell", new FakeElement("section")],
-    ["inbox-shell", new FakeElement("section")],
-    ["status-text", new FakeElement("p")],
-    ["pending-count", new FakeElement("strong")],
-    ["review-count", new FakeElement("strong")],
-    ["refresh", new FakeElement("button")],
-    ["entry-rows", new FakeElement("section")],
-    ["entry-detail", new FakeElement("section")],
-    ["entry-split", new FakeElement("div")],
-    ["empty-state", new FakeElement("section")],
-    ["empty-title", new FakeElement("h2")],
-    ["list-title", new FakeElement("h1")],
-  ]);
+  const nodes = inboxNodes();
   const filterAll = new FakeElement("button");
   filterAll.className = "summary-card active";
   filterAll.dataset.filter = "all";
@@ -915,20 +894,7 @@ async function runInboxMissingLaunchSelectionSmoke() {
 async function runInboxRemovedLaunchSelectionSmoke() {
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
   const inboxScript = extractInboxScript(inbox);
-  const nodes = new Map([
-    ["locked-shell", new FakeElement("section")],
-    ["inbox-shell", new FakeElement("section")],
-    ["status-text", new FakeElement("p")],
-    ["pending-count", new FakeElement("strong")],
-    ["review-count", new FakeElement("strong")],
-    ["refresh", new FakeElement("button")],
-    ["entry-rows", new FakeElement("section")],
-    ["entry-detail", new FakeElement("section")],
-    ["entry-split", new FakeElement("div")],
-    ["empty-state", new FakeElement("section")],
-    ["empty-title", new FakeElement("h2")],
-    ["list-title", new FakeElement("h1")],
-  ]);
+  const nodes = inboxNodes();
   const filterAll = new FakeElement("button");
   filterAll.className = "summary-card active";
   filterAll.dataset.filter = "all";
@@ -1016,20 +982,7 @@ async function runInboxRemovedLaunchSelectionSmoke() {
 async function runInboxRequestedSelectionAppearsLaterSmoke() {
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
   const inboxScript = extractInboxScript(inbox);
-  const nodes = new Map([
-    ["locked-shell", new FakeElement("section")],
-    ["inbox-shell", new FakeElement("section")],
-    ["status-text", new FakeElement("p")],
-    ["pending-count", new FakeElement("strong")],
-    ["review-count", new FakeElement("strong")],
-    ["refresh", new FakeElement("button")],
-    ["entry-rows", new FakeElement("section")],
-    ["entry-detail", new FakeElement("section")],
-    ["entry-split", new FakeElement("div")],
-    ["empty-state", new FakeElement("section")],
-    ["empty-title", new FakeElement("h2")],
-    ["list-title", new FakeElement("h1")],
-  ]);
+  const nodes = inboxNodes();
   const filterAll = new FakeElement("button");
   filterAll.className = "summary-card active";
   filterAll.dataset.filter = "all";
@@ -1150,10 +1103,7 @@ function custodyRequestEntry(overrides = {}) {
 }
 
 function inboxWindowContext(fetchImpl) {
-  const nodes = new Map([
-    "locked-shell", "inbox-shell", "status-text", "pending-count", "review-count", "refresh",
-    "entry-rows", "entry-detail", "entry-split", "empty-state", "empty-title", "list-title",
-  ].map((id) => [id, new FakeElement(id === "refresh" ? "button" : "section")]));
+  const nodes = inboxNodes();
   const windowListeners = new Map();
   const topMessages = [];
   const topFrame = { postMessage(message, origin) { topMessages.push({ message, origin }); } };
