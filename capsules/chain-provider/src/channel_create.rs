@@ -25,23 +25,35 @@ fn validate_channel_text(value: &str, max_chars: usize, label: &str) -> Result<S
     Ok(trimmed.to_string())
 }
 
-/// Encodes `emptyConfig = encodeAbiParameters([{type:'bytes[]'},{type:'bytes[]'},{type:'bytes[]'}], [[],[],[]])`
-/// (192 bytes: three offset words 0x60, 0x80, 0xa0 followed by three zero lengths).
-fn encode_empty_channel_config() -> Vec<u8> {
+/// Encodes `createChannel` `_data` config as
+/// `(ShareInput[(creator, 950)], SubscriptionPlan[], TokenAccessThreshold[])`
+/// (256 bytes: three offset words 0x60, 0xc0, 0xe0, one creator share row,
+/// and two empty dynamic arrays).
+fn encode_creator_channel_config(creator: &str) -> Result<Vec<u8>, String> {
     let mut out = abi_word_usize(96);
-    out.extend_from_slice(&abi_word_usize(128));
-    out.extend_from_slice(&abi_word_usize(160));
-    out.extend(std::iter::repeat_n(0u8, 96));
-    out
+    out.extend_from_slice(&abi_word_usize(192));
+    out.extend_from_slice(&abi_word_usize(224));
+    out.extend_from_slice(&abi_word_usize(1));
+    out.extend_from_slice(&abi_word_address(creator)?);
+    out.extend_from_slice(&abi_word_u128(u128::from(
+        PROTECTED_CONTENT_CREATOR_ROYALTY_UNITS,
+    )));
+    out.extend_from_slice(&abi_word_usize(0));
+    out.extend_from_slice(&abi_word_usize(0));
+    Ok(out)
 }
 
 /// Encodes `createChannel(uint8 _channelType, uint8 _scope, string _name, string _tokenURI, bytes _data)`.
-pub(super) fn encode_create_channel_call(name: &str, uri: &str) -> Result<String, String> {
+pub(super) fn encode_create_channel_call(
+    creator: &str,
+    name: &str,
+    uri: &str,
+) -> Result<String, String> {
     let mut bytes = decode_hex(CREATE_CHANNEL_SELECTOR, Some(4), "createChannel selector")?;
     let enc_name = abi_encode_string(name.as_bytes());
     let enc_uri = abi_encode_string(uri.as_bytes());
-    let empty_config = encode_empty_channel_config();
-    let enc_config = abi_encode_bytes(&empty_config);
+    let channel_config = encode_creator_channel_config(creator)?;
+    let enc_config = abi_encode_bytes(&channel_config);
 
     let head = 5 * 32;
     let name_off = head;
@@ -237,7 +249,8 @@ impl ChainProvider {
                 return Response::error("invalid_protected_content_channel_fee", &err);
             }
         };
-        let data = match encode_create_channel_call(&trimmed_name, &trimmed_uri) {
+        let creator = normalize_evm_address(creator);
+        let data = match encode_create_channel_call(&creator, &trimmed_name, &trimmed_uri) {
             Ok(calldata) => calldata,
             Err(err) => return Response::error("invalid_protected_content_channel_request", &err),
         };
@@ -359,11 +372,12 @@ mod unit_tests {
 
     #[test]
     fn encode_create_channel_call_matches_viem_layout() {
-        let calldata = encode_create_channel_call("My Studio", "").expect("calldata");
+        let creator = "0x1111111111111111111111111111111111111111";
+        let calldata = encode_create_channel_call(creator, "My Studio", "").expect("calldata");
         assert!(calldata.starts_with("0xc384baa2"));
         let raw = decode_hex(&calldata, None, "calldata").expect("hex");
-        // 4 bytes selector + 5 head words (160) + name (64) + uri (32) + data (32 + 192) = 484 bytes
-        assert_eq!(raw.len(), 4 + 160 + 64 + 32 + 224);
+        // 4 bytes selector + 5 head words (160) + name (64) + uri (32) + data (32 len + 256 payload) = 548 bytes
+        assert_eq!(raw.len(), 4 + 160 + 64 + 32 + 288);
         assert_eq!(&raw[4..36], abi_word_u128(1).as_slice());
         assert_eq!(
             &raw[36..68],
@@ -372,6 +386,26 @@ mod unit_tests {
         assert_eq!(&raw[68..100], abi_word_usize(160).as_slice());
         assert_eq!(&raw[100..132], abi_word_usize(224).as_slice());
         assert_eq!(&raw[132..164], abi_word_usize(256).as_slice());
+        // Dynamic `_data` starts at offset 4 + 256 = 260.
+        assert_eq!(&raw[260..292], abi_word_usize(256).as_slice());
+        let cfg = &raw[292..548];
+        // (ShareInput[], SubscriptionPlan[], TokenAccessThreshold[])
+        assert_eq!(&cfg[0..32], abi_word_usize(96).as_slice());
+        assert_eq!(&cfg[32..64], abi_word_usize(192).as_slice());
+        assert_eq!(&cfg[64..96], abi_word_usize(224).as_slice());
+        // ShareInput[] length = 1, row = (creator, 950)
+        assert_eq!(&cfg[96..128], abi_word_usize(1).as_slice());
+        assert_eq!(
+            &cfg[128..160],
+            abi_word_address(creator).expect("creator").as_slice()
+        );
+        assert_eq!(
+            &cfg[160..192],
+            abi_word_u128(u128::from(PROTECTED_CONTENT_CREATOR_ROYALTY_UNITS)).as_slice()
+        );
+        // Empty subscriptionPlans[] and oaccess[]
+        assert_eq!(&cfg[192..224], abi_word_usize(0).as_slice());
+        assert_eq!(&cfg[224..256], abi_word_usize(0).as_slice());
     }
 
     #[test]
