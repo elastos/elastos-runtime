@@ -16,6 +16,7 @@ const DURATION: &str = "0x278d00";
 struct Standing {
     pay_token: &'static str,
     price: &'static str,
+    duration: &'static str,
     active: bool,
     own: bool,
     subscribed: bool,
@@ -24,6 +25,7 @@ struct Standing {
 const NATIVE: Standing = Standing {
     pay_token: LISTING_NATIVE_PAY_TOKEN,
     price: NATIVE_PRICE,
+    duration: DURATION,
     active: true,
     own: false,
     subscribed: false,
@@ -70,7 +72,7 @@ fn chain_answer(standing: Standing) -> Value {
                 "plan_id": PLAN_ID,
                 "pay_token": standing.pay_token,
                 "price": standing.price,
-                "duration": DURATION,
+                "duration": standing.duration,
                 "active": standing.active,
             },
             "own": standing.own,
@@ -697,4 +699,66 @@ async fn subscribe_plan_unknown_erc20_token_fits_wallet_reason_limit_end_to_end(
     });
     let (_, done) = env.subscribe(body(unknown)).await;
     assert_eq!(done["status"], "ok", "{done}");
+}
+
+#[tokio::test]
+async fn subscribe_plan_retires_with_terms_changed_when_duration_changes_before_payment() {
+    // 1. ERC-20 two-step path: duration changes from 30 days to 1 minute after approval.
+    let token_env = subscribe_env(TOKEN).await;
+    let (_, first) = token_env.subscribe(body(TOKEN)).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    assert_eq!(token_env.wallet_transaction_requests().await, 1);
+
+    token_env
+        .wallet
+        .complete_latest_transaction_approval()
+        .await;
+    token_env.set_channel(Standing {
+        duration: "0x3c",
+        ..TOKEN
+    });
+    let (_, second) = token_env.subscribe(body(TOKEN)).await;
+    assert_refused(&second, "terms_changed");
+    assert_eq!(second["current"]["duration"], "0x3c", "{second}");
+    assert!(
+        token_env.subscription().is_none(),
+        "stale subscription attempt must be retired"
+    );
+    assert_eq!(token_env.wallet_transaction_requests().await, 1);
+
+    // 2. Unraised native resume path: duration changes before the payment effect is raised.
+    let native_env = subscribe_env(NATIVE).await;
+    let (_, raised) = native_env.subscribe(body(NATIVE)).await;
+    assert_eq!(
+        raised["buy_progress"]["stage"], "purchase_approval",
+        "{raised}"
+    );
+    assert_eq!(native_env.wallet_transaction_requests().await, 1);
+    let recorded = native_env.subscription().expect("recorded native attempt");
+    crate::api::gateway::gateway_transaction_effects::save_transaction_effect_store(
+        &native_env.state,
+        &crate::api::gateway::gateway_transaction_effects::RuntimeTransactionEffectStore {
+            schema:
+                crate::api::gateway::gateway_transaction_effects::TRANSACTION_EFFECT_STORE_SCHEMA
+                    .to_string(),
+            principal_id: recorded.principal_id.clone(),
+            effects: Vec::new(),
+        },
+    )
+    .unwrap();
+    native_env.set_channel(Standing {
+        duration: "0x3c",
+        ..NATIVE
+    });
+    let (_, resumed) = native_env.subscribe(body(NATIVE)).await;
+    assert_refused(&resumed, "terms_changed");
+    assert_eq!(resumed["current"]["duration"], "0x3c", "{resumed}");
+    assert!(
+        native_env.subscription().is_none(),
+        "unraised native attempt must be retired on duration drift"
+    );
+    assert_eq!(native_env.wallet_transaction_requests().await, 1);
 }

@@ -127,7 +127,9 @@ impl ResolvedChannelSubscription {
         if self.own {
             return Some(RuntimeSubscribeRefusal::OwnChannel);
         }
-        let same = self.plan.price == agreed.price && self.plan.pay_token == agreed.pay_token;
+        let same = self.plan.price == agreed.price
+            && self.plan.pay_token == agreed.pay_token
+            && (agreed.duration.is_empty() || self.plan.duration == agreed.duration);
         (!self.plan.active || !same).then(|| RuntimeSubscribeRefusal::TermsChanged {
             current: self.current(),
         })
@@ -570,7 +572,11 @@ async fn check_unraised_stage(
         Err(error) => return Err(error),
         Ok(read) => match read.refusal(&record.terms) {
             Some(refusal) => refused(refusal, line!()),
-            None if same_steps(&read.steps, record) => return Ok(()),
+            None if read.plan.duration == record.terms.duration
+                && same_steps(&read.steps, record) =>
+            {
+                return Ok(());
+            }
             None => refused(
                 RuntimeSubscribeRefusal::TermsChanged {
                     current: read.current(),
