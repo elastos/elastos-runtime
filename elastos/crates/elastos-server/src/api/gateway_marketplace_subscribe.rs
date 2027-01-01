@@ -940,6 +940,7 @@ async fn drive(
                 if matches!(
                     outcome,
                     RuntimeCustodyPurchaseStageOutcome::Declined
+                        | RuntimeCustodyPurchaseStageOutcome::Expired
                         | RuntimeCustodyPurchaseStageOutcome::CannotLand
                 ) {
                     retire(state, &record)?;
@@ -1002,6 +1003,7 @@ async fn drive(
                     if matches!(
                         outcome,
                         RuntimeCustodyPurchaseStageOutcome::Declined
+                            | RuntimeCustodyPurchaseStageOutcome::Expired
                             | RuntimeCustodyPurchaseStageOutcome::CannotLand
                     ) {
                         retire(state, &record)?;

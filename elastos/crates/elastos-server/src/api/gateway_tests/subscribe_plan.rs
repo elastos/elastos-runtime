@@ -762,3 +762,73 @@ async fn subscribe_plan_retires_with_terms_changed_when_duration_changes_before_
     );
     assert_eq!(native_env.wallet_transaction_requests().await, 1);
 }
+
+#[tokio::test]
+async fn subscribe_plan_retires_an_expired_attempt_across_launches_in_both_stages() {
+    let env = subscribe_env(TOKEN).await;
+
+    // Stage 1: ERC-20 allowance approval expires across a Marketplace relaunch.
+    let (_, first) = env.subscribe(body(TOKEN)).await;
+    assert_eq!(
+        first["buy_progress"]["stage"], "allowance_approval",
+        "{first}"
+    );
+    let first_attempt = env.subscription().unwrap().attempt_id;
+    {
+        let mut approvals = env.wallet.approvals.lock().await;
+        let approval = approvals
+            .iter_mut()
+            .rev()
+            .find(|approval| approval["intent"] == "transaction_intent")
+            .unwrap();
+        approval["status"] = json!("expired");
+    }
+    let reopened = app_token_for_authority(env._dir.path(), MARKETPLACE_CAPSULE_ID, &env.authority);
+    let (_, expired_1) = env.subscribe_with_token(&reopened, body(TOKEN)).await;
+    assert_eq!(expired_1["buy_progress"]["stage"], "expired", "{expired_1}");
+    assert!(
+        env.subscription().is_none(),
+        "stage 1 expired attempt must be retired"
+    );
+
+    let (_, restarted) = env.subscribe_with_token(&reopened, body(TOKEN)).await;
+    assert_eq!(
+        restarted["buy_progress"]["stage"], "allowance_approval",
+        "{restarted}"
+    );
+    assert_ne!(env.subscription().unwrap().attempt_id, first_attempt);
+
+    // Stage 2: payment approval expires across a second relaunch; switching plans works.
+    env.wallet.complete_latest_transaction_approval().await;
+    let (_, stage2) = env.subscribe_with_token(&reopened, body(TOKEN)).await;
+    assert_eq!(
+        stage2["buy_progress"]["stage"], "purchase_approval",
+        "{stage2}"
+    );
+    let second_attempt = env.subscription().unwrap().attempt_id;
+    {
+        let mut approvals = env.wallet.approvals.lock().await;
+        let approval = approvals
+            .iter_mut()
+            .rev()
+            .find(|approval| approval["intent"] == "transaction_intent")
+            .unwrap();
+        approval["status"] = json!("expired");
+    }
+    let reopened2 =
+        app_token_for_authority(env._dir.path(), MARKETPLACE_CAPSULE_ID, &env.authority);
+    let (_, expired_2) = env.subscribe_with_token(&reopened2, body(TOKEN)).await;
+    assert_eq!(expired_2["buy_progress"]["stage"], "expired", "{expired_2}");
+    assert!(
+        env.subscription().is_none(),
+        "stage 2 expired attempt must be retired"
+    );
+
+    env.set_channel(NATIVE);
+    let (_, switched) = env.subscribe_with_token(&reopened2, body(NATIVE)).await;
+    assert_eq!(
+        switched["buy_progress"]["stage"], "purchase_approval",
+        "{switched}"
+    );
+    assert_ne!(env.subscription().unwrap().attempt_id, second_attempt);
+}
