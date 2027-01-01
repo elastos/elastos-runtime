@@ -92,7 +92,7 @@ test("Inbox question mode and Home askInNotice contract stay wired", () => {
   assert.match(questionJs, /export function askInNotice\(/);
   assert.match(questionJs, /route\.searchParams\.set\("presentation",\s*"question"\)/);
   assert.match(surfaceJs, /noticeQuestionBusy/);
-  assert.match(surfaceJs, /shellInteractionActive\(\)/);
+  assert.match(surfaceJs, /waitsForIconPress\(renderTaskbar\)/);
 });
 
 test("Wallet merges duplicate built-in eip155 entries, clears selection on approve, and supports WalletConnect", () => {
