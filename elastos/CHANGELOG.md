@@ -41,17 +41,16 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
-- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Updates accept linked program files in the installation's libexec and Browser image folders. Test-channel Homes follow newer stable releases automatically.
 - Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
 - Runtime components on macOS avoid host aborts when child processes exit.
-- Welcome to Home shrinks to a card when you open the top bar, Inbox, Wallet or an app. Opening an app closes the Apps panel.
+- Welcome to Home shrinks to a card when you open the top bar, Inbox, Wallet or an app. Opening an app closes the Apps panel. Unified-sidebar windows drag across their full top bar.
 - Marketplace opens protected items directly in Elacity Player or Elacity Reader, and removing a default EVM address promotes the sole remaining active EVM address.
 - System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
 - Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
 - Elacity Reader opens supported PDF and EPUB files and renews access as you read. Elacity Player offers Retry after a video playback error.
 - Marketplace refreshes Feed, Channels and My listings through backup network connections. It keeps pending purchases when you reload and explains when a payment fails or an item sells out.
-- Creator shows the last step after an interruption, recovers listings after sales and keeps Inbox approval prompts short. You can also publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel.
-- Seeking inside an active video playback session stays signed in, unified-sidebar windows drag across their full top bar, Library keeps existing files on same-name uploads, resale and earnings withdrawals resume automatically after Wallet approval, and Test-channel Homes follow newer stable releases automatically (#564).
+- Creator shows the last step after an interruption, recovers listings after sales and keeps Inbox approval prompts short. You can also publish free items. Marketplace can show Buy on a free item. Choosing Buy checks for offers without requesting access from the channel. Seeking in video stays signed in, Library keeps existing files on same-name uploads, and resale and earnings withdrawals resume after Wallet approval.
 
 ### Security
 
@@ -93,7 +92,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Unrecognized Wallet send or activity outcomes report an unknown status instead of appearing confirmed, and failed last-copy attempts explain that network fees still apply.
 - Upgrades from 2.0.2 and 2.1.0-rc.4 migrate verified update records and preserve identity, credentials, and user settings, and interrupted setup verifies the selected runtime binary.
 - Home recovers dock clicks after browser tab switches, keeps shared-link navigation focused cleanly across Chromium and Brave, and clears duplicate playback prompts across Player and Reader.
-- Seeking inside an active video playback session stays signed in, unified-sidebar windows drag across their full top bar, Library keeps existing files on same-name uploads, channel creation records the creator revenue split, resale and earnings withdrawals resume automatically after Wallet approval, and Test-channel Homes follow newer stable releases automatically (#564).
+- Seeking inside an active video playback session stays signed in, unified-sidebar windows drag across their full top bar, Library keeps existing files on same-name uploads, channel creation records the creator revenue split, resale and earnings withdrawals resume automatically after Wallet approval, and Test-channel Homes follow newer stable releases automatically.
 
 ### Security
 
