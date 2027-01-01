@@ -3,8 +3,11 @@
     const launchParams = new URLSearchParams(window.location.search);
     const homeParentOrigin = launchParams.get("home_origin") || "";
     const requestedNotificationId = launchParams.get("notification_id") || "";
-    const presentation = launchParams.get("presentation") === "rail" ? "rail" : "window";
+    const presentation = ["rail", "question"].includes(launchParams.get("presentation"))
+      ? launchParams.get("presentation")
+      : "window";
     document.documentElement.dataset.inboxPresentation = presentation;
+    let questionShownOnce = false;
 
     const state = {
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
@@ -43,6 +46,7 @@
       emptyState: document.getElementById("empty-state"),
       emptyTitle: document.getElementById("empty-title"),
       listTitle: document.getElementById("list-title"),
+      question: document.getElementById("question"),
       filterButtons: [...document.querySelectorAll(".summary-card[data-filter]")],
     };
 
@@ -152,13 +156,15 @@
         const date = new Date(entry.created_at * 1000).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"});
         return `${text.replace(/\.$/, "")} on ${date}.`;
       }
-      // Contact and service copy contains names chosen by people, which can
-      // include words used in technical messages. Render those names as text.
+      // Contact, service, and wallet approval copy carry names, titles, and
+      // prices (e.g. "500 USDC", "Track 404", "Forbidden Planet") that must
+      // never be dropped by the technical-error filter.
       const namedRequest = entry.kind === "contact_request"
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
-        || entry.kind === "hosted_route_history";
+        || entry.kind === "hosted_route_history"
+        || entry.kind === "wallet_approval_request";
       return namedRequest ? text || fallback : publicInboxText(text, fallback);
     }
 
@@ -191,9 +197,44 @@
     }
 
     function remainingDecisionWork(choice) {
-      return pendingRequestEntries().filter((entry) =>
-        entry.kind !== "public_metadata_stopping" &&
-        !(entry.kind === "public_metadata_consent" && entry.id !== choice.entryId));
+      const sourceApp = typeof choice?.review?.sourceApp === "string" ? choice.review.sourceApp.trim() : "";
+      return pendingRequestEntries().filter((entry) => {
+        if (entry.kind === "public_metadata_stopping") return false;
+        if (entry.kind === "public_metadata_consent" && entry.id !== choice.entryId) return false;
+        // When an app opened Inbox for its own request, unrelated background
+        // prompts (such as Wallet's market-price request) stay on the bell
+        // instead of holding Inbox open over that app.
+        if (sourceApp && entry.id !== choice.entryId && entry.source_app !== sourceApp) return false;
+        return true;
+      });
+    }
+
+    function postQuestionState(message) {
+      if (presentation !== "question" || window.parent === window) return;
+      window.parent.postMessage({ type: "inbox:question", homeToken: state.homeToken, ...message }, "*");
+    }
+
+    function renderQuestionView() {
+      if (!elements.question) return;
+      elements.inboxShell.classList.add("hidden");
+      const entry = pendingRequestEntries().find((item) => entryId(item) === state.requestedSelectionId)
+        || (state.walletAcknowledgement && entryId(state.walletAcknowledgement) === state.requestedSelectionId
+          ? state.walletAcknowledgement
+          : null);
+      if (!entry) {
+        elements.question.replaceChildren();
+        elements.question.classList.add("hidden");
+        if (!state.awaitingSummary && state.readGeneration > 0) {
+          postQuestionState({ state: questionShownOnce ? "over" : "failed" });
+        }
+        return;
+      }
+      const card = createRailCard(entry);
+      elements.question.replaceChildren(card);
+      elements.question.classList.remove("hidden");
+      questionShownOnce = true;
+      const measured = Math.ceil(card.getBoundingClientRect?.().height || 0);
+      postQuestionState({ state: "shown", height: measured > 0 ? measured + 8 : 156 });
     }
 
     function notifyRailChrome() {
@@ -619,7 +660,7 @@
       state.walletconnectInternet = permission;
       if (saved && Array.isArray(payload.notifications?.entries)) saved.refreshed = generation;
       renderInbox();
-      markVisibleRead();
+      if (presentation !== "question") markVisibleRead();
       notifyHome();
     }
 
@@ -854,6 +895,11 @@
     }
 
     function renderInbox() {
+      if (presentation === "question") {
+        renderQuestionView();
+        notifyRailChrome();
+        return;
+      }
       if (!state.awaitingSummary) elements.refreshRequired.hidden = true;
       const entries = state.awaitingSummary ? [] : filteredEntries();
       const pendingCount = pendingRequestEntries().length;
@@ -1802,7 +1848,11 @@
       showLocked();
     } else {
       showInbox();
-      requestInboxRefresh().catch(() => {});
+      requestInboxRefresh().catch(() => {
+        if (presentation === "question" && !questionShownOnce) {
+          postQuestionState({ state: "failed" });
+        }
+      });
       window.addEventListener("message", onRuntimeEvents);
       window.setInterval(() => {
         if (document.hidden) {

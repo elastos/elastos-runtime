@@ -530,17 +530,73 @@
       padding-top: 10px;
     }
 
+    html[data-inbox-presentation="question"] body {
+      margin: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+
+    html[data-inbox-presentation="question"] #inbox-shell,
+    html[data-inbox-presentation="question"] #locked-shell {
+      display: none !important;
+    }
+
+    .inbox-question {
+      padding: 2px;
+    }
+
+    .inbox-question .entry-rail-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+    }
+
+    .inbox-question .entry-rail-card .entry-actions {
+      margin-top: 6px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .inbox-question .entry-row-snippet {
+      white-space: normal;
+      display: -webkit-box;
+      -webkit-line-clamp: 4;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
     @media (max-width: 900px) {
-      .shell {
+      html[data-inbox-presentation="window"] .shell {
         grid-template-columns: 1fr;
+        grid-template-rows: auto minmax(0, 1fr);
       }
 
-      .sidebar {
+      html[data-inbox-presentation="window"] .sidebar {
+        display: block;
+        padding: 8px 12px;
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+      }
+
+      html[data-inbox-presentation="window"] .sidebar-title {
         display: none;
       }
 
       .summary-stack {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      html[data-inbox-presentation="window"] .summary-card {
+        justify-content: center;
+        min-height: 36px;
+        border-radius: 8px;
       }
     }
 
@@ -810,6 +866,8 @@
       </section>
     </main>
   </section>
+
+  <section id="question" class="inbox-question hidden" aria-live="polite"></section>
 
   <dialog id="browser-internet-confirm" aria-labelledby="browser-internet-question">
     <form method="dialog">

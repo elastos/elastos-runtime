@@ -1977,6 +1977,36 @@ body[data-home-link="reconnecting"] .notification-center-link {
   display: none;
 }
 
+.home-notification-toast[data-answers="here"] {
+  width: min(392px, calc(100vw - 24px));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.home-notification-toast[data-answers="here"] .window-question {
+  display: none;
+  width: 100%;
+}
+
+.home-notification-toast[data-answers="here"] .window-question.is-shown {
+  display: block;
+}
+
+.home-notification-toast[data-answers="here"] .window-question-frame {
+  display: block;
+  width: 100%;
+  min-height: 120px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+
+.home-notification-toast[data-answers="here"]:has(.window-question.is-shown) .home-notification-copy,
+.home-notification-toast[data-answers="here"]:has(.window-question.is-shown) .home-notification-action {
+  display: none;
+}
+
 /* Keep any toast clear of an open Wallet or Inbox rail header. */
 @media (min-width: 781px) {
   body:has(#wallet-rail:not([hidden]), #inbox-rail:not([hidden])) .home-notification-toast {

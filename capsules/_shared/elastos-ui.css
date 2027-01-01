@@ -263,7 +263,7 @@
   --el-inset: rgba(29, 36, 56, 0.055);
   --el-text: #1d2438;
   --el-muted: rgba(29, 36, 56, 0.72);
-  --el-soft: rgba(29, 36, 56, 0.5);
+  --el-soft: rgba(29, 36, 56, 0.66);
   --el-brand: #f6921a;
   --el-brand-strong: #e07f0a;
   --el-focus: color-mix(in srgb, var(--el-accent) 55%, transparent);
