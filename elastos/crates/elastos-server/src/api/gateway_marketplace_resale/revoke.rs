@@ -434,6 +434,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_revoke(
             .into_response()
         }
         Err(err) => {
+            retire_unraised_resale_attempt(&state, &record, &record.action_stage);
             tracing::warn!(
                 ledger = %record.ledger,
                 token_id = %record.token_id,

@@ -828,6 +828,13 @@ pub(in crate::api::gateway) async fn marketplace_earnings_withdraw(
             confirmed_withdrawal(&state, &attempt, Some(&completion.transaction_hash)).await
         }
         Err(err) => {
+            if !super::gateway_transaction_effects::runtime_transaction_approval_raised(
+                &state,
+                &principal_id,
+                &attempt.approval_request_id,
+            ) {
+                remove_withdraw_attempt(&state.data_dir, &principal_id, &operative, &pay_token);
+            }
             tracing::warn!(
                 operative = %attempt.operative,
                 pay_token = %attempt.pay_token,

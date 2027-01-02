@@ -253,6 +253,26 @@ pub(super) fn remove_resale_attempt(
     }
 }
 
+pub(super) fn retire_unraised_resale_attempt(
+    state: &GatewayState,
+    record: &MarketResaleAttemptRecord,
+    stage: &ResaleStageRecord,
+) {
+    if !super::super::super::gateway_transaction_effects::runtime_transaction_approval_raised(
+        state,
+        &record.principal_id,
+        &stage.approval_request_id,
+    ) {
+        remove_resale_attempt(
+            &state.data_dir,
+            &record.principal_id,
+            &record.chain_namespace,
+            &record.ledger,
+            &record.token_id,
+        );
+    }
+}
+
 pub(in crate::api::gateway) async fn resale_lock(
     data_dir: &Path,
     principal_id: &str,

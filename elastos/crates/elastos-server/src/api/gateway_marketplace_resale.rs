@@ -761,6 +761,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
                     let _ = save_resale_attempt(&state.data_dir, &record);
                 }
                 Err(err) => {
+                    retire_unraised_resale_attempt(&state, &record, &approval_stage);
                     tracing::warn!(
                         ledger = %record.ledger,
                         token_id = %record.token_id,
@@ -922,6 +923,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_list(
             .into_response()
         }
         Err(err) => {
+            retire_unraised_resale_attempt(&state, &record, &record.action_stage);
             tracing::warn!(
                 ledger = %record.ledger,
                 token_id = %record.token_id,
@@ -1334,6 +1336,7 @@ pub(in crate::api::gateway) async fn marketplace_resale_cancel(
             .into_response()
         }
         Err(err) => {
+            retire_unraised_resale_attempt(&state, &record, &record.action_stage);
             tracing::warn!(
                 ledger = %record.ledger,
                 token_id = %record.token_id,

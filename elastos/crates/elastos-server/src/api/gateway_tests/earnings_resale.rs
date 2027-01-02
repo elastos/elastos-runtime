@@ -30,6 +30,7 @@ struct EarningsResaleChainState {
     clear_rewards_on_receipt: Option<String>,
     set_approved_on_receipt: bool,
     clear_listing_on_receipt: bool,
+    fail_prepare: bool,
 }
 
 impl Default for EarningsResaleChainState {
@@ -50,6 +51,7 @@ impl Default for EarningsResaleChainState {
             clear_rewards_on_receipt: None,
             set_approved_on_receipt: false,
             clear_listing_on_receipt: false,
+            fail_prepare: false,
         }
     }
 }
@@ -306,29 +308,36 @@ impl Provider for EarningsResaleChainStub {
                     }
                 })
             }
-            "prepare_transaction" => json!({
-                "schema": "elastos.chain.unsigned_transaction_intent/v1",
-                "transaction_type": "eip155_legacy",
-                "network": {
-                    "id": "base-mainnet",
-                    "display_name": "Base",
-                    "kind": "evm_json_rpc",
+            "prepare_transaction" => {
+                if st.fail_prepare {
+                    return Err(ProviderError::Provider(
+                        "execution reverted during gas estimation".into(),
+                    ));
+                }
+                json!({
+                    "schema": "elastos.chain.unsigned_transaction_intent/v1",
+                    "transaction_type": "eip155_legacy",
+                    "network": {
+                        "id": "base-mainnet",
+                        "display_name": "Base",
+                        "kind": "evm_json_rpc",
+                        "chain_id": 8453,
+                        "native_symbol": "ETH",
+                        "provider": "Base",
+                        "mainnet": true
+                    },
+                    "from": request["from"],
+                    "to": request["to"],
+                    "value": request["value"],
+                    "data": request["data"],
                     "chain_id": 8453,
-                    "native_symbol": "ETH",
-                    "provider": "Base",
-                    "mainnet": true
-                },
-                "from": request["from"],
-                "to": request["to"],
-                "value": request["value"],
-                "data": request["data"],
-                "chain_id": 8453,
-                "nonce": "0x1",
-                "gas_price": "0x3b9aca00",
-                "gas_limit": "0x186a0",
-                "requires_wallet_approval": true,
-                "wallet_intent": "transaction_intent"
-            }),
+                    "nonce": "0x1",
+                    "gas_price": "0x3b9aca00",
+                    "gas_limit": "0x186a0",
+                    "requires_wallet_approval": true,
+                    "wallet_intent": "transaction_intent"
+                })
+            }
             "broadcast_transaction" => {
                 st.broadcast_calls += 1;
                 let signed = request["signed_transaction"].as_str().unwrap_or("");
@@ -1721,4 +1730,176 @@ async fn resale_and_earnings_approvals_ignore_caller_supplied_titles_and_use_can
         ),
         "Valley Atlas"
     );
+}
+
+#[tokio::test]
+async fn unraised_resale_and_withdraw_prepare_failures_retire_attempt_without_locking_followups() {
+    // 1) Step 2 (list_resale) prepare failure after step 1 confirms must retire
+    // the attempt so revoke is not locked behind 409 attempt_in_progress.
+    let env = EarningsResaleEnv::new(true, EarningsResaleChainState::default()).await;
+    let (status, step1) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{step1}");
+    assert_eq!(step1["status"], "awaiting_approval");
+    assert_eq!(step1["stage"], "operator_approval");
+
+    {
+        let mut st = env.chain.lock().unwrap();
+        st.set_approved_on_receipt = true;
+    }
+    env.wallet.complete_latest_transaction_approval().await;
+
+    env.chain.lock().unwrap().fail_prepare = true;
+    let (step2_status, step2_err) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+            })),
+        )
+        .await;
+    assert!(!step2_status.is_success(), "{step2_err}");
+
+    let (terms_status, terms) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert_eq!(terms_status, StatusCode::OK, "{terms}");
+    assert!(
+        terms["pending_attempt"].is_null(),
+        "unraised step-2 prepare failure must retire pending_attempt: {terms}"
+    );
+
+    env.chain.lock().unwrap().fail_prepare = false;
+    let (revoke_status, revoke_resp) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/revoke",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert_eq!(revoke_status, StatusCode::OK, "{revoke_resp}");
+    assert_eq!(revoke_resp["status"], "awaiting_approval");
+
+    // 2) Raised Wallet approval stays preserved and still blocks conflicting actions.
+    let (conflict_status, conflict_resp) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/list",
+            Some(json!({
+                "ledger": LEDGER,
+                "token_id": TOKEN_ID,
+                "quantity": "0x1",
+                "price": "0x5b8d80",
+                "pay_token": USDC,
+            })),
+        )
+        .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT, "{conflict_resp}");
+    assert_eq!(conflict_resp["code"], "attempt_in_progress");
+
+    let (_, terms_raised) = env
+        .call(
+            &env.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert!(
+        !terms_raised["pending_attempt"].is_null(),
+        "raised revoke approval must remain pending: {terms_raised}"
+    );
+
+    // 3) Unraised cancel and withdraw prepare failures retire cleanly and allow retry.
+    let mut state_b = EarningsResaleChainState::default();
+    state_b.approved_for_all = true;
+    state_b.active_listing = Some(json!({
+        "quantity": "0x1",
+        "price": "0x5b8d80",
+        "pay_token": USDC,
+    }));
+    state_b.fail_prepare = true;
+    let env_b = EarningsResaleEnv::new(true, state_b).await;
+
+    let (cancel_fail_status, cancel_fail) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert!(!cancel_fail_status.is_success(), "{cancel_fail}");
+    let (_, terms_after_cancel_fail) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/terms",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert!(
+        terms_after_cancel_fail["pending_attempt"].is_null(),
+        "unraised cancel prepare failure must retire pending_attempt: {terms_after_cancel_fail}"
+    );
+
+    let (withdraw_fail_status, withdraw_fail) = env_b.withdraw(USDC, None).await;
+    assert!(!withdraw_fail_status.is_success(), "{withdraw_fail}");
+    let (_, earnings_after_fail) = env_b
+        .call(
+            &env_b.market_token,
+            "GET",
+            &format!("/api/apps/marketplace/earnings?operative={OP_A}"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        earnings_after_fail["pending_attempts"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "unraised withdraw prepare failure must retire pending_attempt: {earnings_after_fail}"
+    );
+
+    env_b.chain.lock().unwrap().fail_prepare = false;
+    let (cancel_ok_status, cancel_ok) = env_b
+        .call(
+            &env_b.market_token,
+            "POST",
+            "/api/apps/marketplace/resale/cancel",
+            Some(json!({ "ledger": LEDGER, "token_id": TOKEN_ID })),
+        )
+        .await;
+    assert_eq!(cancel_ok_status, StatusCode::OK, "{cancel_ok}");
+    assert_eq!(cancel_ok["status"], "awaiting_approval");
+
+    let (withdraw_ok_status, withdraw_ok) = env_b.withdraw(USDC, None).await;
+    assert_eq!(withdraw_ok_status, StatusCode::OK, "{withdraw_ok}");
+    assert_eq!(withdraw_ok["status"], "awaiting_approval");
 }
