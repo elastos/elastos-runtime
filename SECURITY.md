@@ -22,7 +22,7 @@ worker processes before they are admitted
 ([World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)).
 
 Providers run as native operating-system processes with the Runtime user's
-rights. Only the model provider is partly confined. The trusted shell helper
+rights. Only the model provider and the protected-content decrypt provider are partly confined. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
@@ -40,6 +40,12 @@ sharing ends the Home's sharing and survives a restart; copies that other
 nodes keep stay public. Protected ciphertext stays in the private store, which
 runs offline
 ([Public Metadata Store](docs/CONTENT_AVAILABILITY.md#public-metadata-store)).
+
+When protected content is enabled and no custom, served, or known custody pool
+is configured, Home contacts and pins the deployment's default custody pool at
+startup so Creator and Marketplace reflect pool availability. Automatic startup
+pinning never publishes content or enrolls the Home as a custody host; set
+`ELASTOS_DISABLE_DEFAULT_CUSTODY_POOL_AUTOCONNECT=1` to disable it.
 
 The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
 records the remaining gates. Source checks describe this source tree. Accepted
@@ -330,9 +336,7 @@ is separated from threshold key custody:
   filesystem restriction is applied when supported by the host kernel and
   skipped only on `ENOSYS`/`EOPNOTSUPP`, while `PR_SET_NO_NEW_PRIVS`,
   `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, and the Seccomp-BPF filter remain
-  mandatory; unsupported platforms fail closed. `elastos-server`, browser JS,
-  application capsules, and disk persistence never hold custody keys or raw
-  content encryption keys.
+  mandatory; unsupported platforms fail closed. `elastos-server`, browser JS, application capsules, and playback-Home disk persistence never hold custody keys or raw content encryption keys (pool-holder Homes persist encrypted node shares in owner-only custody storage).
 - **dKMS quorum & corroborated chain rights:** A 2-of-3 custody quorum releases
   X-Wing-sealed key material only after validating signed Runtime release
   operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)

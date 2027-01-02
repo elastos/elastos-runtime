@@ -57,7 +57,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - When you import a full Recovery Kit, Home checks your passkey and the recovery data before restoring your account.
 - Protected content is on by default. Sharing listing details on public IPFS and hosting a pool each need separate approval in Inbox.
 - Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
-- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the model and protected-content decrypt programs are partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
 ## [2.1.0-rc.5] - 2027-01-01
 
@@ -101,6 +101,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Site owners can enable the public web viewer API so visitors can use a wallet without signing in to Home. The site supplies the viewing page separately.
 - An underlying elliptic-curve cryptographic library vulnerability is fixed in this release.
 - A replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647). Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the model and protected-content decrypt programs are partly limited.
 
 ## [2.1.0-rc.4] - 2026-12-17
 
