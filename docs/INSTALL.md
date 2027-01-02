@@ -457,8 +457,9 @@ file into the subfolder named below (keep them; do not delete them):
 
 Then run the install command as the same user, with the same `HOME` (and on
 Linux the same `XDG_DATA_HOME`) as this Home, and add
-`-s -- --install-dir <folder>` when the `elastos` binary is not in
-`~/.local/bin`:
+`-s -- --install-dir <folder>` when the `elastos` command link is not in
+`~/.local/bin` (the Runtime binary lives in `bin/elastos` inside the data
+directory):
 `curl -fsSL https://elastos.elacitylabs.com/install.sh | bash`. The installer
 finds the data directory from `HOME` and `XDG_DATA_HOME` (it ignores
 `ELASTOS_RECOVERY_DATA`). It installs the current release and runs

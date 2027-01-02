@@ -2382,6 +2382,26 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual(lock.stat().st_ino, identity)
             self.assertEqual([p for p in sandbox.data.rglob("*") if p.is_file()], [lock])
 
+    def test_install_dir_matching_runtime_bin_preserves_binary(self):
+        did, head, release = installable_fixture()
+        for mode in ("direct", "symlink_parent"):
+            with self.subTest(mode=mode), InstallerSandbox(head, release, did) as sandbox:
+                sandbox.respond("binary", RUNTIME_STUB)
+                runtime_bin = sandbox.data / "bin/elastos"
+                if mode == "direct":
+                    install_dir = sandbox.data / "bin"
+                else:
+                    runtime_bin.parent.mkdir(parents=True, exist_ok=True)
+                    install_dir = sandbox.home / "bin-alias"
+                    install_dir.symlink_to(runtime_bin.parent)
+                for attempt in (1, 2):
+                    result, _ = sandbox.run("--install-only", "--install-dir", str(install_dir))
+                    self.assertEqual(result.returncode, 0, f"attempt {attempt}: {result.stdout + result.stderr}")
+                    self.assertFalse(os.path.islink(runtime_bin), f"attempt {attempt}: runtime_bin became a symlink")
+                    self.assertTrue(runtime_bin.is_file(), f"attempt {attempt}: runtime_bin is not a regular file")
+                    self.assertEqual(runtime_bin.read_bytes(), RUNTIME_STUB)
+                    self.assertTrue(os.access(runtime_bin, os.X_OK))
+
     def test_uninstall_claims_the_writer_when_only_data_remains(self):
         did, head, release = installable_fixture()
         with InstallerSandbox(head, release, did) as sandbox:

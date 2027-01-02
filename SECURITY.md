@@ -336,7 +336,9 @@ is separated from threshold key custody:
   filesystem restriction is applied when supported by the host kernel and
   skipped only on `ENOSYS`/`EOPNOTSUPP`, while `PR_SET_NO_NEW_PRIVS`,
   `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, and the Seccomp-BPF filter remain
-  mandatory; unsupported platforms fail closed. `elastos-server`, browser JS, application capsules, and playback-Home disk persistence never hold custody keys or raw content encryption keys (pool-holder Homes persist encrypted node shares in owner-only custody storage).
+  mandatory; unsupported platforms fail closed (Linux file-descriptor confinement
+  uses `close_range(CLOSE_RANGE_CLOEXEC)`, requiring Linux 5.11+; older kernels
+  fail closed for protected playback). `elastos-server`, browser JS, application capsules, and playback-Home disk persistence never hold custody keys or raw content encryption keys (pool-holder Homes persist encrypted node shares in owner-only custody storage).
 - **dKMS quorum & corroborated chain rights:** A 2-of-3 custody quorum releases
   X-Wing-sealed key material only after validating signed Runtime release
   operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)

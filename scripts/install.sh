@@ -451,6 +451,14 @@ import os
 import sys
 
 target, link = sys.argv[1], sys.argv[2]
+target_entry = os.path.normpath(
+    os.path.join(os.path.realpath(os.path.dirname(target)), os.path.basename(target))
+)
+link_entry = os.path.normpath(
+    os.path.join(os.path.realpath(os.path.dirname(link)), os.path.basename(link))
+)
+if link_entry == target_entry:
+    sys.exit(0)
 temporary = os.path.join(os.path.dirname(link), ".elastos.link.%d" % os.getpid())
 try:
     os.unlink(temporary)
