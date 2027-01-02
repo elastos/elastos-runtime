@@ -14,7 +14,7 @@ import {
   targetById,
   desktopObjectByEntryId,
 } from "./shell-core.js?v=home-20261101d";
-import { openFileObject } from "./shell-surface.js?v=home-20261101d";
+import { openFileObject } from "./shell-surface.js?v=home-20261226a";
 import { openTarget } from "./shell-windows.js?v=home-20261101d";
 import {
   closeOtherShellPopovers,

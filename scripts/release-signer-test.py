@@ -479,25 +479,29 @@ class SignerTests(unittest.TestCase):
         offline = ["--custom-trusted-root", str(roots)]
 
         def execute(*args, **kwargs):
-            result = real_run(args[0] + offline, **kwargs)
+            run_kwargs = {**kwargs, "env": {**kwargs["env"], "GH_TELEMETRY": "0"}}
+            result = real_run(args[0] + offline, **run_kwargs)
             calls.append((args[0], kwargs, result))
             return result
 
-        with mock.patch.object(S.subprocess, "run", side_effect=execute):
-            with self.assertRaisesRegex(ValueError, "attestation verification failed"):
-                S.attestation_result(approval, self.package_run, receipt, bundle, self.snapshot)
-        command, options, result = calls[0]
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"unsupported media type", result.stderr)
-        self.assertNotIn(b"were all set", result.stderr)
-        self.assertNotIn(b"unknown flag", result.stderr)
-        self.assertEqual(options["env"]["GH_CONFIG_DIR"], str(self.snapshot / "gh"))
-        # Reproduce the rejected former command with exactly the same inert
-        # payload, bundle and credential-free environment.
-        old = real_run(command + ["--signer-workflow", f"{S.REPOSITORY}/{S.PACKAGE_WORKFLOW}"] + offline,
-                       **{**options, "timeout": 10})
-        self.assertNotEqual(old.returncode, 0)
-        self.assertIn(b"[cert-identity signer-workflow] were all set", old.stderr)
+        with tempfile.TemporaryDirectory() as gh_dir:
+            gh_scratch = Path(gh_dir).resolve() / "snapshot"
+            gh_scratch.mkdir(mode=0o700)
+            with mock.patch.object(S.subprocess, "run", side_effect=execute):
+                with self.assertRaisesRegex(ValueError, "attestation verification failed"):
+                    S.attestation_result(approval, self.package_run, receipt, bundle, gh_scratch)
+            command, options, result = calls[0]
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"unsupported media type", result.stderr)
+            self.assertNotIn(b"were all set", result.stderr)
+            self.assertNotIn(b"unknown flag", result.stderr)
+            self.assertEqual(options["env"]["GH_CONFIG_DIR"], str(gh_scratch / "gh"))
+            # Reproduce the rejected former command with exactly the same inert
+            # payload, bundle and credential-free environment.
+            old = real_run(command + ["--signer-workflow", f"{S.REPOSITORY}/{S.PACKAGE_WORKFLOW}"] + offline,
+                           **{**options, "env": {**options["env"], "GH_TELEMETRY": "0"}, "timeout": 10})
+            self.assertNotEqual(old.returncode, 0)
+            self.assertIn(b"[cert-identity signer-workflow] were all set", old.stderr)
 
     def test_bounded_changes_are_preserved_in_signed_release(self):
         for changes in ([], ["é" * 250], ["change"] * 32,

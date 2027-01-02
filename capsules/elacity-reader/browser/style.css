@@ -7,6 +7,17 @@
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: #0b0e14;
   color: #f4f7fb;
+  --reader-shell-bg: #101216;
+  --reader-chrome-bg: #1b1c20;
+  --reader-chrome-mobile-bg: #202329;
+  --reader-chrome-border: rgba(255, 255, 255, 0.1);
+  --reader-chrome-divider: rgba(255, 255, 255, 0.14);
+  --reader-ink: #f0f4ff;
+  --reader-title-ink: #f7f7fa;
+  --reader-muted: #838894;
+  --reader-hover-bg: rgba(255, 255, 255, 0.13);
+  --reader-glyph-border: #6aabff;
+  --reader-glyph-ring: #243042;
 }
 
 body {
@@ -25,12 +36,20 @@ body {
 
 .reader-bar {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 10px 16px;
   align-items: center;
   justify-content: space-between;
   padding: 10px 16px;
   border-bottom: 1px solid rgba(214, 222, 240, 0.12);
   background: #14171f;
+}
+
+.reader-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .reader-kind {
@@ -39,6 +58,373 @@ body {
   font-size: 0.8125rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-format {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(214, 222, 240, 0.18);
+  background: rgba(244, 247, 251, 0.07);
+  color: #d6def0;
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.reader-view-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reader-view-tools[hidden] {
+  display: none;
+}
+
+.reader-tool {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 4px 10px;
+  border: 1px solid rgba(214, 222, 240, 0.22);
+  border-radius: 999px;
+  background: rgba(244, 247, 251, 0.06);
+  color: #f4f7fb;
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.reader-tool:hover:not(:disabled) {
+  background: rgba(244, 247, 251, 0.14);
+}
+
+.reader-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* PC2 Visual Baseline — single compact desktop bar, compact 52+48px phone header */
+.reader-shell {
+  background: var(--reader-shell-bg);
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) {
+  grid-template-rows: 56px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-bar {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-stage {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.reader-shell:has(.reader-actions:not([hidden])) > .reader-status {
+  grid-column: 1 / -1;
+}
+
+.reader-actions {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 56px;
+  padding: 0 14px 0 6px;
+  background: var(--reader-chrome-bg);
+  border-bottom: 1px solid var(--reader-chrome-border);
+}
+
+.reader-actions[hidden] {
+  display: none;
+}
+
+.reader-actions button {
+  flex: 0 0 auto;
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--reader-ink);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.reader-actions button:disabled {
+  color: var(--reader-muted);
+  opacity: 0.45;
+  cursor: default;
+}
+
+.reader-actions button:not(:disabled):hover {
+  background: var(--reader-hover-bg);
+}
+
+.reader-actions .reader-controls,
+.reader-actions .reader-view-tools {
+  gap: 0;
+}
+
+.reader-actions .reader-controls {
+  padding-inline: 4px;
+  border-inline: 1px solid var(--reader-chrome-divider);
+}
+
+.reader-actions .reader-position,
+.reader-actions .reader-zoom-value {
+  min-width: 0;
+  font-size: 13px;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.reader-actions .reader-position {
+  width: auto;
+  min-width: 78px;
+  padding-inline: 4px;
+}
+
+.reader-bar {
+  min-height: 56px;
+  padding: 7px 16px;
+  flex-wrap: nowrap;
+  background: var(--reader-chrome-bg);
+  border-bottom: 1px solid var(--reader-chrome-border);
+}
+
+.reader-title-group {
+  width: 100%;
+  gap: 10px;
+}
+
+.reader-title-group::before {
+  content: "";
+  flex: 0 0 16px;
+  height: 20px;
+  margin: 0 4px;
+  border: 2px solid var(--reader-glyph-border);
+  border-radius: 3px 6px 3px 3px;
+  box-shadow: 0 0 0 5px var(--reader-glyph-ring);
+}
+
+.reader-kind {
+  color: var(--reader-title-ink);
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.4;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.reader-format {
+  margin-left: auto;
+  flex: none;
+}
+
+.reader-shell .view-paged {
+  align-items: start;
+  justify-items: center;
+  padding: 0 0 4px;
+  overscroll-behavior: contain;
+}
+
+.reader-shell .view-paged:has(.page-sheet[style*="width:"]) {
+  justify-items: safe center;
+}
+
+.reader-shell .csv-table tr > * {
+  padding: 7px 9px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.reader-shell .csv-table thead th {
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.reader-shell .csv-toolbar {
+  flex-wrap: nowrap;
+  gap: 9px;
+  padding: 6px 12px;
+}
+
+.reader-shell .csv-summary {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reader-shell .csv-search {
+  flex: 1;
+  min-width: 96px;
+  min-height: 40px;
+}
+
+@media (max-width: 720px) {
+  .reader-shell:has(.reader-actions:not([hidden])) {
+    grid-template-rows: 52px 48px minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reader-shell:has(.reader-actions:not([hidden])) > .reader-bar {
+    min-height: 52px;
+  }
+
+  .reader-shell:has(.reader-actions:not([hidden])) > .reader-stage {
+    grid-row: 3;
+  }
+
+  .reader-shell .reader-actions {
+    grid-column: 1;
+    grid-row: 2;
+    height: 48px;
+    padding: 0 4px;
+    background: var(--reader-chrome-mobile-bg);
+  }
+
+  .reader-actions button {
+    min-width: 44px;
+    height: 44px;
+    font-size: 21px;
+  }
+}
+
+@media (max-width: 380px) {
+  .reader-shell .reader-actions {
+    gap: 0;
+    padding: 0;
+  }
+
+  .reader-actions .reader-controls {
+    padding-inline: 0;
+  }
+
+  .reader-actions .reader-zoom-value,
+  .reader-actions .reader-position {
+    font-size: 11px;
+  }
+
+  .reader-actions .reader-position {
+    width: auto;
+    min-width: 0;
+    padding-inline: 0;
+  }
+}
+
+.reader-zoom-value {
+  min-width: 4.5ch;
+  text-align: center;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  color: #d6def0;
+}
+
+.view-csv {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 100%;
+  overflow: hidden;
+}
+
+.csv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.12);
+  background: #10131a;
+}
+
+.csv-summary {
+  margin: 0;
+  color: #aab4c8;
+  font-size: 0.8125rem;
+}
+
+.csv-search {
+  min-height: 34px;
+  width: min(260px, 100%);
+  padding: 4px 10px;
+  border: 1px solid rgba(214, 222, 240, 0.22);
+  border-radius: 8px;
+  background: #14171f;
+  color: #f4f7fb;
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.csv-scroll {
+  overflow: auto;
+}
+
+.csv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+  color: #e6ebf5;
+}
+
+.csv-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #191d27;
+  color: #f4f7fb;
+  text-align: left;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.2);
+  white-space: nowrap;
+}
+
+.csv-table tbody td {
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(214, 222, 240, 0.08);
+  vertical-align: top;
+}
+
+.csv-table tbody tr:hover td {
+  background: rgba(244, 247, 251, 0.04);
+}
+
+.csv-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid rgba(214, 222, 240, 0.12);
+  background: #10131a;
+}
+
+.csv-page-status {
+  font-size: 0.8125rem;
+  color: #aab4c8;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .reader-tool,
+  .reader-step,
+  .csv-search {
+    min-height: 44px;
+  }
 }
 
 .reader-controls {
@@ -112,6 +498,12 @@ body {
 
 .reader-status[data-state="error"] {
   color: #ffb0b7;
+}
+
+/* Avoid repeating centered empty/approval instructions in the bottom status bar. */
+.reader-stage:has(> .view-empty) + .reader-status,
+.reader-direct-launch:not([hidden]) ~ .reader-status {
+  display: none;
 }
 
 .view {

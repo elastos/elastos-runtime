@@ -29,7 +29,7 @@ const RUNTIME_PORTABLE_LISTING_SCHEMA_V2: &str = "elastos.protected-content.port
 pub(super) const RUNTIME_PORTABLE_LISTING_SCHEMA_V3: &str =
     "elastos.protected-content.portable-listing/v3";
 
-pub(super) const MAX_RUNTIME_PORTABLE_LISTING_BYTES: u64 = 128 * 1024;
+pub(crate) const MAX_RUNTIME_PORTABLE_LISTING_BYTES: u64 = 128 * 1024;
 
 /// V3 carries the base64-encoded signed completion and its file CID table.
 pub(crate) const MAX_RUNTIME_REMOTE_PORTABLE_LISTING_BYTES: u64 = 1024 * 1024;
@@ -965,7 +965,8 @@ pub(super) fn verify_pool_mint_share(
         elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V1(_) => {
             mint_share.verify_for_item(key_envelope, content_access_id)
         }
-        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_) => {
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_)
+        | elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V3(_) => {
             let policy = rights_policy
                 .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
             mint_share.verify_for_item_on_origin(
@@ -1023,7 +1024,7 @@ fn decode_runtime_portable_base64(value: &str, max: usize) -> anyhow::Result<Vec
         .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))
 }
 
-fn decode_runtime_portable_contract<T: CanonicalContract>(
+pub(crate) fn decode_runtime_portable_contract<T: CanonicalContract>(
     value: &str,
     max: usize,
 ) -> anyhow::Result<T> {
@@ -1321,6 +1322,9 @@ pub(crate) fn runtime_custody_pool_for_key_envelope_cached(
     for known in crate::custody_pool_resolver::known_pool_descriptors(data_dir) {
         candidates.push(("known", known));
     }
+    for d in crate::custody_pool_resolver::resolved_pool_descriptors(data_dir) {
+        candidates.push(("resolved", d));
+    }
     elastos_protected_content_runtime::resolve_pool_from_candidates(
         candidates,
         &elastos_protected_content_runtime::AcceptAnyPool,
@@ -1436,18 +1440,38 @@ async fn rebuild_non_holder_portable_content(
 )> {
     let check = non_holder_check(mode)?;
     let now_unix_seconds = now_unix_seconds.max(crate::auth::now_ts());
-    let resolved = runtime_custody_pool_for_key_envelope(
-        data_dir,
-        registry.clone(),
-        &decoded.key_envelope,
-        now_unix_seconds,
-    )
-    .await
+    // Discovery already verified the descriptor. On Adopt and Open, reuse a
+    // valid cached descriptor to avoid a duplicate network describe before the
+    // authoritative release refresh in `viewer.rs`.
+    let discovered = (matches!(mode, PortableVerifyMode::Adopt | PortableVerifyMode::Open))
+        .then(|| {
+            runtime_custody_pool_for_key_envelope_cached(
+                data_dir,
+                &decoded.key_envelope,
+                now_unix_seconds,
+            )
+            .ok()
+        })
+        .flatten()
+        .filter(|d| {
+            mode == PortableVerifyMode::Open || (decoded.pool_minted && d.source == "resolved")
+        });
+    let resolved = if let Some(local) = discovered {
+        Ok(local)
+    } else {
+        runtime_custody_pool_for_key_envelope(
+            data_dir,
+            registry.clone(),
+            &decoded.key_envelope,
+            now_unix_seconds,
+        )
+        .await
+    }
     .map_err(|error| {
         tracing::debug!(%error, "runtime custody: the item's pool is unresolved");
         RuntimeCustodyUnresolved::error()
     })?;
-    let evidence = verify_non_holder_content(
+    let verify = verify_non_holder_content(
         registry,
         &package.content_cid,
         &package.content_id,
@@ -1455,8 +1479,18 @@ async fn rebuild_non_holder_portable_content(
         decoded.remote_content_publisher.as_deref(),
         check,
         now_unix_seconds,
-    )
-    .await?;
+    );
+    let evidence = if mode == PortableVerifyMode::Adopt && decoded.pool_minted {
+        crate::carrier::item_holders::with_adopting_pool(
+            data_dir,
+            &package.content_cid,
+            &resolved.descriptor,
+            verify,
+        )
+        .await?
+    } else {
+        verify.await?
+    };
     let draft = RuntimeMintDraft::new_from_identity(
         decoded.content_identity.clone(),
         decoded.content_access_id,
@@ -1990,7 +2024,7 @@ pub(crate) async fn import_runtime_custody_listing(
             package,
         )
     };
-    let mut expected = RuntimeCustodyListingRecord {
+    let expected = RuntimeCustodyListingRecord {
         schema: RUNTIME_LISTING_SCHEMA_V1.to_string(),
         origin,
         package,
@@ -2006,51 +2040,15 @@ pub(crate) async fn import_runtime_custody_listing(
     let existing = stage
         .checked(load_runtime_custody_listing(data_dir, draft.mint_id()))?
         .filter(|existing| !existing.origin.is_granted());
-    if let Some(mut existing) = existing {
-        let source_added = match (&mut existing.origin, &mut expected.origin) {
-            (
-                RuntimeCustodyListingOrigin::Asset {
-                    asset_uri,
-                    source_listing,
-                },
-                RuntimeCustodyListingOrigin::Asset {
-                    asset_uri: expected_asset,
-                    source_listing: Some(source),
-                },
-            ) if runtime_adopted_asset_cid(asset_uri)
-                .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
-            {
-                *expected_asset = asset_uri.clone();
-                // Earlier imports kept the verified source title, even if
-                // the optional source write was interrupted. Preserve the
-                // package digest. The full origin comparison below still
-                // rejects any conflicting source.
-                if existing.package.display_name == source_name {
-                    expected.package.display_name = source_name;
-                }
-                if source_listing.is_none() {
-                    *source_listing = Some(source.clone());
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if existing.schema != expected.schema
-            || existing.origin != expected.origin
-            || existing.package != expected.package
-            || (existing.availability.checked_at == expected.availability.checked_at
-                && existing.availability != expected.availability)
+    let mint_id = expected.package.mint_id.clone();
+    if let Some(existing) = existing {
+        if let Some(merged) =
+            reconcile_imported_runtime_listing_record(existing, expected, &source_name)
+                .inspect_err(|_| {
+                    stage.finish("conflict");
+                })?
         {
-            stage.finish("conflict");
-            anyhow::bail!("Runtime custody listing is invalid");
-        }
-        if source_added && expected.availability.checked_at < existing.availability.checked_at {
-            expected.availability = existing.availability.clone();
-        }
-        if source_added || expected.availability.checked_at > existing.availability.checked_at {
-            stage.checked(persist_runtime_custody_listing(data_dir, &expected))?;
+            stage.checked(persist_runtime_custody_listing(data_dir, &merged))?;
         }
     } else {
         stage.checked(persist_runtime_custody_listing(data_dir, &expected))?;
@@ -2059,9 +2057,81 @@ pub(crate) async fn import_runtime_custody_listing(
     Ok(json!({
         "schema": "elastos.library.runtime-custody-import/v1",
         "listing_uri": listing_uri,
-        "mint_id": expected.package.mint_id,
+        "mint_id": mint_id,
         "status": "verified",
     }))
+}
+
+pub(super) fn reconcile_imported_runtime_listing_record(
+    mut existing: RuntimeCustodyListingRecord,
+    mut expected: RuntimeCustodyListingRecord,
+    source_name: &str,
+) -> anyhow::Result<Option<RuntimeCustodyListingRecord>> {
+    let mut preserve_existing_package = false;
+    let source_added = match (&mut existing.origin, &mut expected.origin) {
+        (
+            RuntimeCustodyListingOrigin::Asset {
+                asset_uri,
+                source_listing,
+            },
+            RuntimeCustodyListingOrigin::Asset {
+                asset_uri: expected_asset,
+                source_listing: Some(source),
+            },
+        ) if runtime_adopted_asset_cid(asset_uri)
+            .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
+        {
+            *expected_asset = asset_uri.clone();
+            // Earlier imports kept the verified source title, even if the
+            // optional source write was interrupted. Preserve the package
+            // digest. The full origin comparison below still rejects any
+            // conflicting source.
+            if existing.package.display_name == source_name {
+                expected.package.display_name = source_name.to_string();
+            }
+            // The marketplace comparison permits different offer terms and
+            // ignores titles. Import accepts only the two verified names above.
+            let matches_held_asset = existing.package != expected.package
+                && existing.package.display_name == expected.package.display_name
+                && unlisted::runtime_listing_matches_market_asset(
+                    &existing.package,
+                    &expected.package,
+                );
+            if source_listing.is_none() {
+                if matches_held_asset {
+                    preserve_existing_package = true;
+                }
+                *source_listing = Some(source.clone());
+                true
+            } else {
+                if source_listing.as_ref() == Some(source) && matches_held_asset {
+                    preserve_existing_package = true;
+                }
+                false
+            }
+        }
+        _ => false,
+    };
+    if preserve_existing_package {
+        existing.validate()?;
+        expected.package = existing.package.clone();
+    }
+    if existing.schema != expected.schema
+        || existing.origin != expected.origin
+        || existing.package != expected.package
+        || (existing.availability.checked_at == expected.availability.checked_at
+            && existing.availability != expected.availability)
+    {
+        anyhow::bail!("Runtime custody listing is invalid");
+    }
+    if source_added && expected.availability.checked_at < existing.availability.checked_at {
+        expected.availability = existing.availability.clone();
+    }
+    if source_added || expected.availability.checked_at > existing.availability.checked_at {
+        Ok(Some(expected))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Decode the `content_identity_base64` a shared document's ElastOS
@@ -2101,36 +2171,9 @@ pub(crate) fn decode_runtime_shared_content_identity(
 pub(crate) const RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE: &str =
     "another listing already records this mint";
 
-/// R39: whether `package` sells exactly what `purchase` paid for -- the same
-/// item (chain, network, ledger, token, operative, KID) from the same seller at
-/// the same price, pay token and processor. Addresses compare without regard
-/// to case; quantity is availability, not a term.
-fn runtime_listing_sells_on_market_terms(
-    package: &RuntimePortableListingPackage,
-    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
-) -> bool {
-    let item = &purchase.item;
-    let offer = &purchase.offer;
-    let same_address = |left: Option<&str>, right: Option<&str>| match (left, right) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        (None, None) => true,
-        _ => false,
-    };
-    package.chain_namespace == item.chain_namespace
-        && package.network == item.network
-        && package.ledger.eq_ignore_ascii_case(&item.ledger)
-        && package.token_id.eq_ignore_ascii_case(&item.token_id)
-        && package.operative.eq_ignore_ascii_case(&item.operative)
-        && crate::protected_content_market::normalize_runtime_market_kid(&package.content_access_id)
-            .is_some_and(|kid| item.kid.as_deref() == Some(kid.as_str()))
-        && package.seller_address.eq_ignore_ascii_case(&offer.seller)
-        && package.price == offer.price
-        && package.pay_token.eq_ignore_ascii_case(&offer.pay_token)
-        && same_address(
-            package.payment_processor.as_deref(),
-            offer.payment_processor.as_deref(),
-        )
-}
+#[path = "unlisted.rs"]
+mod unlisted;
+pub(crate) use unlisted::{bind_granted_listing, granted_viewer_listing};
 
 /// The terms an adopted listing states: the offer a market purchase paid, or
 /// the zero terms of a granted copy.
@@ -2157,6 +2200,7 @@ async fn build_adopted_runtime_listing(
     origin: RuntimeCustodyListingOrigin,
     dataset: &crate::protected_content_market::SharedReadDataset,
     terms: RuntimeAdoptedListingTerms,
+    discover: bool,
 ) -> anyhow::Result<RuntimeCustodyListingRecord> {
     // A document whose stated type contradicts the identity it carries says
     // two things about one asset; neither is adopted.
@@ -2229,6 +2273,9 @@ async fn build_adopted_runtime_listing(
         );
     }
     let decoded = package.decode_and_validate()?;
+    if discover && decoded.pool_minted {
+        unlisted::resolve_adopted_pool(data_dir, registry, &package, &decoded).await?;
+    }
     let (draft, verified_availability) = rebuild_runtime_portable_content(
         data_dir,
         registry,
@@ -2258,8 +2305,8 @@ async fn build_adopted_runtime_listing(
 /// not how it was come by.
 ///
 /// The caller has verified `item` (all three legs of the binding check, so
-/// its KID is proven) and read `access_evidence` for that KID at the
-/// finalized block. The listing binds to one this Home already holds for the
+/// its KID is proven) and read `access_evidence` for that KID at corroborated
+/// `latest`. The listing binds to one this Home already holds for the
 /// mint, whatever its terms; otherwise it is recorded on zero terms (origin
 /// `Granted`), which nothing ever buys, shares or lists. The owned copy is
 /// recorded as `granted` unless this principal already holds a record for
@@ -2277,49 +2324,45 @@ pub(crate) async fn adopt_runtime_granted_listing(
     address: &str,
     access_evidence: RuntimeCustodyPurchaseAccessEvidenceRecord,
 ) -> anyhow::Result<RuntimeCustodyListingRecord> {
-    if item.kid.as_deref() != Some(dataset.kid.as_str())
-        || !access_evidence.has_access
-        || access_evidence.content_access_id.as_deref() != Some(dataset.kid.as_str())
-        || !access_evidence.wallet.eq_ignore_ascii_case(address)
-    {
-        anyhow::bail!("Runtime custody grant does not bind to this document");
-    }
-    let (seller_address, quantity, price, pay_token) =
-        runtime_granted_package_terms(&item.operative);
-    let expected = build_adopted_runtime_listing(
+    let listing = bind_granted_listing(
         data_dir,
         registry,
         item,
-        RuntimeCustodyListingOrigin::Granted {
-            asset_uri: asset_uri.to_string(),
-        },
+        asset_uri,
         dataset,
-        RuntimeAdoptedListingTerms {
-            seller_address,
-            quantity,
-            price,
-            pay_token,
-            payment_processor: None,
-        },
+        address,
+        &access_evidence,
     )
     .await?;
-    let mint_id = parse_mint_id_hex(&expected.package.mint_id)?;
-    let listing = match load_runtime_custody_listing(data_dir, mint_id)? {
-        // Whatever listing this Home already holds for the mint is the one the
-        // copy opens through; a grant overwrites nothing.
-        Some(existing) => {
-            existing.validate()?;
-            tracing::debug!(
-                mint_id = %existing.package.mint_id,
-                "runtime custody: granted copy bound to the listing already held for its mint"
-            );
-            existing
-        }
-        None => {
-            persist_runtime_custody_listing(data_dir, &expected)?;
-            expected
-        }
-    };
+    let inserted = record_runtime_custody_granted_purchase_if_absent(
+        data_dir,
+        principal_id,
+        profile_did,
+        &listing,
+        account_id,
+        address,
+        access_evidence,
+    )?;
+    if inserted {
+        tracing::debug!(
+            mint_id = %listing.package.mint_id,
+            "runtime custody: chain-granted copy recorded from the shared document"
+        );
+    }
+    Ok(listing)
+}
+
+/// Record a chain-granted copy for `principal_id` against an existing local
+/// `listing`, without overwriting any purchase or grant already stored.
+pub(crate) fn record_runtime_custody_granted_purchase_if_absent(
+    data_dir: &Path,
+    principal_id: &str,
+    profile_did: &str,
+    listing: &RuntimeCustodyListingRecord,
+    account_id: &str,
+    address: &str,
+    access_evidence: RuntimeCustodyPurchaseAccessEvidenceRecord,
+) -> anyhow::Result<bool> {
     // Decided under the purchase lock: a purchase of this mint that lands
     // first is never overwritten by the grant.
     let now = crate::auth::now_ts();
@@ -2358,13 +2401,7 @@ pub(crate) async fn adopt_runtime_granted_listing(
         created_at: now,
         updated_at: now,
     };
-    if create_runtime_custody_purchase_if_absent(data_dir, &record)? {
-        tracing::debug!(
-            mint_id = %listing.package.mint_id,
-            "runtime custody: chain-granted copy recorded from the shared document"
-        );
-    }
-    Ok(listing)
+    create_runtime_custody_purchase_if_absent(data_dir, &record)
 }
 
 /// Adoption, steps 2-4 (D10): build the listing package a published listing
@@ -2380,13 +2417,14 @@ pub(crate) async fn adopt_runtime_granted_listing(
 ///
 /// Nothing is written unless every check passed. Returns the listing record
 /// the purchase record is bound to: the adopted one, or (R39) the listing of
-/// the same mint this Home already held on the same terms.
+/// the same immutable asset this Home already held.
 pub(crate) async fn adopt_runtime_market_listing(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
     profile_did: &str,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
     dataset: &crate::protected_content_market::SharedReadDataset,
+    discover: bool,
 ) -> anyhow::Result<RuntimeCustodyListingRecord> {
     let RuntimeCustodyPurchaseProgress::Complete { terminal } = &purchase.progress else {
         anyhow::bail!("Runtime market purchase is not complete");
@@ -2422,12 +2460,12 @@ pub(crate) async fn adopt_runtime_market_listing(
                 .as_deref()
                 .map(str::to_ascii_lowercase),
         },
+        discover,
     )
     .await?;
     let draft_mint_id = parse_mint_id_hex(&expected.package.mint_id)?;
-    // The listing the purchase record binds to: the adopted one, or (R39) a
-    // listing of this same mint this Home already holds on exactly the terms
-    // the purchase paid.
+    // Keep the immutable asset and the settled offer separate. A listing
+    // already held here can be from a different seller or at another price.
     let expected = match load_runtime_custody_listing(data_dir, draft_mint_id)? {
         Some(existing)
             if existing.origin == expected.origin && existing.package == expected.package =>
@@ -2436,18 +2474,6 @@ pub(crate) async fn adopt_runtime_market_listing(
                 persist_runtime_custody_listing(data_dir, &expected)?;
             }
             expected
-        }
-        // R39: this Home already holds a listing of this mint -- imported from
-        // its published package, say -- on the very terms this purchase paid.
-        // The purchase opens through it, bound to its own package digest;
-        // nothing is overwritten.
-        Some(existing) if runtime_listing_sells_on_market_terms(&existing.package, purchase) => {
-            existing.validate()?;
-            tracing::debug!(
-                mint_id = %existing.package.mint_id,
-                "runtime custody: market purchase bound to the listing already held for its mint"
-            );
-            existing
         }
         // A granted listing states terms nobody offered, so the listing this
         // purchase paid on replaces it. The granted copies bound to it are
@@ -2460,10 +2486,18 @@ pub(crate) async fn adopt_runtime_market_listing(
             persist_runtime_custody_listing(data_dir, &expected)?;
             expected
         }
-        // One listing per mint on a Home. A listing this Home already holds
-        // on other terms -- another seller or price -- is never overwritten by
-        // a purchase that does not match it (per-purchase terms on the open
-        // path are a recorded follow-up).
+        // R39: a matching offer alone cannot identify the asset. Check the
+        // same commitments for original sales and resales, then validate
+        // the complete held package, including any remote seal proof.
+        Some(existing)
+            if unlisted::runtime_listing_matches_market_asset(
+                &existing.package,
+                &expected.package,
+            ) =>
+        {
+            existing.validate()?;
+            existing
+        }
         Some(_) => anyhow::bail!(RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE),
         None => {
             persist_runtime_custody_listing(data_dir, &expected)?;
@@ -2481,15 +2515,19 @@ pub(crate) async fn adopt_runtime_market_listing(
             content_id: expected.package.content_id.clone(),
             cid: expected.package.content_cid.clone(),
             listing_sha256: expected.portable_package_digest(),
-            seller_address: expected.package.seller_address.clone(),
+            seller_address: purchase.offer.seller.to_ascii_lowercase(),
             chain_namespace: expected.package.chain_namespace.clone(),
             network: expected.package.network.clone(),
             ledger: expected.package.ledger.clone(),
             token_id: expected.package.token_id.clone(),
             operative: expected.package.operative.clone(),
-            price: expected.package.price.clone(),
-            pay_token: expected.package.pay_token.clone(),
-            payment_processor: expected.package.payment_processor.clone(),
+            price: purchase.offer.price.clone(),
+            pay_token: purchase.offer.pay_token.to_ascii_lowercase(),
+            payment_processor: purchase
+                .offer
+                .payment_processor
+                .as_deref()
+                .map(str::to_ascii_lowercase),
             availability_receipt_digest: expected.availability.purchase_digest(),
             account_id: purchase.account_id.clone(),
             address: purchase.address.clone(),
@@ -2531,8 +2569,7 @@ pub(crate) enum RuntimeCustodyAcquisitionV1 {
     Market,
     /// Granted by the chain without a purchase or a mint of this principal's
     /// -- a channel admin's access, say -- and adopted from the asset's shared
-    /// `metadata.json`. No transaction stands behind it; the finalized grant
-    /// does.
+    /// `metadata.json`. The chain confirms the grant at corroborated `latest`.
     Granted,
 }
 

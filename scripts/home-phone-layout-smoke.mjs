@@ -21,11 +21,24 @@ import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import {
+  evaluateCapsuleFrameFailures,
+  measureCapsuleFrame as measureAppCapsuleFrame,
+} from "./lib/home-phone-layout-measurements.mjs";
 
 import { LONG_PRESS_MS } from "../capsules/home-gui/browser/shell-touch.js";
 import { EXTERNAL_LINK_OPEN_GUARD_MS } from "../capsules/home/browser/home-external-link.js";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const SHELL_MODULE_VERSIONS = Object.freeze(Object.fromEntries(
+  [...readFileSync(join(repoRoot, "capsules/home-gui/browser/home-gui.js"), "utf8")
+    .matchAll(/["']\.\/(shell-[a-z0-9-]+\.js)\?v=([a-z0-9-]+)["']/g)]
+    .map(([, file, version]) => [file, version]),
+));
+
+function shellModuleSpecifier(file) {
+  return `./${file}?v=${SHELL_MODULE_VERSIONS[file] || "home-20261101d"}`;
+}
 const outputRoot = process.env.HOME_PHONE_SMOKE_OUT
   ? resolve(process.env.HOME_PHONE_SMOKE_OUT)
   : join(tmpdir(), `home-phone-layout-smoke-${process.pid}`);
@@ -866,17 +879,11 @@ const SHELL_SURFACES = [
 
 // Targets and text inside a capsule's own frame, and the size class it landed.
 async function measureCapsuleFrame(page, target) {
-  const capsuleFrame = page.frames().find((candidate) => candidate.url().includes(`/apps/${target}/`));
-  if (!capsuleFrame) {
-    return { capsule: null, capsuleLayout: null };
-  }
-  return {
-    capsule: await capsuleFrame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX }).catch(() => null),
-    capsuleLayout: await capsuleFrame.evaluate(() => ({
-      sharedTheme: Boolean(document.querySelector('script[src*="elastos-theme.js"]')),
-      formFactor: document.documentElement.getAttribute("data-el-form-factor"),
-    })).catch(() => null),
-  };
+  return measureAppCapsuleFrame(page, target, {
+    measureSurface,
+    minTarget: MIN_TARGET_PX,
+    minText: MIN_TEXT_PX,
+  });
 }
 
 // The Dock tile, else the phone Home grid icon, else the launcher card.
@@ -1257,8 +1264,8 @@ function historyBack(frame) {
 
 // An app window as Back sees it, and the stage around it.
 function stageWindowState(frame, target) {
-  return frame.evaluate(async (target) => {
-    const stage = await import(new URL("./shell-phone-stage.js?v=home-20261101d", location.href).href);
+  return frame.evaluate(async ({ target, stageSpec }) => {
+    const stage = await import(new URL(stageSpec, location.href).href);
     const node = document.querySelector(`.window[data-target="${target}"]`);
     return {
       home: location.href.includes("/apps/home-gui/"),
@@ -1269,7 +1276,7 @@ function stageWindowState(frame, target) {
       openLayers: stage.openStageLayers(document).map((entry) => entry.id),
       layerCount: typeof stage.stageLayerCount === "function" ? stage.stageLayerCount(document) : null,
     };
-  }, target);
+  }, { target, stageSpec: shellModuleSpecifier("shell-phone-stage.js") });
 }
 
 // The top-level page is still Home and its shell frame is still attached.
@@ -1279,15 +1286,15 @@ function homeState(page, frame) {
 
 // Closes every window of an app through the shell, wherever it is.
 function discardWindows(frame, target) {
-  return frame.evaluate(async (target) => {
-    const core = await import(new URL("./shell-core.js?v=home-20261101d", location.href).href);
-    const windows = await import(new URL("./shell-windows.js?v=home-20261101d", location.href).href);
+  return frame.evaluate(async ({ target, coreSpec, windowsSpec }) => {
+    const core = await import(new URL(coreSpec, location.href).href);
+    const windows = await import(new URL(windowsSpec, location.href).href);
     for (const entry of [...core.shellState.windows.values()]) {
       if (entry.targetId === target) {
         await windows.closeWindow(entry.id);
       }
     }
-  }, target);
+  }, { target, coreSpec: shellModuleSpecifier("shell-core.js"), windowsSpec: shellModuleSpecifier("shell-windows.js") });
 }
 
 // Back races on the history-driven stage (Chromium; WebKit uses buttons).
@@ -1352,8 +1359,8 @@ async function probeBackRaces(page, frame) {
     for (const spec of REOPEN_RACES) {
       await LAYER_OPENERS[spec.id].open(frame);
       await sleep(SHEET_SETTLE_MS);
-      const race = await frame.evaluate(async ({ spec, timeoutMs }) => {
-        const owner = await import(new URL(`./${spec.module}?v=home-20261101d`, location.href).href);
+      const race = await frame.evaluate(async ({ spec, ownerSpec, timeoutMs }) => {
+        const owner = await import(new URL(ownerSpec, location.href).href);
         const leaving = document.querySelector(spec.leaving);
         return new Promise((resolve) => {
           // Added after the shell's own popstate listener, so the shell's Back
@@ -1371,7 +1378,7 @@ async function probeBackRaces(page, frame) {
           window.addEventListener("popstate", reopen, { once: true });
           history.back();
         });
-      }, { spec, timeoutMs: LAYER_CLOSE_WAIT_MS });
+      }, { spec, ownerSpec: shellModuleSpecifier(spec.module), timeoutMs: LAYER_CLOSE_WAIT_MS });
       // Past the leave animation's own timer: a cancelled close must not land.
       await sleep(SHEET_SETTLE_MS);
       const before = await readLayer(frame, spec.id);
@@ -1628,15 +1635,15 @@ function shellOwnsEntry(frame) {
 async function probeResetOwnerReports(page, frame) {
   const homeUrl = page.url();
   const stageHistory = await frame.evaluate(() => document.body.dataset.stageHistory || "");
-  const limits = await frame.evaluate(async () => {
-    const stage = await import(new URL("./shell-phone-stage.js?v=home-20261101d", location.href).href);
-    const popovers = await import(new URL("./shell-popovers.js?v=home-20261101d", location.href).href);
+  const limits = await frame.evaluate(async ({ stageSpec, popoversSpec }) => {
+    const stage = await import(new URL(stageSpec, location.href).href);
+    const popovers = await import(new URL(popoversSpec, location.href).href);
     return {
       timeoutMs: stage.RESET_HISTORY_TIMEOUT_MS,
       attempts: stage.RESET_HISTORY_ATTEMPTS,
       gestures: popovers.registeredStageGestures(),
     };
-  });
+  }, { stageSpec: shellModuleSpecifier("shell-phone-stage.js"), popoversSpec: shellModuleSpecifier("shell-popovers.js") });
   const phoneAria = await searchButtonAria(frame);
 
   await openTarget(frame, "system");
@@ -2878,10 +2885,9 @@ function phoneTouchMenuFailures(run) {
 }
 
 // Closed event stream on a portrait phone: the host keeps reconnecting and
-// refreshing its summary, and each refresh rebuilds the Dock. A finger holds a
-// Dock tile while the next refresh lands; the redraw must come before the
-// long-press fires, and the release must open that app's menu and launch
-// nothing.
+// refreshing its summary while a finger holds a Dock tile. The icon press
+// guard must keep the pressed tile connected through the refresh, and the
+// release must open that app's menu without launching it.
 const CLOSED_STREAM_REFRESH_TIMEOUT_MS = 10_000;
 const CLOSED_STREAM_PROFILE = PROFILES.find((profile) => profile.id === "phone-portrait");
 
@@ -2907,7 +2913,11 @@ async function runClosedStream(browser, engineId, origin) {
       "the next reconnect's summary refresh");
     const startedAt = Date.now();
     const target = await pressApp(frame, ".taskbar-item[data-target]");
+    const repliesBeforeRelease = fixture.summaryReplies;
     releaseHeldSummaries();
+    await waitFor(() => fixture.summaryReplies > repliesBeforeRelease, CLOSED_STREAM_REFRESH_TIMEOUT_MS,
+      "the reconnect's summary refresh to land during the Dock hold");
+    const summaryRepliesDuringHold = fixture.summaryReplies - repliesBeforeRelease;
     await sleep(Math.max(0, LONG_PRESS_HOLD_MS - (Date.now() - startedAt)));
     const tileRemovedAfterMs = await frame.evaluate(() => window.__smokeTileRemovedAfterMs);
     await frame.evaluate(() => window.__smokeReleaseLongPress());
@@ -2925,7 +2935,16 @@ async function runClosedStream(browser, engineId, origin) {
     await screenshot(page, dir, "closed-stream-dock-hold");
     const windowsAfter = await frame.locator(".window").count();
     await pressEscape(frame);
-    return { engine: engineId, target, expectedTitle, tileRemovedAfterMs, menu, windowsBefore, windowsAfter };
+    return {
+      engine: engineId,
+      target,
+      expectedTitle,
+      summaryRepliesDuringHold,
+      tileRemovedAfterMs,
+      menu,
+      windowsBefore,
+      windowsAfter,
+    };
   } finally {
     fixture.closeEventStream = false;
     releaseHeldSummaries();
@@ -2935,15 +2954,18 @@ async function runClosedStream(browser, engineId, origin) {
 
 function closedStreamFailures(run) {
   const label = `${run.engine}/phone-portrait/closed-stream`;
-  if (run.tileRemovedAfterMs === null || run.tileRemovedAfterMs >= LONG_PRESS_MS) {
-    return [`${label}: the reconnect's summary refresh must redraw the Dock under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
-  }
   const failures = [];
+  if (run.summaryRepliesDuringHold < 1) {
+    failures.push(`${label}: the reconnect's summary refresh must land during the Dock hold. Got ${JSON.stringify(run)}`);
+  }
+  if (run.tileRemovedAfterMs !== null) {
+    failures.push(`${label}: the Dock press guard must keep the held tile connected during a summary refresh. Got ${JSON.stringify(run)}`);
+  }
   if (!run.menu.open || !run.menu.sheet || run.menu.title !== run.expectedTitle) {
-    failures.push(`${label}: a long-press held through a Dock redraw must open the held app's menu. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: a long-press held through a summary refresh must open the held app's menu. Got ${JSON.stringify(run)}`);
   }
   if (run.windowsAfter !== run.windowsBefore) {
-    failures.push(`${label}: the release after a long-press held through a Dock redraw must not launch the app. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: the release after a long-press held through a summary refresh must not launch the app. Got ${JSON.stringify(run)}`);
   }
   return failures;
 }
@@ -3077,10 +3099,10 @@ async function probePhoneBack(frame) {
       await frame.evaluate(() => history.back());
       return;
     }
-    await frame.evaluate(async () => {
-      const stage = await import(new URL("./shell-phone-stage.js?v=home-20261101d", location.href).href);
+    await frame.evaluate(async ({ stageSpec }) => {
+      const stage = await import(new URL(stageSpec, location.href).href);
       stage.closeTopStageLayer(document);
-    });
+    }, { stageSpec: shellModuleSpecifier("shell-phone-stage.js") });
   };
 
   await longPressDockApp(frame);
@@ -3125,15 +3147,15 @@ async function probePhoneBack(frame) {
   // exactly that layer must close (none open before or after but it) with Home
   // still here. Every Home host surface must be a registered layer, and every
   // registered layer needs an opener below, so Back cannot silently miss one.
-  const registry = await frame.evaluate(async () => {
-    const popovers = await import(new URL("./shell-popovers.js?v=home-20261101d", location.href).href);
-    const stage = await import(new URL("./shell-phone-stage.js?v=home-20261101d", location.href).href);
+  const registry = await frame.evaluate(async ({ popoversSpec, stageSpec }) => {
+    const popovers = await import(new URL(popoversSpec, location.href).href);
+    const stage = await import(new URL(stageSpec, location.href).href);
     const layers = popovers.registeredStageLayers().map(({ id, selector }) => ({ id, selector }));
     const registered = new Set(layers.map((layer) => document.querySelector(layer.selector)).filter(Boolean));
     const unregistered = stage.LAYER_HOST_SELECTORS
       .filter((selector) => document.querySelector(selector) && !registered.has(document.querySelector(selector)));
     return { layers, unregistered };
-  });
+  }, { popoversSpec: shellModuleSpecifier("shell-popovers.js"), stageSpec: shellModuleSpecifier("shell-phone-stage.js") });
   const layers = [];
   for (const { id, selector } of registry.layers) {
     const presence = await frame.evaluate((selector) => {
@@ -3184,22 +3206,22 @@ async function probePhoneBack(frame) {
 
   // A fullscreen Space with the bar's identity menu open: Back closes the
   // menu and nothing else; the Space stays fullscreen.
-  const fullscreenSetup = await frame.evaluate(async () => {
-    const core = await import(new URL("./shell-core.js?v=home-20261101d", location.href).href);
-    const stages = await import(new URL("./shell-stages.js?v=home-20261101d", location.href).href);
+  const fullscreenSetup = await frame.evaluate(async ({ coreSpec, stagesSpec }) => {
+    const core = await import(new URL(coreSpec, location.href).href);
+    const stages = await import(new URL(stagesSpec, location.href).href);
     const id = core.shellState.activeWindowId;
     if (!id) {
       return null;
     }
     stages.enterFullscreenStage(id);
     return { id };
-  });
+  }, { coreSpec: shellModuleSpecifier("shell-core.js"), stagesSpec: shellModuleSpecifier("shell-stages.js") });
   await sleep(SHEET_SETTLE_MS);
-  const readFullscreen = () => frame.evaluate(async (id) => {
-    const stages = await import(new URL("./shell-stages.js?v=home-20261101d", location.href).href);
+  const readFullscreen = () => frame.evaluate(async ({ id, stagesSpec }) => {
+    const stages = await import(new URL(stagesSpec, location.href).href);
     const active = stages.getActiveStageId();
     return { activeStage: active, fullscreen: Boolean(id) && !stages.isDesktopSpace(active) };
-  }, fullscreenSetup?.id || null);
+  }, { id: fullscreenSetup?.id || null, stagesSpec: shellModuleSpecifier("shell-stages.js") });
   await LAYER_OPENERS["identity-menu"].open(frame);
   await sleep(SHEET_SETTLE_MS);
   const fullscreenBefore = { ...(await readFullscreen()), menu: await readLayer(frame, "identity-menu") };
@@ -3208,10 +3230,10 @@ async function probePhoneBack(frame) {
   await sleep(SHEET_SETTLE_MS);
   const fullscreenAfter = { ...(await readFullscreen()), menu: await readLayer(frame, "identity-menu") };
   if (fullscreenSetup) {
-    await frame.evaluate(async (id) => {
-      const stages = await import(new URL("./shell-stages.js?v=home-20261101d", location.href).href);
+    await frame.evaluate(async ({ id, stagesSpec }) => {
+      const stages = await import(new URL(stagesSpec, location.href).href);
       stages.exitFullscreenStage(id);
-    }, fullscreenSetup.id);
+    }, { id: fullscreenSetup.id, stagesSpec: shellModuleSpecifier("shell-stages.js") });
     await sleep(SHEET_SETTLE_MS);
   }
 
@@ -3253,9 +3275,9 @@ async function probePhoneBack(frame) {
 // One registered layer as Back sees it: its own reported state (open while it
 // is on screen at all, leaving included), and the layers Back would count.
 function readLayer(frame, id) {
-  return frame.evaluate(async (id) => {
-    const popovers = await import(new URL("./shell-popovers.js?v=home-20261101d", location.href).href);
-    const stage = await import(new URL("./shell-phone-stage.js?v=home-20261101d", location.href).href);
+  return frame.evaluate(async ({ id, popoversSpec, stageSpec }) => {
+    const popovers = await import(new URL(popoversSpec, location.href).href);
+    const stage = await import(new URL(stageSpec, location.href).href);
     const layer = popovers.registeredStageLayers().find((entry) => entry.id === id);
     const state = layer ? stage.stageLayerState(layer, document) : "closed";
     return {
@@ -3265,7 +3287,7 @@ function readLayer(frame, id) {
       openLayers: stage.openStageLayers(document).map((entry) => entry.id),
       windows: Array.from(document.querySelectorAll(".window")).filter((node) => !node.classList.contains("hidden")).length,
     };
-  }, id);
+  }, { id, popoversSpec: shellModuleSpecifier("shell-popovers.js"), stageSpec: shellModuleSpecifier("shell-phone-stage.js") });
 }
 
 // Back settles when the layer's hide has really finished.
@@ -3292,10 +3314,11 @@ function setWelcome(frame, { open, yielded = false }) {
 }
 
 async function callShellModule(frame, file, call) {
-  await frame.evaluate(async ({ file, call }) => {
-    const module = await import(new URL(`./${file}?v=home-20261101d`, location.href).href);
+  const spec = shellModuleSpecifier(file);
+  await frame.evaluate(async ({ spec, call }) => {
+    const module = await import(new URL(spec, location.href).href);
     module[call]();
-  }, { file, call });
+  }, { spec, call });
 }
 
 // How a person opens each registered Back layer, keyed by its layer id.
@@ -3657,21 +3680,14 @@ const CAPSULE_TARGET_BASELINE = {
 };
 
 function shellFailures(run) {
-  const failures = [];
+  const failures = evaluateCapsuleFrameFailures(run, {
+    expectedTargets: FIRST_PARTY_APPS.map(([target]) => target),
+    expectedFormFactors: EXPECTED_CAPSULE_FORM_FACTOR,
+    targetBaselines: CAPSULE_TARGET_BASELINE,
+    minTargetPx: MIN_TARGET_PX,
+  });
   const baseline = BASELINE[run.profile] || {};
   for (const surface of run.surfaces) {
-    const layout = surface.capsuleLayout;
-    if (layout?.sharedTheme && layout.formFactor !== EXPECTED_CAPSULE_FORM_FACTOR[run.profile]) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
-    }
-    const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
-    if (capsuleLimit !== undefined && surface.capsule?.overflow) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule horizontal overflow`);
-    }
-    if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
-      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
-    }
     const limits = baseline[surface.surface];
     if (!limits) continue;
     const label = `${run.engine}/${run.profile}/${surface.surface}${surface.target ? `:${surface.target}` : ""}`;

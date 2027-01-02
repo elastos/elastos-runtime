@@ -330,7 +330,7 @@ function configureHomeRecoverySave() {
           if (query.focus === "update" && query.settings === "about") focusUpdateCard();
           if (query.settings === "security") {
             (query.recovery === "import" ? recoveryImportInput
-              : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton))?.focus();
+              : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton))?.focus();
           }
           ok = true;
         }
@@ -402,12 +402,13 @@ function focusRequestedSettingsAction() {
   }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
-    : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
+    : (recoveryProfileRequired ? recoveryProfileName : recoveryPasswordInput || recoveryDownloadButton);
   if (
     requestedSettingsActionFocused
     || requestedSettingsTab !== "security"
     || !action
     || action.disabled
+    || (action === recoveryPasswordInput && recoveryDownloadButton?.disabled)
   ) {
     return;
   }
@@ -1428,7 +1429,7 @@ function configurePasskeyAccess() {
 function configureAccountListPresses() {
   const accountControls = accountListNode.parentElement;
   const pointers = new Map(), keys = new Set(), waiters = new Set();
-  let releasePending = false, cancelClick = false;
+  let releasePending = false, cancelClick = false, blurCancel = false;
   function finishPress() {
     // Defer pending renders past this release event's listeners.
     releasePending = true;
@@ -1442,22 +1443,30 @@ function configureAccountListPresses() {
   waitForAccountListRelease = () => pointers.size || keys.size || releasePending
     ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
   accountControls.addEventListener('pointerdown', event => {
+    blurCancel = false;
     const control = event.target.closest('button, a') || event.target;
     pointers.set(event.pointerId, control);
     control.setPointerCapture(event.pointerId);
   }, true);
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(type, event => {
     const control = pointers.get(event.pointerId);
-    if (!control) return;
+    if (!control) {
+      if (type === 'pointerup' && blurCancel) setTimeout(() => { blurCancel = false; }, 0);
+      return;
+    }
     if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
     pointers.delete(event.pointerId); finishPress();
   }, true);
   accountControls.addEventListener('click', event => {
-    if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
+    if ((cancelClick || blurCancel) && event.detail) {
+      blurCancel = false;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
   }, true);
   accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
   document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
-  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  window.addEventListener('blur', () => {if (pointers.size) blurCancel = true; pointers.clear(); keys.clear(); finishPress();});
   accountControls.addEventListener('focusout', event => {
     if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
   });

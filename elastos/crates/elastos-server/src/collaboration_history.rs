@@ -13,6 +13,7 @@ use elastos_runtime::provider::{
     ProviderRegistry, ProviderTransfer, ResourceRequest, ResourceResponse,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::collaboration_core::{
     MAX_CONVERSATION_HISTORY_BYTES, MAX_CONVERSATION_HISTORY_MESSAGES,
@@ -24,8 +25,12 @@ use crate::collaboration_product::{CollaborationChatProductPort, CHAT_SERVICE};
 
 pub(crate) const HISTORY_PROVIDER: &str = "collaboration.history";
 const HISTORY_OP: &str = "read";
-const REQUEST_SCHEMA: &str = "elastos.collaboration.history-request/v1";
-const RESPONSE_SCHEMA: &str = "elastos.collaboration.history-response/v1";
+const LEGACY_REQUEST: &str = "elastos.collaboration.history-request/v1";
+const LEGACY_RESPONSE: &str = "elastos.collaboration.history-response/v1";
+const REQUEST_SCHEMA: &str = "elastos.collaboration.history-request/v2";
+const RESPONSE_SCHEMA: &str = "elastos.collaboration.history-response/v2";
+const LEGACY_WINDOW_SECS: u64 = 24 * 60 * 60;
+type Revision = [u8; 32];
 const MAX_REQUEST_BYTES: usize = MAX_COLLABORATION_ENVELOPE_BYTES * 6 + 2_048;
 // The retained envelope-array byte bound plus fixed scope/endpoint metadata.
 pub(crate) const MAX_HISTORY_RESPONSE_BYTES: usize = MAX_CONVERSATION_HISTORY_BYTES + 4_096;
@@ -67,6 +72,9 @@ struct HistoryInner {
 #[derive(Default)]
 struct HistoryPeerRound {
     endpoints: Vec<String>,
+    // Only echo a peer's own last verified batch to that peer. Never send a
+    // read cursor or a list of posts received from other Homes.
+    revisions: std::collections::BTreeMap<String, Revision>,
     next: usize,
     available: bool,
 }
@@ -143,6 +151,8 @@ struct HistoryRequest {
     conversation_id: String,
     sender_service: String,
     presence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_unchanged: Option<Revision>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +164,12 @@ struct HistoryResponse {
     sender_service: String,
     endpoint_did: String,
     envelopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchanged: Option<Revision>,
+}
+
+fn revision(encoded_envelopes: &[u8]) -> Revision {
+    Sha256::digest(encoded_envelopes).into()
 }
 
 impl CollaborationHistoryService {
@@ -199,6 +215,7 @@ impl CollaborationHistoryService {
             conversation_id: conversation_id.to_string(),
             sender_service: CHAT_SERVICE.to_string(),
             presence: presence.into_envelope(),
+            if_unchanged: None,
         }
     }
 
@@ -210,7 +227,9 @@ impl CollaborationHistoryService {
     ) -> anyhow::Result<HistoryResponse> {
         self.inner.product.community_membership().require_joined()?;
         let (network, conversation) = self.inner.product.history_scope();
-        if request.schema != REQUEST_SCHEMA
+        let legacy = request.schema == LEGACY_REQUEST;
+        if (legacy && request.if_unchanged.is_some())
+            || (!legacy && request.schema != REQUEST_SCHEMA)
             || request.op != HISTORY_OP
             || request.network_id != network
             || request.conversation_id != conversation
@@ -224,15 +243,33 @@ impl CollaborationHistoryService {
             source,
             now,
         )?;
-        let envelopes = self
-            .inner
-            .product
-            .retained_history(now)?
+        // A v1 Home rejects the entire batch if even one post is too old.
+        let originals = if legacy {
+            self.inner
+                .product
+                .history_for_peer(now, LEGACY_WINDOW_SECS)?
+        } else {
+            self.inner.product.retained_history(now)?
+        };
+        let mut envelopes = originals
             .into_iter()
             .map(String::from_utf8)
             .collect::<Result<Vec<_>, _>>()?;
+        let unchanged = match request.if_unchanged {
+            Some(known) if known == revision(&serde_json::to_vec(&envelopes)?) => {
+                envelopes.clear();
+                Some(known)
+            }
+            _ => None,
+        };
         let response = HistoryResponse {
-            schema: RESPONSE_SCHEMA.to_string(),
+            schema: if legacy {
+                LEGACY_RESPONSE
+            } else {
+                RESPONSE_SCHEMA
+            }
+            .to_string(),
+            unchanged,
             network_id: network.to_string(),
             conversation_id: conversation.to_string(),
             sender_service: CHAT_SERVICE.to_string(),
@@ -256,16 +293,28 @@ impl CollaborationHistoryService {
         }
         let response: HistoryResponse = serde_json::from_value(response)?;
         let (network, conversation) = self.inner.product.history_scope();
-        if response.schema != RESPONSE_SCHEMA
+        let legacy = response.schema == LEGACY_RESPONSE;
+        let encoded = serde_json::to_vec(&response.envelopes)?;
+        if (!legacy && response.schema != RESPONSE_SCHEMA)
             || response.network_id != network
             || response.conversation_id != conversation
             || response.sender_service != CHAT_SERVICE
             || response.endpoint_did != expected_endpoint
             || response.envelopes.len() > MAX_CONVERSATION_HISTORY_MESSAGES
-            || serde_json::to_vec(&response.envelopes)?.len() > MAX_CONVERSATION_HISTORY_BYTES
+            || encoded.len() > MAX_CONVERSATION_HISTORY_BYTES
         {
             anyhow::bail!("history response has an invalid scope or bounds");
         }
+        if let Some(known) = response.unchanged {
+            if legacy
+                || !response.envelopes.is_empty()
+                || self.last_revision(expected_endpoint)? != Some(known)
+            {
+                anyhow::bail!("history response has an invalid revision");
+            }
+            return Ok(());
+        }
+        let received = revision(&encoded);
         let messages = response
             .envelopes
             .into_iter()
@@ -273,7 +322,28 @@ impl CollaborationHistoryService {
             .collect::<Vec<_>>();
         self.inner
             .product
-            .project_history(&self.inner.data_root, &messages, now)
+            .project_history(&self.inner.data_root, &messages, now)?;
+        // A failed validation or local write must always be retried in full.
+        let mut round = self
+            .inner
+            .peers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history peer cursor is unavailable"))?;
+        if !legacy && round.endpoints.iter().any(|id| id == expected_endpoint) {
+            round
+                .revisions
+                .insert(expected_endpoint.to_string(), received);
+        }
+        Ok(())
+    }
+
+    fn last_revision(&self, endpoint: &str) -> anyhow::Result<Option<Revision>> {
+        let round = self
+            .inner
+            .peers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history peer cursor is unavailable"))?;
+        Ok(round.revisions.get(endpoint).copied())
     }
 
     /// Runs a pass only when this Home has a reason to ask. The Runtime calls
@@ -325,6 +395,12 @@ impl CollaborationHistoryService {
             .lock()
             .map_err(|_| anyhow::anyhow!("history cadence is unavailable"))? =
             HistoryCadence::default();
+        *self
+            .inner
+            .peers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history peer cursor is unavailable"))? =
+            HistoryPeerRound::default();
         Ok(())
     }
 
@@ -393,8 +469,7 @@ impl CollaborationHistoryService {
             if round.endpoints != endpoints {
                 *round = HistoryPeerRound {
                     endpoints,
-                    next: 0,
-                    available: false,
+                    ..Default::default()
                 };
             }
             let start = round.next;
@@ -406,51 +481,22 @@ impl CollaborationHistoryService {
         };
         let mut available = false;
         for peer in remote {
-            // Each peer is a separate disclosure. The previous peer can take
-            // seconds to reply; its authorization never carries to this send.
-            let OwnHistoryPresence::Usable(own) = self
-                .inner
-                .presence
-                .own_history_presence(now_secs().max(now))
-                .await?
-            else {
-                self.inner.product.set_history_unavailable(NOT_SHOWN_DETAIL);
-                return Ok(false);
-            };
-            let request = serde_json::to_value(self.request(own))?;
-            // History reads have no remote effect. A lost response can be
-            // abandoned safely, and the next scheduled pass retries normally.
-            let response = tokio::time::timeout(
-                PEER_TIMEOUT,
-                self.inner.registry.invoke_provider(ProviderInvocation {
-                    source: HISTORY_PROVIDER.to_string(),
-                    target: HISTORY_PROVIDER.to_string(),
-                    op: HISTORY_OP.to_string(),
-                    request,
-                    transfer: ProviderTransfer::Json,
-                    range: None,
-                    progress: None,
-                    transport: ProviderInvocationTransport::Carrier(
-                        ProviderCarrierRoute::PeerDid {
-                            peer_did: peer.endpoint_did.clone(),
-                            timeout_ms: Some(PEER_TIMEOUT.as_millis() as u64),
-                            reply_wait_ms: None,
-                        },
-                    ),
-                }),
-            )
-            .await;
-            let Ok(Ok(mut response)) = response else {
-                continue;
-            };
-            if let Some(object) = response.as_object_mut() {
-                object.remove("_runtime_transfer");
-            }
-            if self
-                .apply_response(response, &peer.endpoint_did, now)
-                .is_ok()
+            // A legacy retry shares this peer's original time budget.
+            match tokio::time::timeout(PEER_TIMEOUT, self.fetch_peer(&peer.endpoint_did, now)).await
             {
-                available = true;
+                Ok(Ok(Some(reply))) => {
+                    if self
+                        .apply_response(reply, &peer.endpoint_did, now_secs().max(now))
+                        .is_ok()
+                    {
+                        available = true;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    self.inner.product.set_history_unavailable(NOT_SHOWN_DETAIL);
+                    return Ok(false);
+                }
+                _ => continue,
             }
         }
         let mut round = self
@@ -468,6 +514,68 @@ impl CollaborationHistoryService {
             round.available = false;
         }
         Ok(available)
+    }
+
+    async fn fetch_peer(
+        &self,
+        endpoint: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        for legacy in [false, true] {
+            // Recheck the grant for every disclosure, even after a v2 refusal.
+            self.inner.product.community_membership().require_joined()?;
+            let OwnHistoryPresence::Usable(own) = self
+                .inner
+                .presence
+                .own_history_presence(now_secs().max(now))
+                .await?
+            else {
+                return Ok(None);
+            };
+            let mut request = self.request(own);
+            if legacy {
+                request.schema = LEGACY_REQUEST.to_string();
+            } else {
+                request.if_unchanged = self.last_revision(endpoint)?;
+            }
+            let result = self
+                .inner
+                .registry
+                .invoke_provider(ProviderInvocation {
+                    source: HISTORY_PROVIDER.to_string(),
+                    target: HISTORY_PROVIDER.to_string(),
+                    op: HISTORY_OP.to_string(),
+                    request: serde_json::to_value(request)?,
+                    transfer: ProviderTransfer::Json,
+                    range: None,
+                    progress: None,
+                    transport: ProviderInvocationTransport::Carrier(
+                        ProviderCarrierRoute::PeerDid {
+                            peer_did: endpoint.to_string(),
+                            timeout_ms: Some(PEER_TIMEOUT.as_millis() as u64),
+                            reply_wait_ms: None,
+                        },
+                    ),
+                })
+                .await;
+            let mut reply = match result {
+                Err(ProviderError::Provider(_)) if !legacy => continue,
+                result => result?,
+            };
+            if let Some(object) = reply.as_object_mut() {
+                object.remove("_runtime_transfer");
+            }
+            let expected = if legacy {
+                LEGACY_RESPONSE
+            } else {
+                RESPONSE_SCHEMA
+            };
+            if reply.get("schema").and_then(serde_json::Value::as_str) != Some(expected) {
+                anyhow::bail!("unexpected Community history response version");
+            }
+            return Ok(Some(reply));
+        }
+        anyhow::bail!("Community history peer is unavailable")
     }
 }
 
@@ -717,11 +825,18 @@ mod tests {
             .unwrap()
     }
 
+    #[derive(Clone, Copy)]
+    enum PeerBehavior {
+        Current,
+        Legacy,
+        Stalled,
+    }
+
     struct Plane {
         source: String,
         peers: BTreeMap<String, Arc<ProviderRegistry>>,
         calls: Mutex<Vec<String>>,
-        stall: bool,
+        behavior: PeerBehavior,
     }
 
     #[async_trait::async_trait]
@@ -736,8 +851,17 @@ mod tests {
                 panic!("history selects verified Profile endpoint");
             };
             self.calls.lock().unwrap().push(peer_did.clone());
-            if self.stall {
-                std::future::pending::<()>().await;
+            match self.behavior {
+                PeerBehavior::Stalled => std::future::pending::<()>().await,
+                PeerBehavior::Legacy => {
+                    if request["schema"] != LEGACY_REQUEST {
+                        return Err(ProviderError::Provider(
+                            "Carrier provider invocation peer_did route failed: failed".into(),
+                        ));
+                    }
+                    assert!(request.get("if_unchanged").is_none());
+                }
+                PeerBehavior::Current => {}
             }
             let remote = self
                 .peers
@@ -760,7 +884,7 @@ mod tests {
             &b,
             "missed-community-message",
             "original history",
-            now - 600,
+            now - 29 * 86_400,
         );
         assert!(a
             .product
@@ -772,7 +896,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::from([(b.product.local_device_did(), b.registry.clone())]),
             calls: Mutex::new(Vec::new()),
-            stall: false,
+            behavior: PeerBehavior::Current,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         let session = crate::room_service::start_local_runtime_session(
@@ -782,15 +906,20 @@ mod tests {
             "test",
         )
         .unwrap();
-        a.service.fetch_once(now).await.unwrap();
-        a.service.fetch_once(now).await.unwrap();
+        assert!(a.service.fetch_once(now).await.unwrap());
+        let endpoint = b.product.local_device_did();
+        let known = a.service.last_revision(&endpoint).unwrap().unwrap();
+        assert!(a.service.fetch_once(now).await.unwrap());
+        assert_eq!(a.service.last_revision(&endpoint).unwrap(), Some(known));
+        a.service.reset_cadence().unwrap();
+        assert_eq!(a.service.last_revision(&endpoint).unwrap(), None);
         let poll = a
             .product
             .conversation_poll(a.root.path(), &session.token, 0)
             .unwrap();
         assert_eq!(poll.objects.len(), 1);
         assert_eq!(poll.objects[0].body.as_deref(), Some("original history"));
-        assert_eq!(poll.objects[0].created_at, now - 600);
+        assert_eq!(poll.objects[0].created_at, now - 29 * 86_400);
         assert_eq!(
             a.product.retained_history(now).unwrap(),
             vec![bytes.clone()]
@@ -822,6 +951,82 @@ mod tests {
             .test_core()
             .accept_incoming_from_signed_source_for_test(&bytes, now)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn history_versions_keep_recent_posts_and_skip_only_an_unchanged_batch() {
+        let now = now_secs();
+        let a = fixture("history-window", "community", now).await;
+        let b = fixture("history-window", "community", now).await;
+        let endpoint = a.product.local_device_did();
+        let older = store_chat(&b, "older", "missed last week", now - 7 * 86_400);
+        let recent = store_chat(&b, "recent", "missed today", now - 300);
+        let mut request = a.service.request(unchecked(&a));
+        let full = b.service.receive(request.clone(), &endpoint, now).unwrap();
+        assert_eq!(
+            full.envelopes,
+            [older, recent.clone()].map(|v| String::from_utf8(v).unwrap())
+        );
+        let known = revision(&serde_json::to_vec(&full.envelopes).unwrap());
+        request.if_unchanged = Some(known);
+        let same = b.service.receive(request.clone(), &endpoint, now).unwrap();
+        assert_eq!(same.unchanged, Some(known));
+        assert!(same.envelopes.is_empty());
+        // A different reader or a restarted Home has no matching successful read.
+        assert!(a
+            .service
+            .apply_response(
+                serde_json::to_value(&same).unwrap(),
+                &b.product.local_device_did(),
+                now
+            )
+            .is_err());
+        // Expired presence still prevents a conditional read.
+        assert!(b
+            .service
+            .receive(request.clone(), &endpoint, now + 46)
+            .is_err());
+        let late = store_chat(&b, "late", "same timestamp", now - 300);
+        let changed = b.service.receive(request.clone(), &endpoint, now).unwrap();
+        assert_eq!(changed.unchanged, None);
+        assert_eq!(changed.envelopes.len(), 3);
+        assert!(changed.envelopes.iter().any(|v| v.as_bytes() == late));
+        request.schema = LEGACY_REQUEST.into();
+        assert!(b.service.receive(request.clone(), &endpoint, now).is_err());
+        request.if_unchanged = None;
+        assert!(serde_json::to_value(&request)
+            .unwrap()
+            .get("if_unchanged")
+            .is_none());
+        let legacy = b.service.receive(request, &endpoint, now).unwrap();
+        assert_eq!(legacy.schema, LEGACY_RESPONSE);
+        assert_eq!(legacy.envelopes.len(), 2);
+        assert!(legacy.envelopes.iter().any(|v| v.as_bytes() == recent));
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("unchanged")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_home_can_still_supply_recent_posts() {
+        let now = now_secs();
+        let a = fixture("history-legacy", "community", now).await;
+        let b = fixture("history-legacy", "community", now).await;
+        let recent = store_chat(&b, "recent", "missed today", now - 600);
+        observe(&a, &b, now);
+        let endpoint = b.product.local_device_did();
+        let plane = Arc::new(Plane {
+            source: a.product.local_device_did(),
+            peers: BTreeMap::from([(endpoint.clone(), b.registry.clone())]),
+            calls: Mutex::new(Vec::new()),
+            behavior: PeerBehavior::Legacy,
+        });
+        a.registry.set_carrier_invoker(plane.clone()).await;
+        assert!(a.service.fetch_once(now).await.unwrap());
+        assert_eq!(plane.calls.lock().unwrap().len(), 2);
+        assert_eq!(a.service.last_revision(&endpoint).unwrap(), None);
+        assert_eq!(a.product.retained_history(now).unwrap(), vec![recent]);
     }
 
     #[tokio::test]
@@ -1122,7 +1327,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::from([(last.product.local_device_did(), last.registry.clone())]),
             calls: Mutex::new(Vec::new()),
-            stall: false,
+            behavior: PeerBehavior::Current,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         a.service.fetch_once(now).await.unwrap();
@@ -1161,7 +1366,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::from([(b.product.local_device_did(), b.registry.clone())]),
             calls: Mutex::new(Vec::new()),
-            stall: false,
+            behavior: PeerBehavior::Current,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         a.service.fetch_once(now).await.unwrap();
@@ -1386,7 +1591,12 @@ mod tests {
     #[tokio::test]
     async fn each_history_peer_revalidates_after_hidden_or_epoch() {
         let now = now_secs();
-        for hidden in [false, true] {
+        for (hidden, behavior) in [
+            (false, PeerBehavior::Current),
+            (true, PeerBehavior::Current),
+            (false, PeerBehavior::Legacy),
+            (true, PeerBehavior::Legacy),
+        ] {
             let a = fixture("history-between-peers", "community", now).await;
             let b = fixture("history-between-peers", "community", now).await;
             let c = fixture("history-between-peers", "community", now).await;
@@ -1399,7 +1609,7 @@ mod tests {
                     (c.product.local_device_did(), c.registry.clone()),
                 ]),
                 calls: Mutex::new(Vec::new()),
-                stall: false,
+                behavior,
             });
             a.registry
                 .set_carrier_invoker(Arc::new(ChangeAfterFirstRequest {
@@ -1415,7 +1625,7 @@ mod tests {
             assert_eq!(
                 plane.calls.lock().unwrap().len(),
                 1,
-                "second peer must receive no request"
+                "a grant change prevents both a legacy retry and a second peer request"
             );
             assert_eq!(
                 a.product
@@ -1655,7 +1865,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::from([(b.product.local_device_did(), b.registry.clone())]),
             calls: Mutex::new(Vec::new()),
-            stall: false,
+            behavior: PeerBehavior::Current,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         let asks = || plane.calls.lock().unwrap().len();
@@ -1685,7 +1895,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::from([(b.product.local_device_did(), b.registry.clone())]),
             calls: Mutex::new(Vec::new()),
-            stall: false,
+            behavior: PeerBehavior::Current,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         let asks = || plane.calls.lock().unwrap().len();
@@ -1764,7 +1974,7 @@ mod tests {
             source: a.product.local_device_did(),
             peers: BTreeMap::new(),
             calls: Mutex::new(Vec::new()),
-            stall: true,
+            behavior: PeerBehavior::Stalled,
         });
         a.registry.set_carrier_invoker(plane.clone()).await;
         let start = tokio::time::Instant::now();

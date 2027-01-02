@@ -22,7 +22,7 @@ worker processes before they are admitted
 ([World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)).
 
 Providers run as native operating-system processes with the Runtime user's
-rights. Only the model provider is partly confined. The trusted shell helper
+rights. Only the model provider and the protected-content decrypt provider are partly confined. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
@@ -40,6 +40,12 @@ sharing ends the Home's sharing and survives a restart; copies that other
 nodes keep stay public. Protected ciphertext stays in the private store, which
 runs offline
 ([Public Metadata Store](docs/CONTENT_AVAILABILITY.md#public-metadata-store)).
+
+When protected content is enabled and no custom, served, or known custody pool
+is configured, Home contacts and pins the deployment's default custody pool at
+startup so Creator and Marketplace reflect pool availability. Automatic startup
+pinning never publishes content or enrolls the Home as a custody host; set
+`ELASTOS_DISABLE_DEFAULT_CUSTODY_POOL_AUTOCONNECT=1` to disable it.
 
 The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
 records the remaining gates. Source checks describe this source tree. Accepted
@@ -314,7 +320,47 @@ Runtime validates signed capability tokens against the caller, action,
 resource, epoch, revocation and token constraints. It checks principal and
 session authority separately. Carrier authenticates transport endpoints;
 Runtime verifies product identity and signed message authority before exposing
-typed app projections. These checks complement the current browser boundary
-and do not establish provider process confinement or a separate Home authority.
+typed app projections.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full trust model.
+For protected content (`LocalProviderV1` in `2.1.0+`), encrypted media delivery
+is separated from threshold key custody:
+
+- **Dedicated sandboxed decrypt boundary (`capsules/protected-content-decrypt-provider`):**
+  The local decrypt provider is the sole boundary that holds ephemeral key
+  shares and reconstructs content keys. On Unix it clears core-dump limits
+  (`RLIMIT_CORE = 0`), and on Linux it additionally clears process dumpability
+  (`PR_SET_DUMPABLE = 0`). On macOS, when Runtime itself already runs inside an
+  outer Seatbelt sandbox, macOS forbids nested `sandbox_apply()`, so the decrypt
+  child inherits the outer Seatbelt profile while enforcing `RLIMIT_CORE = 0`,
+  `FD_CLOEXEC`, `RLIMIT_NOFILE = 0`, and `PT_DENY_ATTACH`. On Linux, Landlock
+  filesystem restriction is applied when supported by the host kernel and
+  skipped only on `ENOSYS`/`EOPNOTSUPP`, while `PR_SET_NO_NEW_PRIVS`,
+  `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, and the Seccomp-BPF filter remain
+  mandatory; unsupported platforms fail closed (Linux file-descriptor confinement
+  uses `close_range(CLOSE_RANGE_CLOEXEC)`, requiring Linux 5.11+; older kernels
+  fail closed for protected playback). `elastos-server`, browser JS, application capsules, and playback-Home disk persistence never hold custody keys or raw content encryption keys (pool-holder Homes persist encrypted node shares in owner-only custody storage).
+- **dKMS quorum & corroborated chain rights:** A 2-of-3 custody quorum releases
+  X-Wing-sealed key material only after validating signed Runtime release
+  operations (`V2Direct` for `LocalProviderV1`, `V2` for legacy `PoolServedV2`)
+  and corroborated `Head` (`latest`, `requireCanonical: true`) chain rights
+  across at least two independent RPC sources (`chain-provider` performs a fresh
+  corroborated `Head` read for every key release; no rights cache is used for
+  key-release evidence).
+  Viewing sessions remain bounded and renewable (`<= 30 minutes`).
+- **Base security parity and honest trust-model delta vs RC4 (`PoolServedV2`):**
+  `LocalProviderV1` preserves Base parity for capability confinement, Carrier
+  authentication, non-extractability from browser JS/`elastos-server`/disk, 2-of-3
+  dKMS authorization, and bounded renewable sessions. Historical RC4
+  `PoolServedV2` assets retain remote trusted-pool execution with strict
+  anti-downgrade enforcement (`ProtectionExecutionPolicyV1`). Compared to
+  `PoolServedV2` (where decrypted frames are assembled on remote pool nodes),
+  `LocalProviderV1` keeps encrypted bytes local and decrypts inside the local
+  sandboxed provider process; consequently, a root/privileged attacker on the
+  buyer's own host OS could inspect local decrypt-provider memory during an
+  active session. Future isolation tiers (`PlaybackIsolationTierV1`:
+  `NativeSandboxed = 1`, `MicroVmIsolated = 2`, `HardwareAttested = 3`, tracked
+  under `#467`/`#662`) evolve behind the same provider contract without altering
+  apps, content distribution, or dKMS.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+[docs/PROTECTED_CONTENT.md](docs/PROTECTED_CONTENT.md) for the full trust model.

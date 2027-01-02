@@ -638,6 +638,24 @@ pub(crate) fn update_runtime_market_purchase(
     })
 }
 
+/// Decode a persisted `RuntimeMarketPurchaseRecord`, stripping the legacy
+/// display-only `item_title` written by intermediate RC5 development builds
+/// while keeping `#[serde(deny_unknown_fields)]` strict for every other field.
+fn deserialize_runtime_market_purchase_bytes(
+    bytes: &[u8],
+) -> anyhow::Result<RuntimeMarketPurchaseRecord> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(legacy_title) = object.get("item_title") {
+            if !legacy_title.is_string() && !legacy_title.is_null() {
+                anyhow::bail!("Runtime market purchase is invalid");
+            }
+            object.remove("item_title");
+        }
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
 pub(crate) fn load_runtime_market_purchase(
     data_dir: &Path,
     principal_id: &str,
@@ -652,7 +670,7 @@ pub(crate) fn load_runtime_market_purchase(
     let mut file = open_owner_only_runtime_record_file(&path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let record: RuntimeMarketPurchaseRecord = serde_json::from_slice(&bytes)?;
+    let record = deserialize_runtime_market_purchase_bytes(&bytes)?;
     if record.schema != RUNTIME_MARKET_PURCHASE_SCHEMA_V1
         || record.principal_id != principal_id
         || matches!(
@@ -688,7 +706,7 @@ pub(crate) fn load_runtime_market_purchase_by_key(
     let mut file = open_owner_only_runtime_record_file(&path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let record: RuntimeMarketPurchaseRecord = serde_json::from_slice(&bytes)?;
+    let record = deserialize_runtime_market_purchase_bytes(&bytes)?;
     if record.schema != RUNTIME_MARKET_PURCHASE_SCHEMA_V1
         || record.principal_id != principal_id
         || record.item.chain_namespace != chain_namespace
@@ -737,76 +755,55 @@ pub(crate) fn retire_runtime_market_purchase(
     })
 }
 
-/// Every completed market purchase this principal holds. Unreadable records
-/// are skipped: this answers a display question (the catalog's access state),
-/// and a record that cannot be read is not one this Home can stand behind.
-pub(crate) fn completed_runtime_market_purchases(
+/// Archive a completed market purchase record to `<principal_dir>/history/`
+/// and remove the active slot so a former owner whose on-chain access ended
+/// can make a fresh purchase without losing historical payment evidence.
+///
+/// Only runs under the principal's exclusive lock and ONLY when the on-disk
+/// record is `expected_attempt_id` and `Complete`. Never touches `Pending`.
+pub(crate) fn archive_completed_runtime_market_purchase(
     data_dir: &Path,
     principal_id: &str,
-) -> Vec<RuntimeMarketPurchaseRecord> {
-    let directory = data_dir
-        .join(RUNTIME_MARKET_PURCHASE_ROOT)
-        .join(runtime_market_purchase_principal_hash(principal_id));
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
-    };
-    let mut completed = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
+    item: &RuntimeMarketItem,
+    expected_attempt_id: &str,
+) -> anyhow::Result<bool> {
+    item.validate()?;
+    with_runtime_market_purchase_lock(data_dir, principal_id, || {
+        let Some(current) = load_runtime_market_purchase(data_dir, principal_id, item)? else {
+            return Ok(false);
+        };
+        if current.attempt_id != expected_attempt_id
+            || !matches!(
+                current.progress,
+                RuntimeCustodyPurchaseProgress::Complete { .. }
+            )
+        {
+            return Ok(false);
         }
-        let record = open_owner_only_runtime_record_file(&path)
-            .ok()
-            .and_then(|mut file| {
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).ok()?;
-                serde_json::from_slice::<RuntimeMarketPurchaseRecord>(&bytes).ok()
-            })
-            .filter(|record| {
-                record.schema == RUNTIME_MARKET_PURCHASE_SCHEMA_V1
-                    && record.principal_id == principal_id
-                    && record.item.validate().is_ok()
-            });
-        match record {
-            Some(record)
-                if matches!(
-                    record.progress,
-                    RuntimeCustodyPurchaseProgress::Complete { .. }
-                ) =>
-            {
-                completed.push(record)
-            }
-            Some(_) => {}
-            // A record this Home wrote and can no longer read is damage, not
-            // a purchase in progress: said where an operator will see it.
-            None => tracing::warn!(
-                path = %path.display(),
-                "market purchase record unreadable; skipped"
-            ),
+        let path = runtime_market_purchase_path(data_dir, principal_id, item)?;
+        let mut file = open_owner_only_runtime_record_file(&path)?;
+        let mut raw_bytes = Vec::new();
+        file.read_to_end(&mut raw_bytes)?;
+        let stem = item.record_stem()?;
+        let history_dir = data_dir
+            .join(RUNTIME_MARKET_PURCHASE_ROOT)
+            .join(runtime_market_purchase_principal_hash(principal_id))
+            .join("history");
+        #[cfg(unix)]
+        ensure_owner_only_runtime_storage_parent(&history_dir)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&history_dir)?;
+        let archive_path = history_dir.join(format!("{stem}-{expected_attempt_id}.json"));
+        if archive_path.parent() != Some(history_dir.as_path()) {
+            anyhow::bail!("Runtime market purchase history path is invalid");
         }
-    }
-    completed
-}
-
-/// This principal's COMPLETED market purchase of the item keyed `(chain, ledger,
-/// token_id)` (D2), for a caller that names an item the way the chain does
-/// and so knows neither its operative nor its KID.
-#[cfg(test)]
-pub(crate) fn load_completed_runtime_market_purchase_by_key(
-    data_dir: &Path,
-    principal_id: &str,
-    chain_namespace: &str,
-    ledger: &str,
-    token_id: &str,
-) -> anyhow::Result<Option<RuntimeMarketPurchaseRecord>> {
-    Ok(completed_runtime_market_purchases(data_dir, principal_id)
-        .into_iter()
-        .find(|record| {
-            record.item.chain_namespace == chain_namespace
-                && record.item.ledger.eq_ignore_ascii_case(ledger)
-                && record.item.token_id.eq_ignore_ascii_case(token_id)
-        }))
+        write_owner_only_bytes(&archive_path, &raw_bytes)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
 }
 
 /// What adoption achieved for a completed market purchase. Never a purchase

@@ -287,7 +287,7 @@ fn pool_failure_response_names_the_operation_hash() {
     );
     assert_eq!(
         failure.failure_audit_request_id().unwrap(),
-        operation.statement().audit_request_id()
+        operation.audit_request_id()
     );
     assert_eq!(
         failure.failure_code().unwrap(),

@@ -196,7 +196,8 @@ async fn audit_j4_f3a_a_member_counts_its_served_pools_members_as_content_holder
 
 /// J4-F5: the folder has no `metadata.json` (a legacy listing). One holder
 /// says so (`content_not_found`, final for a content-addressed folder); the
-/// other is offline. The read must be final, not "try again".
+/// other is offline. The read must end finally on `content_not_found` without
+/// stalling behind the unreachable holder, not "try again".
 #[tokio::test]
 async fn audit_j4_f5_a_folder_holders_not_found_is_final_even_when_another_holder_is_unreachable() {
     let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -218,7 +219,11 @@ async fn audit_j4_f5_a_folder_holders_not_found_is_final_even_when_another_holde
         }))
         .await
         .unwrap();
-    assert_eq!(invoker.asked.lock().unwrap().len(), 2, "both holders asked");
+    let asked = invoker.asked.lock().unwrap().len();
+    assert!(
+        (1..=2).contains(&asked),
+        "must stop once content_not_found arrives (asked {asked})"
+    );
     assert_eq!(
         response["code"], CARRIER_FETCH_FAILED_CODE,
         "J4-F5: a holder's content_not_found with the other holder offline reads as {response}"

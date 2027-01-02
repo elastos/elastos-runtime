@@ -1774,9 +1774,10 @@ fn home_room_role_label(role: crate::room_service::RoomRole) -> String {
 pub(super) fn home_notifications_summary(
     summary: crate::notifications::NotificationSummary,
 ) -> HomeNotificationsSummary {
-    HomeNotificationsSummary {
+    let mut notifications = HomeNotificationsSummary {
         unread_count: summary.unread_count,
         attention_count: summary.attention_count,
+        pending_count: 0,
         entries: summary
             .entries
             .into_iter()
@@ -1798,9 +1799,12 @@ pub(super) fn home_notifications_summary(
                 created_at: entry.created_at,
                 passkey_approval: entry.passkey_approval,
                 step_up_request: entry.step_up_request,
+                ..Default::default()
             })
             .collect(),
-    }
+    };
+    super::gateway_inbox::finalize_inbox_notifications(&mut notifications);
+    notifications
 }
 
 fn home_notification_severity(

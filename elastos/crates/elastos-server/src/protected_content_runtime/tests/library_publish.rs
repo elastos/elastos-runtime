@@ -17,6 +17,14 @@ async fn runtime_media_preparation_reuses_exact_settled_output_and_rejects_sourc
         .await
         .unwrap();
 
+    let mut stale = input.clone();
+    stale.expected_revision = Some("rev:different".to_string());
+    let changed = prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &stale)
+        .await
+        .expect_err("a replacement between stat and staging must never be excerpted");
+    assert!(changed.to_string().contains("revision precondition failed"));
+    assert!(provider.requests.lock().await.is_empty());
+
     let first = prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &input)
         .await
         .expect("first preparation must settle");
@@ -638,6 +646,7 @@ async fn runtime_custody_library_publish_retries_exactly_when_protect_never_disp
     )
     .unwrap();
     let source = RuntimeCustodyLibrarySourceInput {
+        expected_revision: None,
         listing: None,
         object_uri: retry_object_uri.clone(),
         principal_id: retry_principal.to_string(),

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
+import { runtimePageOwner, sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const browser = read("capsules/browser/browser/browser.js");
@@ -72,18 +73,25 @@ test("a reused chooser serial on a new page opens a distinct request", () => {
 
 test("late upload response does not update a replacement page", async () => {
   const f = client();
-  let respond;
+  const started = Promise.withResolvers();
   let projections = 0;
   Object.assign(f.context, {
-    currentDisplayMode: "fixture", fetchJson: async () => new Promise((resolve) => { respond = resolve; }),
+    currentPage: { page_id: "page-1", runtime_cleanup: { schema: "elastos.browser.cleanup-handle/v1", id: "first" } },
+    runtimePageOwner, sameRuntimePageOwner, currentPageGeneration: 1,
+    browserInputQueue: null, MAX_PENDING_BROWSER_INPUTS: 128, awaitDatachannelInputSettled: async () => {},
+    currentDisplayMode: "fixture", fetchJson: async () => new Promise(resolve => started.resolve(resolve)),
     recoverMissingRuntimePage: () => false,
     handleFileChooserFromStatus: () => { projections += 1; }, syncViewFromResponse: () => { projections += 1; },
   });
-  vm.runInContext(fn(browser, "sendBrowserInput"), f.context);
-  const pending = f.context.sendBrowserInput({ type: "file_upload", request_id: "file-chooser:1" });
+  for (const name of ["currentRuntimePageOwner", "dispatchBrowserInput", "sendBrowserInput"]) {
+    vm.runInContext(fn(browser, name), f.context);
+  }
+  const pending = f.context.handleLibraryFilePickerSelection(f.payload);
+  const respond = await Promise.race([started.promise, pending]);
+  assert.equal(typeof respond, "function");
   f.context.currentPage = { page_id: "page-2" };
   respond({ accepted: true, actual_url: "https://old.example/", file_upload: { request_id: "file-chooser:1" } });
-  await assert.rejects(pending, /file request changed/);
+  assert.equal(await pending, false, "Browser must decline the stale delivery");
   assert.equal(projections, 0);
   assert.deepEqual(f.context.currentPage, { page_id: "page-2" });
 });
@@ -150,4 +158,9 @@ test("an uncertain failed upload cannot replay an effect on the same chooser", a
   assert.equal(f.calls.filter((call) => call.method === "DOM.setFileInputFiles").length, 1);
 });
 
-assert(read("elastos/crates/elastos-server/src/api/gateway_browser.rs").includes("pub(super) event: serde_json::Value"), "existing Runtime event forwarding retains the chooser field");
+test("Runtime carries the complete chooser event to the page adapter", () => {
+  const protocol = read("elastos/crates/elastos-common/src/browser_protocol.rs");
+  const gateway = read("elastos/crates/elastos-server/src/api/gateway_browser.rs");
+  assert.match(protocol, /pub struct BrowserInputRequest\s*\{[^}]*pub event:\s*Value,/);
+  assert.match(gateway, /Json\(input\): Json<BrowserInputRequest>[\s\S]*?let event = input\.event;[\s\S]*?"elastos:\/\/browser-engine\/page\/input"[^}]*"event": event,/);
+});

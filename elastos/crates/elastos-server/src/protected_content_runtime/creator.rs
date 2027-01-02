@@ -250,12 +250,16 @@ pub(crate) const RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE: &str =
 pub(crate) enum RuntimeCustodyDownloadRefusal {
     /// The chain grants this account no access to the item.
     NoAccess,
+    /// The item has no ElastOS copy: it opens where it was protected, for
+    /// example on ela.city.
+    Foreign,
 }
 
 impl RuntimeCustodyDownloadRefusal {
     pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::NoAccess => "no_access",
+            Self::Foreign => "foreign",
         }
     }
 
@@ -268,6 +272,7 @@ impl std::fmt::Display for RuntimeCustodyDownloadRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::NoAccess => "the chain grants this account no access to the item",
+            Self::Foreign => "the item has no ElastOS copy",
         })
     }
 }
@@ -3158,7 +3163,7 @@ pub(super) fn verify_protected_content_dash_receipt(
 /// Object twin of `verify_protected_content_manifest_and_files`. Each fetched
 /// file is verified and dropped before the next one is fetched.
 /// The manifest of an object item names exactly its identity's files.
-pub(super) fn protected_content_object_manifest_files(
+pub(crate) fn protected_content_object_manifest_files(
     manifest: &crate::content::ContentObjectManifest,
     object_identity: &ChunkedPayloadObjectIdentityV1,
 ) -> anyhow::Result<Vec<crate::content::ContentObjectFile>> {
@@ -3699,6 +3704,9 @@ pub enum RuntimeMediaPreparationFailure {
     TranscodeFailed,
     Stalled,
     PartTooLarge,
+    PreviewTooLong,
+    PreviewFailed,
+    PreviewChanged,
 }
 
 impl RuntimeMediaPreparationFailure {
@@ -3709,6 +3717,8 @@ impl RuntimeMediaPreparationFailure {
             "transcode_failed" => Some(Self::TranscodeFailed),
             "stalled" => Some(Self::Stalled),
             "part_too_large" => Some(Self::PartTooLarge),
+            "preview_too_long" => Some(Self::PreviewTooLong),
+            "preview_failed" => Some(Self::PreviewFailed),
             _ => None,
         }
     }
@@ -3720,6 +3730,9 @@ impl RuntimeMediaPreparationFailure {
             Self::TranscodeFailed => "transcode_failed",
             Self::Stalled => "stalled",
             Self::PartTooLarge => "part_too_large",
+            Self::PreviewTooLong => "preview_too_long",
+            Self::PreviewFailed => "preview_failed",
+            Self::PreviewChanged => "preview_changed",
         }
     }
 
@@ -3737,6 +3750,9 @@ impl RuntimeMediaPreparationFailure {
             Self::Stalled => {
                 "Converting this file stopped making progress, so this Home ended it."
             }
+            Self::PreviewChanged => "This Home could not match the earlier listing to your preview choice. Check the earlier attempt or start over to change the clip.",
+            Self::PreviewTooLong => "Each track needs a known length longer than the preview. Choose a shorter clip or turn the preview off, then start over.",
+            Self::PreviewFailed => "This Home could not make a preview. Try a shorter clip or turn the preview off.",
             Self::PartTooLarge => {
                 "A converted part of this file is over the 2 MiB part limit, so this Home cannot protect it."
             }
@@ -3949,16 +3965,21 @@ pub(super) fn parse_runtime_media_segment_name(name: &str) -> anyhow::Result<u32
 pub(super) async fn invoke_runtime_media_provider_prepare(
     registry: &ProviderRegistry,
     operation_id: Digest32,
+    preview_seconds: Option<u16>,
 ) -> Result<RuntimePreparedMediaProviderOutputV2, RuntimeMediaProviderPrepareError> {
+    let mut request = json!({
+        "op": "prepare",
+        "operation_id": hex::encode(operation_id.as_bytes()),
+    });
+    if let Some(seconds) = preview_seconds {
+        request["preview_seconds"] = json!(seconds);
+    }
     let response = registry
         .invoke_provider(ProviderInvocation {
             source: RUNTIME_PROVIDER_ID.to_string(),
             target: MEDIA_PROVIDER_ID.to_string(),
             op: "prepare".to_string(),
-            request: json!({
-                "op": "prepare",
-                "operation_id": hex::encode(operation_id.as_bytes()),
-            }),
+            request,
             transfer: ProviderTransfer::Json,
             range: None,
             progress: None,

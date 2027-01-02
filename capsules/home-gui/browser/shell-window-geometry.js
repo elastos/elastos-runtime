@@ -299,6 +299,131 @@ export function attachWindowDrag(windowNode, handle, focusWindow, onWindowGeomet
   handle.addEventListener("pointercancel", stopDrag);
 }
 
+const IFRAME_WINDOW_DRAG_MESSAGE = "elastos:window-drag";
+
+export function bindIframeWindowDrag({
+  findWindowBySource,
+  focusWindow,
+  toggleWindowMaximize,
+  onWindowGeometryChange = null,
+}) {
+  let iframeDrag = null;
+
+  const finishIframeDrag = (phase) => {
+    if (!iframeDrag) {
+      return;
+    }
+    const { windowNode, snapTarget } = iframeDrag;
+    iframeDrag = null;
+    document.body.classList.remove("shell-iframe-dragging");
+    endShellInteraction();
+    if (phase === "end" && snapTarget) {
+      applyWindowSnap(windowNode, snapTarget);
+      focusWindow(windowNode.dataset.windowId);
+      if (typeof onWindowGeometryChange === "function") {
+        onWindowGeometryChange();
+      }
+      return;
+    }
+    hideWindowSnapPreview();
+    if (phase === "end" && typeof onWindowGeometryChange === "function") {
+      onWindowGeometryChange();
+    }
+  };
+
+  const handleMessage = (event) => {
+    const data = event?.data;
+    if (!data || data.type !== IFRAME_WINDOW_DRAG_MESSAGE) {
+      return;
+    }
+    const entry = findWindowBySource(event.source);
+    if (!entry || !entry.node) {
+      return;
+    }
+    const phase = data.phase;
+    if (phase === "focus") {
+      focusWindow(entry.id);
+      return;
+    }
+    if (phase === "dblclick") {
+      if (!isPhone()) {
+        toggleWindowMaximize(entry.id);
+      }
+      return;
+    }
+    if (phase === "start") {
+      if (isPhone()) {
+        return;
+      }
+      if (iframeDrag) {
+        finishIframeDrag("cancel");
+      }
+      hideWindowSnapPreview();
+      focusWindow(entry.id);
+      const frame = entry.frame || entry.node.querySelector("iframe");
+      const frameRect = (frame || entry.node).getBoundingClientRect();
+      const startPointerX = frameRect.left + (Number(data.clientX) || 0);
+      const startPointerY = frameRect.top + (Number(data.clientY) || 0);
+      let startBounds;
+      if (
+        entry.node.dataset.maximized === "true" ||
+        entry.node.dataset.browserMaximized === "true" ||
+        entry.node.dataset.snap
+      ) {
+        startBounds = restoreWindowForDrag(entry.node, startPointerX, startPointerY);
+      } else {
+        startBounds = normalWindowBounds(entry.node);
+      }
+      iframeDrag = {
+        entry,
+        windowNode: entry.node,
+        startLeft: startBounds.x,
+        startTop: startBounds.y,
+        startPointerX,
+        startPointerY,
+        snapTarget: null,
+      };
+      document.body.classList.add("shell-iframe-dragging");
+      beginShellInteraction();
+      registerStageGesture("window-geometry", () => finishIframeDrag("cancel"));
+      return;
+    }
+    if (phase === "move") {
+      if (!iframeDrag || iframeDrag.entry.id !== entry.id) {
+        return;
+      }
+      const dx = Number(data.dx);
+      const dy = Number(data.dy);
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+        return;
+      }
+      const bounds = partialDragBoundsForWindow(iframeDrag.windowNode.offsetWidth);
+      const left = safeClamp(iframeDrag.startLeft + dx, bounds.minX, bounds.maxX);
+      const top = safeClamp(iframeDrag.startTop + dy, bounds.minY, bounds.maxY);
+      iframeDrag.windowNode.style.left = `${left}px`;
+      iframeDrag.windowNode.style.top = `${top}px`;
+      const movedDistance = Math.hypot(dx, dy);
+      iframeDrag.snapTarget = movedDistance >= WINDOW_SNAP_ACTIVATION_DISTANCE
+        ? snapTargetForPointer(iframeDrag.startPointerX + dx, iframeDrag.startPointerY + dy)
+        : null;
+      showWindowSnapPreview(iframeDrag.snapTarget);
+      return;
+    }
+    if (phase === "end" || phase === "cancel") {
+      if (!iframeDrag || iframeDrag.entry.id !== entry.id) {
+        return;
+      }
+      finishIframeDrag(phase);
+    }
+  };
+
+  window.addEventListener("message", handleMessage);
+  return () => {
+    window.removeEventListener("message", handleMessage);
+    finishIframeDrag("cancel");
+  };
+}
+
 export function attachWindowResize(windowNode, focusWindow, onWindowGeometryChange = null) {
   for (const handle of windowNode.querySelectorAll(".window-resize-handle")) {
     let resizing = null;

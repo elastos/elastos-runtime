@@ -174,7 +174,7 @@ verify_public_library_assets() {
     assert_contains "Library api.js" "$api_js" "/api/provider/object/download/raw"
     assert_contains "Library api.js" "$api_js" "x-elastos-transfer-receipt"
     assert_contains "Library api.js" "$api_js" "XMLHttpRequest"
-    assert_contains "Library api.js" "$api_js" "too large for the current upload service"
+    assert_contains "Library api.js" "$api_js" "exceeds the 200 MiB upload limit"
     assert_not_contains "Library api.js" "$api_js" "/api/provider/library/upload"
     assert_not_contains "Library api.js" "$api_js" "/api/provider/library/download/raw"
     assert_contains "Library actions.js" "$actions_js" "uploadObject({"

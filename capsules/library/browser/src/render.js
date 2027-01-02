@@ -155,6 +155,9 @@ export function createLibraryRenderer({
       inTrash(object) ? '<span class="badge badge-trash">Trash</span>' : "",
     ].join("");
     const badgesMarkup = badges ? `<span class="badges">${badges}</span>` : "";
+    const openMarkup = !isDirectory(object) && isProtectedContent(object) && !isBlockedObject(object) && !inTrash(object)
+      ? `<button type="button" class="item-open-btn" data-action="open-item" data-uri="${escapeHtml(object.uri)}" aria-label="Open ${escapeHtml(object.name)}">Open</button>`
+      : "";
     item.innerHTML = `
       ${iconPlaceholder(iconFor(object), "file-icon")}
       <span class="item-name" data-name-uri="${escapeHtml(object.uri)}" title="${escapeHtml(object.name)}">${escapeHtml(object.name)}</span>
@@ -162,6 +165,7 @@ export function createLibraryRenderer({
       <span class="item-size">${escapeHtml(isDirectory(object) ? "-" : formatBytes(object.size))}</span>
       <span class="item-type">${escapeHtml(isDirectory(object) ? "Folder" : object.mime || "File")}</span>
       ${badgesMarkup}
+      ${openMarkup}
     `;
     state.objectNodeCache.set(object.uri, { signature, node: item });
     return item;

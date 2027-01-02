@@ -24,7 +24,10 @@ const expiredHandoffMessage = "Check your external wallet for the result. Runtim
 const marketRetryToken = "marketplace-market-retry-token";
 const marketDownToken = "marketplace-market-down-token";
 const marketUnpricedToken = "marketplace-unpriced-token";
-const marketCardRetryToken = "marketplace-card-retry-token";
+const marketCardOpenToken = "marketplace-card-open-token";
+const marketSortPaginationToken = "marketplace-sort-pagination-token";
+const marketNavLibraryToken = "marketplace-nav-library-token";
+const marketNavNoSubToken = "marketplace-nav-no-sub-token";
 const mediaCreatorMint = "a".repeat(64);
 const mediaPurchasedMint = "b".repeat(64);
 const mediaAvailableMint = "c".repeat(64);
@@ -37,6 +40,8 @@ const mediaMetadataCid = "QmX1KSGkt3fLX5GsuN7wVWrCj55PSnfbk4JJ2BTY2QRJ7F";
 const mediaBareMetadataCid = "QmUwdnvSofKYGnBSWwqtgnEJLWMPD9fDv9ZdvSrbFSg7ov";
 // What a creator hands out: `elastos://` and the listing package's CID.
 const importedListingUri = "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76";
+const importedPreviewCid = "Qm" + "T".repeat(44);
+const importedMetadataPath = `/content/${importedPreviewCid}/metadata.json`;
 const mediaPayToken = "0x1111111111111111111111111111111111111111";
 const mediaSellerAddress = "0x2222222222222222222222222222222222222222";
 const localMediaLedger = "0x2222222222222222222222222222222222222223";
@@ -60,6 +65,11 @@ const finalityFreshItem = {
   price: "5",
   payToken: mediaPayToken,
   publishedAt: finalityNowSecs - 120,
+  // The index lists no live offer and the market chain is unknown, so a Buy
+  // click reads the item's listing first -- the read Runtime answers
+  // `pending_finality` for.
+  offers: [],
+  cardAction: "buy",
 };
 // Published long ago, so its Buy starts enabled; Runtime still answers that
 // it is not final when it is pressed.
@@ -220,6 +230,7 @@ const marketInvalidStartLink = `elastos://Qm${"S".repeat(44)}`;
 // word: the scenario item, an item with a purchase in progress through the
 // other path (`current: null`), and two items this Home already holds.
 const marketScenarioLink = `elastos://Qm${"A".repeat(44)}`;
+const marketOtherAssetLink = `elastos://Qm${"X".repeat(44)}`;
 const marketNullRaceLink = `elastos://Qm${"B".repeat(44)}`;
 const marketPurchasedLink = `elastos://Qm${"C".repeat(44)}`;
 const marketCreatorLink = `elastos://Qm${"D".repeat(44)}`;
@@ -394,6 +405,8 @@ const firstLoadMarketItem = {
   price: "5",
   payToken: "0x1111111111111111111111111111111111111111",
   publishedAt: 1_760_000_000,
+  offers: [],
+  cardAction: "buy",
 };
 const firstLoadMarketItemId = `${firstLoadMarketItem.ledger}:${firstLoadMarketItem.tokenId}`;
 
@@ -662,15 +675,71 @@ async function serveCapsuleIcon(response, pathname) {
   response.end(body);
 }
 
-function buildShellDocument(appSrc) {
+function buildShellDocument(appSrc, { creatorLaunch = false } = {}) {
+  const initialListingNav = (() => {
+    try {
+      const listingUri = new URL(appSrc, "http://127.0.0.1").searchParams.get("listing_uri");
+      return typeof listingUri === "string" && listingUri.trim().length > 0;
+    } catch {
+      return false;
+    }
+  })();
+  const serializedAppSrc = JSON.stringify(appSrc);
+  const creatorFrameHtml = creatorLaunch
+    ? `<iframe id="creator" title="Creator" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" srcdoc="<button id='view-in-marketplace'>View in Marketplace</button><script>document.getElementById('view-in-marketplace').addEventListener('click', () => parent.postMessage({ type: 'fixture:creator-open-marketplace' }, '*'));<\/script>" style="display:block;border:0;width:100%;height:100vh"></iframe>`
+    : "";
   return `<!doctype html>
 <html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="margin:0">
-  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${appSrc}" style="border:0;width:100%;height:100vh"></iframe>
+  <iframe id="app" title="Marketplace" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" ${creatorLaunch ? "" : `src="${appSrc}"`} style="display:block;border:0;width:100%;height:100vh;${creatorLaunch ? "display:none" : ""}"></iframe>
+  ${creatorFrameHtml}
   <script>
+    const app = document.getElementById("app");
+    const creator = document.getElementById("creator");
+    const focusApp = () => {
+      if (!app) return;
+      try { app.focus({ preventScroll: true }); } catch { app.focus(); }
+    };
+    let shellVisible = true;
+    let pendingListingFocus = ${initialListingNav ? "true" : "false"};
     window.addEventListener("message", (event) => {
+      if (event.data?.type === "fixture:creator-open-marketplace" && creator && app) {
+        creator.hidden = true;
+        creator.style.display = "none";
+        app.style.display = "block";
+        app.src = ${serializedAppSrc};
+        if (pendingListingFocus) {
+          focusApp();
+          app.addEventListener("load", () => {
+            if (!pendingListingFocus) return;
+            pendingListingFocus = false;
+            focusApp();
+          }, { once: true });
+        }
+        return;
+      }
       if (event.data?.type !== "fixture:post-to-app") return;
-      document.getElementById("app").contentWindow.postMessage(event.data.payload, "*");
+      const payload = event.data.payload;
+      if (payload?.type === "elastos:shell-layout" && typeof payload?.layout?.visible === "boolean") {
+        shellVisible = payload.layout.visible;
+        if (shellVisible && pendingListingFocus) {
+          pendingListingFocus = false;
+          focusApp();
+        }
+      } else if (
+        payload?.type === "elastos.marketplace.navigate/v1"
+        && typeof payload?.query?.listing_uri === "string"
+        && payload.query.listing_uri.trim().length > 0
+      ) {
+        if (shellVisible) {
+          pendingListingFocus = false;
+          focusApp();
+        } else {
+          pendingListingFocus = true;
+        }
+      }
+      app.contentWindow.postMessage(payload, "*");
     });
   <\/script>
 </body>
@@ -680,8 +749,9 @@ function buildShellDocument(appSrc) {
 function buildFixtureHtml(shellSrc) {
   return `<!doctype html>
 <html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="margin:0">
-  <iframe id="shell" title="Home shell" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${shellSrc}" style="border:0;width:100%;height:100vh"></iframe>
+  <iframe id="shell" title="Home shell" sandbox="allow-forms allow-modals allow-pointer-lock allow-scripts" src="${shellSrc}" style="display:block;border:0;width:100%;height:100vh"></iframe>
   <script>
     window.homeMessages = [];
     window.addEventListener("message", (event) => {
@@ -752,7 +822,18 @@ function startServer() {
           opType: 1,
           views: 41,
           publishedAt: 1_789_500_000,
-          accessState: "available",
+          // The index names the item and its asset but lists no live offer
+          // for it, so a Buy click reads its listing first.
+          item: {
+            chain_namespace: "eip155:8453",
+            network: "base",
+            ledger: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+            token_id: "0x1f",
+            kid: "0x27df70c564295e2fbc1967719ffdb12e",
+          },
+          assetUri: `elastos://${mediaBareMetadataCid}`,
+          offers: [],
+          cardAction: "buy",
         },
         {
           ledger: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
@@ -768,14 +849,25 @@ function startServer() {
           opType: 1,
           views: 2,
           publishedAt: 1_789_400_000,
-          accessState: "available",
+          // Everything a Buy needs is in the row: its sheet opens without a
+          // listing read.
+          item: {
+            chain_namespace: "eip155:8453",
+            network: "base",
+            ledger: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+            token_id: "0x20",
+            kid: "0x27df70c564295e2fbc1967719ffdb12f",
+          },
+          assetUri: `elastos://${mediaBareMetadataCid}`,
+          offers: [{
+            seller: "0x34daf3000000000000000000000000000000beef",
+            price: "0x7a120",
+            payToken: mediaPayToken,
+            quantity: "0x3",
+          }],
+          cardAction: "buy",
         },
       ],
-      channelAccess: {
-        "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41": "none",
-        "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0": "administrator",
-        "0x1234567890abcdef1234567890abcdef12345678": "unknown",
-      },
       channels: [
         {
           address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
@@ -784,18 +876,27 @@ function startServer() {
           categories: ["music"],
           itemsCount: 40,
           imageCid: "QmYtisnG1wCaUCAGp3hi2xKKeaTzMFhvxyFf1crWaTyoRH",
+          // Neither run nor subscribed to by this person: Subscribe, priced
+          // at the cheapest plan (raw price compare; both USDC).
+          state: "none",
+          plans: [
+            { planId: 2, label: "Yearly", price: "0x1c9c380", payToken: mediaPayToken, duration: { value: 1, unit: "year" } },
+            { planId: 1, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
         },
         {
           address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
           itemsCount: 0,
+          state: "owned",
         },
-        // A channel the chain could not be read for. It exists in this fixture
-        // so that "unknown must not draw a Subscribe button" is a claim the
-        // run can actually falsify.
         {
           address: "0x1234567890abcdef1234567890abcdef12345678",
-          name: "Unreadable Channel",
+          name: "Subscribed Channel",
           itemsCount: 3,
+          state: "subscribed",
+          plans: [
+            { planId: 0, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
         },
       ],
       mediaListings: [
@@ -878,6 +979,97 @@ function startServer() {
     [mediaEmptyToken]: { catalogFailuresRemaining: 0 },
     [marketRetryToken]: firstLoadScenario(1),
     [marketDownToken]: firstLoadScenario(Number.POSITIVE_INFINITY),
+    [marketNavLibraryToken]: {
+      catalogFailuresRemaining: 0,
+      includeLibraryCapsule: true,
+      channelsNeedApproval: false,
+      channels: [
+        {
+          address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          name: "Test CH-3.0-rc7",
+          description: "Public publisher channel",
+          categories: ["audio"],
+          itemsCount: 12,
+          state: "none",
+          plans: [
+            { planId: 0, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
+        },
+        {
+          address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
+          name: "Owned Channel",
+          itemsCount: 1,
+          state: "owned",
+        },
+        {
+          address: "0x1234567890abcdef1234567890abcdef12345678",
+          name: "Subscribed Channel",
+          description: "Subscribed creator feed",
+          categories: ["video"],
+          itemsCount: 3,
+          state: "subscribed",
+          plans: [
+            { planId: 0, label: "Monthly", price: "0x2dc6c0", payToken: mediaPayToken, duration: { value: 1, unit: "month" } },
+          ],
+        },
+      ],
+      mediaListings: [],
+      catalogItems: [],
+    },
+    [marketNavNoSubToken]: {
+      catalogFailuresRemaining: 0,
+      includeLibraryCapsule: true,
+      channelsNeedApproval: false,
+      channels: [
+        {
+          address: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          name: "Public Channel",
+          itemsCount: 4,
+          state: "none",
+          plans: [],
+        },
+        {
+          address: "0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0",
+          name: "Owned Channel",
+          itemsCount: 2,
+          state: "owned",
+        },
+      ],
+      mediaListings: [],
+      catalogItems: [],
+    },
+    [marketSortPaginationToken]: {
+      catalogFailuresRemaining: 0,
+      catalogPageSize: 2,
+      mediaListings: [],
+      catalogItems: [
+        ["0x11", "video", "3000000", 1790000800, "The Alpine Route", "Northlight Films", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbalp"],
+        ["0x12", "video", "1500000", 1790000700, "Forms in Motion", "Studio Color", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbfrm"],
+        ["0x13", "video", "1200000", 1790000600, "Second Light", "Mara Chen", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbsec"],
+        ["0x14", "audio", "2000000", 1790000500, "Blue Hour", "Night Radio", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbblu"],
+        ["0x15", "audio", "2250000", 1790000400, "Wavelength", "Night Radio", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbwav"],
+        ["0x16", "document", "4000000", 1790000300, "Between Peaks", "Northlight Press", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbpek"],
+        ["0x17", "document", "4500000", 1790000200, "Valley Atlas", "Northlight Press", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbatl"],
+        ["0x18", "image", "1000000", 1790000100, "Strata", "Studio Color", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbstr"],
+      ].map(([tokenId, contentCategory, price, publishedAt, displayName, channelName, metadataCid]) => ({
+        ledger: marketExploreLedger,
+        tokenId,
+        displayName,
+        channelName,
+        contentCategory,
+        playbackCompatibility: "elastos",
+        protectionTypes: ["cenc:elastos-pq-hybrid-threshold-v1"],
+        price,
+        payToken: mediaPayToken,
+        quantity: 5,
+        publishedAt,
+        sellerAddress: "0x" + "1".repeat(40),
+        metadataCid,
+        item: { chain_namespace: "eip155:8453", network: "base", ledger: marketExploreLedger, token_id: tokenId },
+        offers: [{ seller: "0x" + "1".repeat(40), price: "0x" + BigInt(price).toString(16), payToken: mediaPayToken, quantity: "0x5" }],
+        cardAction: "buy",
+      })),
+    },
     [marketUnpricedToken]: {
       catalogFailuresRemaining: 0,
       mediaListings: [],
@@ -886,14 +1078,44 @@ function startServer() {
         ledger: marketExploreLedger,
         tokenId: marketExploreTokenId,
         price: "",
-        accessState: "price_unavailable",
       }],
     },
-    [marketCardRetryToken]: {
+    [marketCardOpenToken]: {
       ...firstLoadScenario(0),
       firstMarketBarrier: null,
-      accessRetry: { reads: 0, automaticReply: createBarrier(), manualReply: createBarrier() },
-      importReply: createBarrier(),
+      // One item this person can open and one they can buy, both final as
+      // the catalog sends them.
+      catalogItems: [
+        {
+          ...firstLoadMarketItem,
+          item: {
+            chain_namespace: "eip155:8453",
+            network: "base",
+            ledger: firstLoadMarketItem.ledger,
+            token_id: firstLoadMarketItem.tokenId,
+            kid: marketListingKid,
+          },
+          assetUri: marketAssetLink,
+          offers: [{ seller: firstLoadMarketItem.sellerAddress, price: "0x4c4b40", payToken: mediaPayToken, quantity: "0x2" }],
+          cardAction: "open",
+        },
+        {
+          ...firstLoadMarketItem,
+          tokenId: "0x5",
+          operative: marketListingOperative,
+          displayName: "Market Buyable Film",
+          item: {
+            chain_namespace: "eip155:8453",
+            network: "base",
+            ledger: firstLoadMarketItem.ledger,
+            token_id: "0x5",
+          },
+          assetUri: marketAssetLink,
+          playbackCompatibility: "elastos",
+          offers: [{ seller: firstLoadMarketItem.sellerAddress, price: "0x4c4b40", payToken: mediaPayToken, quantity: "0x2" }],
+          cardAction: "buy",
+        },
+      ],
     },
     [marketFinalityToken]: {
       catalogFailuresRemaining: 0,
@@ -902,8 +1124,7 @@ function startServer() {
       // `<ledger>|<token_id>` -> what Runtime answers for that item now:
       // `{readyAt}` while it waits, `{final: true}` once it is final.
       finality: new Map([
-        // Settle before the other card reaches its five-minute access refresh.
-        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 180, barrier: createBarrier() }],
+        [finalityKey(finalityFreshItem), { readyAt: finalityNowSecs + 180 }],
         [finalityKey(finalityPressedItem), { final: true }],
       ]),
     },
@@ -1002,8 +1223,12 @@ function startServer() {
       if (url.pathname.startsWith("/fixture-token/")) {
         const topOrigin = `http://${request.headers.host}`;
         const fixtureToken = decodeURIComponent(url.pathname.slice("/fixture-token/".length));
-        const appSrc = `/apps/marketplace/?home_origin=${encodeURIComponent(topOrigin)}#home_token=${encodeURIComponent(fixtureToken)}`;
-        const shellSrc = `/fixture-shell?app_src=${encodeURIComponent(appSrc)}`;
+        const query = new URLSearchParams({ home_origin: topOrigin });
+        if (url.searchParams.has("listing_uri")) query.set("listing_uri", url.searchParams.get("listing_uri"));
+        const appSrc = `/apps/marketplace/?${query}#home_token=${encodeURIComponent(fixtureToken)}`;
+        const shellQuery = new URLSearchParams({ app_src: appSrc });
+        if (url.searchParams.get("creator_launch") === "1") shellQuery.set("creator_launch", "1");
+        const shellSrc = `/fixture-shell?${shellQuery}`;
         const body = Buffer.from(buildFixtureHtml(shellSrc));
         response.writeHead(200, { "content-length": body.length, "content-type": "text/html; charset=utf-8" });
         response.end(body);
@@ -1011,7 +1236,8 @@ function startServer() {
       }
       if (url.pathname === "/fixture-shell") {
         const appSrc = url.searchParams.get("app_src") || "";
-        const body = Buffer.from(buildShellDocument(appSrc));
+        const creatorLaunch = url.searchParams.get("creator_launch") === "1";
+        const body = Buffer.from(buildShellDocument(appSrc, { creatorLaunch }));
         response.writeHead(200, { "content-length": body.length, "content-type": "text/html; charset=utf-8" });
         response.end(body);
         return;
@@ -1051,7 +1277,31 @@ function startServer() {
           json(response, { message: "provider launch failed" }, 500);
           return;
         }
-        json(response, { schema: "elastos.capsules.catalog/v1", capsules: catalogCapsules, model_catalog_state: "verified", policy: { protected_content: true } });
+        const capsules = state[token]?.includeLibraryCapsule
+          ? [
+            ...catalogCapsules,
+            {
+              name: "library",
+              title: "Library",
+              author: "Elastos",
+              description: "Browse local files, folders, and published content.",
+              category: "apps",
+              role: "app",
+              installed: true,
+              launchable: true,
+              launch_target: "library",
+              type: "wasm",
+              trust_state: "local-manifest-signature",
+              signature_state: "manifest-signature-declared",
+            },
+          ]
+          : state[token]?.homeContent
+            ? [...catalogCapsules, {
+              name: "puzzle", title: "Puzzle", category: "content", role: "content",
+              installed: true, launchable: true, launch_target: "puzzle",
+            }]
+            : catalogCapsules;
+        json(response, { schema: "elastos.capsules.catalog/v1", capsules, model_catalog_state: "verified", policy: { protected_content: true } });
         return;
       }
       // The market, as Runtime hands it over: the index's dialect already
@@ -1100,11 +1350,48 @@ function startServer() {
           });
           return;
         }
+        // The index filters a kind by its own buckets, as Runtime asks it to,
+        // and sorts/pages across everything it holds.
+        const kindBuckets = {
+          videos: ["video"], musics: ["audio"], documents: ["document", "text", "comic"],
+          images: ["image"], other: ["3d-model"],
+        }[url.searchParams.get("kind") || "all"];
+        const sort = url.searchParams.get("sort") || "newest";
+        const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+        if (scenario.holdOffsetOnce && offset === scenario.holdOffsetOnce.offset) {
+          const hold = scenario.holdOffsetOnce;
+          scenario.holdOffsetOnce = null;
+          hold.onArrived?.();
+          await hold.gate;
+        }
+        if (Number.isInteger(scenario.catalogPageDelayMs) && scenario.catalogPageDelayMs > 0 && offset > 0) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, scenario.catalogPageDelayMs));
+        }
+        const filteredMarketItems = (scenario.catalogItems || [])
+          .filter((item) => !kindBuckets || kindBuckets.includes(String(item.contentCategory || "")));
+        const sortedMarketItems = [...filteredMarketItems].sort((a, b) => {
+          if (sort === "price-asc" || sort === "price-desc") {
+            const diff = BigInt(a.price || "0") - BigInt(b.price || "0");
+            const dir = sort === "price-desc" ? -1 : 1;
+            return diff === 0n ? 0 : (diff < 0n ? -1 : 1) * dir;
+          }
+          return (Number(b.publishedAt) || 0) - (Number(a.publishedAt) || 0);
+        });
+        const pageSize = Number.isInteger(scenario.catalogPageSize) && scenario.catalogPageSize > 0
+          ? scenario.catalogPageSize
+          : sortedMarketItems.length;
+        const pagedItems = sortedMarketItems.slice(offset, offset + pageSize);
+        const nextOffset = offset + pagedItems.length < sortedMarketItems.length
+          ? offset + pagedItems.length
+          : null;
         json(response, {
           asOf: 1_790_000_000,
           unavailable: false,
           needsApproval: false,
-          items: scenario.catalogItems || [],
+          items: pagedItems,
+          total: sortedMarketItems.length,
+          offset,
+          nextOffset,
           finalityLagSecs: RUNTIME_FINALITY_LAG_SECS,
         });
         return;
@@ -1148,7 +1435,7 @@ function startServer() {
           // Home bought the film, so does its listing.
           json(response, {
             ...marketExploreListingFixture(),
-            access_state: scenario.catalogItems?.[0]?.accessState === "purchased" ? "purchased" : "available",
+            access_state: scenario.catalogItems?.[0]?.cardAction === "open" ? "purchased" : "available",
           });
           return;
         }
@@ -1176,9 +1463,9 @@ function startServer() {
           json(response, { code: "pending_finality", ready_at: finalityItem.readyAt }, 409);
           return;
         }
-        // Explore's second film, once bought: an item minted elsewhere, whose
+        // Explore's second item, once bought: an item minted elsewhere, whose
         // key custody this Home does not share, so no copy of it can exist
-        // here. Details on its card reads this listing.
+        // here.
         if (start.item && start.item.ledger === marketExploreLedger && start.item.token_id === marketExplorePaperTokenId) {
           json(response, marketExplorePaperListingFixture());
           return;
@@ -1190,36 +1477,11 @@ function startServer() {
         }
         if (start.item?.ledger === firstLoadMarketItem.ledger
             && start.item?.token_id === firstLoadMarketItem.tokenId) {
-          const retry = state[token]?.accessRetry;
-          if (retry) {
-            retry.reads += 1;
-            if (retry.reads === 1) {
-              json(response, { code: "unavailable" }, 503);
-              return;
-            }
-            if (retry.reads === 2) {
-              await retry.automaticReply.promise;
-              json(response, { code: "unavailable" }, 503);
-              return;
-            }
-            await retry.manualReply.promise;
-          }
           const listing = marketListingFixture();
           const item = { ...listing.item, ledger: firstLoadMarketItem.ledger, token_id: firstLoadMarketItem.tokenId };
-          if (retry && body.card_access === true) {
-            json(response, {
-              schema: "elastos.marketplace.card-access/v1",
-              item,
-              asset: listing.asset,
-              access_state: "purchased",
-              access_subject: "ab".repeat(16),
-            });
-            return;
-          }
           json(response, {
             ...listing,
             item,
-            access_state: retry ? "purchased" : listing.access_state,
             source: { ...listing.source, start: "item" },
           });
           return;
@@ -1268,6 +1530,22 @@ function startServer() {
           return;
         }
         json(response, { code: "unbound" }, 404);
+        return;
+      }
+      // `subscribe_plan`: the Subscribe sheet's payment. Runtime pays the
+      // plan and answers once the chain reports the subscription.
+      if (url.pathname === "/api/provider/object/subscribe_plan") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        const body = await readJsonBody(request);
+        requestLog.push({ path: url.pathname, token, method: request.method, body });
+        json(response, {
+          status: "ok",
+          data: {
+            schema: "elastos.marketplace.subscribe-complete/v1",
+            channel: body?.channel,
+            plan_id: body?.plan_id,
+          },
+        });
         return;
       }
       // `buy_offer`: the market-item op behind the offer sheet's own Buy.
@@ -1397,6 +1675,10 @@ function startServer() {
         });
         return;
       }
+      if (url.pathname === "/api/protected-content/default-pool/status") {
+        json(response, { configured: true, state: "ready", can_connect_default: false });
+        return;
+      }
       if (url.pathname === "/api/apps/marketplace/pay-tokens") {
         requestLog.push({ path: url.pathname });
         json(response, {
@@ -1404,6 +1686,42 @@ function startServer() {
             { symbol: "USDC", address: mediaPayToken, decimals: 6 },
             { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18 },
           ],
+        });
+        return;
+      }
+      if (url.pathname === "/api/apps/marketplace/resale/terms") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token, method: request.method });
+        json(response, {
+          schema: "elastos.marketplace.resale-terms/v1",
+          status: "ready",
+          op_type: 1,
+          resellable: false,
+          access_balance: "0x1",
+          pay_tokens: [
+            { address: mediaPayToken, symbol: "USDC", decimals: 6 },
+            { address: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18 },
+          ],
+          pending_attempt: null,
+        });
+        return;
+      }
+      if (url.pathname === "/api/apps/marketplace/earnings") {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token, method: request.method });
+        json(response, {
+          schema: "elastos.marketplace.earnings/v1",
+          status: "ready",
+          network: "base-mainnet",
+          chain_namespace: "eip155:8453",
+          account: "0x1111111111111111111111111111111111111111",
+          pay_tokens: [
+            { address: mediaPayToken, symbol: "USDC", decimals: 6 },
+            { address: "0x0000000000000000000000000000000000000000", symbol: "ETH", decimals: 18 },
+          ],
+          totals: [],
+          positions: [],
+          pending_attempts: [],
         });
         return;
       }
@@ -1433,18 +1751,12 @@ function startServer() {
         });
         return;
       }
+      // Shops reads each channel's state from `/channels` alone. This route
+      // is a tripwire: the run asserts the page never asks it.
       if (url.pathname === "/api/apps/marketplace/channel-access") {
         const token = String(request.headers["x-elastos-home-token"] || "");
-        const body = await readJsonBody(request);
-        requestLog.push({ path: url.pathname, token, method: request.method, body });
-        const scenario = state[token] || {};
-        json(response, {
-          unavailable: false,
-          channels: (body?.channels || []).map((channel) => ({
-            channel,
-            state: (scenario.channelAccess || {})[channel] || "unknown",
-          })),
-        });
+        requestLog.push({ path: url.pathname, token, method: request.method });
+        json(response, { code: "not_found" }, 404);
         return;
       }
       // An ordinary Home refuses raw CID reads; its apps read the content
@@ -1460,9 +1772,42 @@ function startServer() {
       if (url.pathname.endsWith("/metadata.json")) {
         const token = String(request.headers["x-elastos-home-token"] || "");
         requestLog.push({ path: url.pathname, token });
-        // Only one item has a published document here. The others fall back
-        // to the file name Runtime already sent, which is what a shelf shows
-        // for anything minted before covers existed.
+        // The listing reaches this Home before its metadata is available.
+        if (token === normalToken && url.pathname === importedMetadataPath && !state[token].importedMetadataReady) {
+          json(response, {}, 404);
+          return;
+        }
+        // Both paths to a purchase can show an optional public clip.
+        if (token && [marketAssetLinkCid, importedPreviewCid].some((cid) =>
+          url.pathname === `/content/${cid}/metadata.json`)) {
+          json(response, {
+            media: { previewURL: "self://preview.mp4", previewDuration: 5, mimeType: "video/mp4" },
+          });
+          return;
+        }
+        // Other direct links in this fixture carry no preview.
+        if (token && [marketForeignAssetLink, marketScenarioLink, marketOtherAssetLink, marketNullRaceLink,
+          marketGoneRecordedLink, marketUnknownLink, marketUnresolvedLink, marketPurchasedLink,
+          marketCreatorLink].some((link) => url.pathname === `/content/${link.slice("elastos://".length)}/metadata.json`)) {
+          json(response, { media: {} });
+          return;
+        }
+        if (token === marketSortPaginationToken) {
+          const item = (state[token]?.catalogItems || []).find((entry) =>
+            entry.metadataCid && url.pathname === `/content/${entry.metadataCid}/metadata.json`);
+          if (item) {
+            if (state[token].holdMetaTokenOnce && state[token].holdMetaTokenOnce.tokenId === item.tokenId) {
+              const hold = state[token].holdMetaTokenOnce;
+              state[token].holdMetaTokenOnce = null;
+              await hold.gate;
+            }
+            // Delay metadata so requestListingMetadata() redraws after Load more restores focus.
+            await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+            const overrideName = state[token].metaNameOverride?.[item.tokenId];
+            json(response, { name: overrideName || item.displayName });
+            return;
+          }
+        }
         if (!token || !url.pathname.startsWith(`/content/${mediaMetadataCid}/`)) {
           response.writeHead(404, {
             "access-control-allow-origin": "null",
@@ -1478,6 +1823,13 @@ function startServer() {
           description: "A rabbit, at some length.",
           image: `ipfs://${mediaCoverCid}`,
         });
+        return;
+      }
+      if (url.pathname === `/content/${marketAssetLinkCid}/preview.mp4`) {
+        const token = String(request.headers["x-elastos-home-token"] || "");
+        requestLog.push({ path: url.pathname, token });
+        // A malformed response must leave the offer sheet usable.
+        json(response, {});
         return;
       }
       if (url.pathname.startsWith("/content/")) {
@@ -1628,11 +1980,6 @@ function startServer() {
         const token = String(request.headers["x-elastos-home-token"] || "");
         const body = await readJsonBody(request);
         requestLog.push({ path: url.pathname, token, method: request.method, body });
-        if (token === marketCardRetryToken && body?.listing_uri === importedListingUri) {
-          await state[token].importReply.promise;
-          json(response, { status: "ok", data: { status: "verified" } });
-          return;
-        }
         if (token === normalToken && body?.listing_uri === importedListingUri) {
           state[normalToken].mediaListings = [
             ...state[normalToken].mediaListings,
@@ -1644,6 +1991,7 @@ function startServer() {
                 quantity: "0x9",
                 price: "0xa",
               }),
+              metadata_cid: importedPreviewCid,
               // An item that just arrived is the newest thing on the shelf,
               // which is also where a person looks for it.
               published_at: 1_800_000_000,
@@ -1668,6 +2016,10 @@ function startServer() {
         const body = await readJsonBody(request);
         requestLog.push({ path: url.pathname, token, method: request.method, body });
         if (token === mediaPendingBuyToken) {
+          if (state[token].missingReceipt) {
+            json(response, { status: "ok", data: {} });
+            return;
+          }
           json(response, {
             status: "error",
             code: "library_error",
@@ -1689,7 +2041,12 @@ function startServer() {
               ? { ...listing, access_state: "purchased" }
               : listing,
           );
-          json(response, { status: "ok", data: { status: "accepted" } });
+          const identity = { mint_id: mediaAvailableMint, content_id: "content:" + "d".repeat(64),
+            cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi" };
+          json(response, { status: "ok", data: {
+            schema: "elastos.library.runtime-custody-purchase/v1", ...identity,
+            availability: { schema: "elastos.library.runtime-custody-availability/v1", status: "buyer_owned", ...identity },
+          } });
           return;
         }
         json(response, { message: "runtime purchase unavailable" }, 500);
@@ -2054,122 +2411,72 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
       && entry.body?.start?.item?.token_id === item.tokenId).length;
   const card = (frame, item) => frame.locator(`[data-id="${item.ledger}:${item.tokenId}"]`);
   const cardState = (frame, item) => card(frame, item).evaluate((node) => {
-    const control = node.querySelector(".card-actions button");
+    const control = node.querySelector(".card-actions > button");
     return {
       label: control?.textContent?.trim() || "",
-      disabled: control?.disabled === true,
-      ariaDisabled: control?.getAttribute("aria-disabled") || "",
+      disabled: control?.disabled === true || control?.getAttribute("aria-disabled") === "true",
       action: control?.dataset.action || "",
       note: node.querySelector(".card-progress")?.textContent?.trim() || "",
       title: node.querySelector("h3, .card-title")?.textContent || "",
       injected: node.querySelectorAll('img[src="x"]').length + (window.__finalityInjected ? 1 : 0),
     };
   });
-  const waitForNote = (frame, item, text) => frame.waitForFunction(
-    ([id, expected]) => document.querySelector(`[data-id="${id}"] .card-progress`)?.textContent?.trim() === expected,
-    [`${item.ledger}:${item.tokenId}`, text],
-  );
   try {
     await page.clock.install({ time: finalityNowSecs * 1000 });
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketFinalityToken)}`);
     const frame = await waitForMarketplaceFrame(page);
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await frame.locator('[data-destination="media"]').click();
     await card(frame, finalityFreshItem).waitFor();
 
-    // Recent by the index's own date: disabled before any answer, and read
-    // once, lazily, to learn the real estimate.
-    await waitForRequestCount(requestLog, marketFinalityToken, "/api/apps/marketplace/listing", 1);
+    // Catalog-first: a card is final as the catalog sends it. A recent item
+    // shows Buy at once, with no estimate, and nothing is read for it.
+    await page.clock.fastForward(60_000);
     const before = await cardState(frame, finalityFreshItem);
     assert(
-      before.label === "Checking…" && before.disabled && before.ariaDisabled === "true" && before.action === ""
-        && before.note === "Confirming on Base · ready in about 18 min",
-      "A card the index published inside the finality window starts disabled, with its estimate",
-      before,
+      before.label === "Buy" && !before.disabled && before.action === "buy-listing" && before.note === ""
+        && listingReads(finalityFreshItem) === 0 && listingReads(finalityPressedItem) === 0,
+      "A recently published card offers Buy at once and reads nothing before a click",
+      { before, reads: [listingReads(finalityFreshItem), listingReads(finalityPressedItem)] },
     );
     assert(
       before.injected === 0 && before.title.includes('<img src="x"'),
-      "A waiting card shows the minter's title as text",
+      "A card shows the minter's title as text",
       before,
     );
-    scenario.finality.get(finalityKey(finalityFreshItem)).barrier.release();
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 3 min");
-    await card(frame, finalityPressedItem).locator('[data-action="buy-listing"]').waitFor();
-    assert(
-      (await frame.locator('[data-action="buy-listing"]').count()) === 1,
-      "Only the item Runtime has not finalized waits; the other keeps its Buy",
-    );
 
-    // The estimate counts down where it is shown, and nothing is read early.
-    await page.clock.fastForward(60_000);
-    await waitForNote(frame, finalityFreshItem, "Confirming on Base · ready in about 2 min");
-    assert(listingReads(finalityFreshItem) === 1, "A waiting card is not read before ready_at");
-
-    // Final at ready_at: the one re-check there enables Buy.
-    scenario.finality.set(finalityKey(finalityFreshItem), { final: true });
-    await page.clock.fastForward(125_000);
+    // A press Runtime answers `pending_finality`: the person reads why and
+    // how long it usually takes; no sheet opens and the card keeps Buy, so
+    // the next click asks again.
+    await card(frame, finalityFreshItem).locator('.card-actions > [data-action="buy-listing"]').click();
+    await waitForToastText(frame, "Confirming on Base · ready in about 2 min");
     await frame.waitForFunction(
-      (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
+      (id) => document.querySelector(`[data-id="${id}"] .card-actions > [data-action="buy-listing"]`)?.getAttribute("aria-busy") === null,
       `${finalityFreshItem.ledger}:${finalityFreshItem.tokenId}`,
     );
-    const after = await cardState(frame, finalityFreshItem);
+    const pressed = await cardState(frame, finalityFreshItem);
     assert(
-      listingReads(finalityFreshItem) === 2 && after.label === "Buy" && !after.disabled && after.note === "",
-      "The re-check at ready_at enables Buy and drops the note",
-      { reads: listingReads(finalityFreshItem), after },
-    );
-    // Stay within the settled access TTL. A later background access refresh
-    // is independent of the finality watch and can replace these buttons.
-    await page.clock.fastForward(60_000);
-    assert(listingReads(finalityFreshItem) === 2, "No re-check outlives the wait");
-
-    // A press Runtime answers `pending_finality`: the person reads why, and
-    // the card waits from then on.
-    const pageNow = Math.floor((await frame.evaluate(() => Date.now())) / 1000);
-    const pressedBuy = card(frame, finalityPressedItem).locator('button[data-action="buy-listing"]:enabled');
-    await pressedBuy.waitFor({ state: "visible" });
-    const pressedReadsBefore = listingReads(finalityPressedItem);
-    scenario.finality.set(finalityKey(finalityPressedItem), { readyAt: pageNow + 600 });
-    await pressedBuy.click();
-    await waitForToastText(frame, "Confirming on Base · ready in about 10 min");
-    await waitForNote(frame, finalityPressedItem, "Confirming on Base · ready in about 10 min");
-    const pressed = await cardState(frame, finalityPressedItem);
-    const pressedReadsAfter = pressedReadsBefore + 1;
-    assert(
-      pressed.disabled && pressed.action === "" && listingReads(finalityPressedItem) === pressedReadsAfter
-        && (await frame.locator(".detail-modal.active, #detail-modal.active").count()) === 0,
-      "A pending answer disables the pressed card and opens no sheet",
+      pressed.label === "Buy" && !pressed.disabled && pressed.note === "" && listingReads(finalityFreshItem) === 1
+        && (await frame.locator("#detail-modal.active").count()) === 0,
+      "A pending answer opens no sheet and leaves Buy ready for the next click",
       pressed,
     );
 
-    // A hidden tab reads nothing; back in sight, the overdue re-check runs.
-    const setTabHidden = (hidden) => frame.evaluate((value) => {
-      Object.defineProperty(document, "hidden", { value, configurable: true });
-      document.dispatchEvent(new Event("visibilitychange"));
-    }, hidden);
-    await setTabHidden(true);
+    // Time passing reads nothing: there is no finality watch any more.
     await page.clock.fastForward(15 * 60_000);
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter, "A hidden tab does not re-read a waiting card");
-    const visibleNow = Math.floor((await frame.evaluate(() => Date.now())) / 1000);
-    scenario.finality.set(finalityKey(finalityPressedItem), { readyAt: visibleNow + 120 });
-    await setTabHidden(false);
-    await waitForNote(frame, finalityPressedItem, "Confirming on Base · ready in about 2 min");
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 1,
-      "Back in sight, the overdue re-check runs once");
+    assert(listingReads(finalityFreshItem) === 1, "No card is re-read without a click");
 
-    // Off screen, nothing is read; back on screen, the overdue re-check runs
-    // once and the card is enabled.
-    scenario.finality.set(finalityKey(finalityPressedItem), { final: true });
-    await frame.locator('[data-destination="discover"]').click();
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
-    await page.clock.fastForward(15 * 60_000);
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 1, "A card that is not shown is not re-read");
-    await frame.locator('[data-destination="media"]').click();
-    await frame.waitForFunction(
-      (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
-      `${finalityPressedItem.ledger}:${finalityPressedItem.tokenId}`,
-    );
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 2, "Shown again, the overdue re-check runs once");
+    // Final now: the next click reads once and opens the offer sheet.
+    scenario.finality.set(finalityKey(finalityFreshItem), { final: true });
+    await card(frame, finalityFreshItem).locator('.card-actions > [data-action="buy-listing"]').click();
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(listingReads(finalityFreshItem) === 2, "The next click asks again, once");
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
+
+    // The other item was final all along: its Buy reads once and opens.
+    await card(frame, finalityPressedItem).locator('.card-actions > [data-action="buy-listing"]').click();
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(listingReads(finalityPressedItem) === 1, "A final item's Buy reads its listing once");
     assert(pageErrors.length === 0, "The finality scenario saw page errors", pageErrors);
     assert(
       notFoundPaths.length === notFoundBefore,
@@ -2181,15 +2488,15 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
   }
 }
 
+// A catalog row with no live offer and no claim: Buy is the card's control,
+// and the click reads the listing (the old "View offers" / "Buy unavailable"
+// pair is gone).
 async function runUnpricedOffersScenario(browser, port) {
   const page = await browser.newPage();
   const pending = createBarrier();
   let reads = 0;
   try {
     await page.route("**/api/apps/marketplace/listing", async (route) => {
-      if (route.request().postDataJSON()?.card_access) {
-        return route.continue();
-      }
       reads += 1;
       if (reads === 1) {
         await pending.promise;
@@ -2201,72 +2508,423 @@ async function runUnpricedOffersScenario(browser, port) {
     const frame = await waitForMarketplaceFrame(page);
     await frame.locator('[data-destination="media"]').click();
     const card = frame.locator(`[data-id="${marketExploreLedger}:${marketExploreTokenId}"]`);
-    const offers = card.getByRole("button", { name: "View offers", exact: true });
-    const buy = card.getByRole("button", { name: "Buy unavailable", exact: true });
-    assert(await buy.isDisabled() && await offers.isEnabled(), "Only View offers can start the read");
-    await offers.click();
-    assert(await offers.isDisabled() && await offers.getAttribute("aria-busy") === "true",
-      "View offers must report its pending listing read");
-    await offers.press("Enter");
+    const buy = card.locator('.card-actions > [data-action="buy-listing"]');
+    await buy.waitFor();
+    assert(await buy.isEnabled() && reads === 0
+      && (await card.getByRole("button", { name: "View offers", exact: true }).count()) === 0
+      && (await card.getByRole("button", { name: "Buy unavailable", exact: true }).count()) === 0,
+    "A row with no offer still shows one enabled Buy, and nothing is read before a click", reads);
+    await buy.click();
+    await frame.waitForFunction(
+      (id) => document.querySelector(`[data-id="${id}"] .card-actions > [data-action="buy-listing"]`)?.getAttribute("aria-busy") === "true",
+      `${marketExploreLedger}:${marketExploreTokenId}`,
+    );
+    await buy.press("Enter");
     await frame.locator("#search-input").fill(firstLoadMarketItem.displayName);
-    assert(await offers.isDisabled() && await offers.getAttribute("aria-busy") === "true",
-      "A repainted View offers must keep its pending state");
-    assert(await buy.isDisabled() && await buy.getAttribute("aria-busy") === null,
-      "Buy unavailable must stay disabled independently of the offer read");
+    assert(await buy.getAttribute("aria-busy") === "true" && await buy.getAttribute("aria-disabled") === "true",
+      "A repainted Buy must keep its pending listing read");
     pending.release();
     await waitForToastText(frame, "The market couldn’t be reached. Try again.");
-    assert(reads === 1 && await offers.isEnabled() && await offers.getAttribute("aria-busy") === null,
-      "A failed read must restore View offers after exactly one request", reads);
-    await offers.click();
+    await frame.waitForFunction(
+      (id) => document.querySelector(`[data-id="${id}"] .card-actions > [data-action="buy-listing"]`)?.getAttribute("aria-busy") === null,
+      `${marketExploreLedger}:${marketExploreTokenId}`,
+    );
+    assert(reads === 1 && await buy.isEnabled(),
+      "A failed read must restore Buy after exactly one request", reads);
+    await buy.click();
     await frame.locator("#detail-modal.active .offer-list").waitFor();
-    assert(reads === 2 && await offers.isEnabled() && await buy.isDisabled(),
-      "Retry must open the sheet once and keep Buy unavailable disabled", reads);
+    assert(reads === 2, "The next Buy must read once and open the sheet", reads);
   } finally {
     pending.release();
     await page.close();
   }
 }
 
-async function runCardAccessRetryScenario(browser, port, state, requestLog) {
+// Catalog-first cards: Open or Buy comes straight from the catalog's
+// `cardAction`, with no access read, no "Checking…" and no retry. The menu
+// follows what the person holds; Open builds a copy by the item's claim.
+async function runCatalogCardScenario(browser, port, state, requestLog) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const { accessRetry: retry, importReply } = state[marketCardRetryToken];
   try {
-    await page.clock.install();
-    await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketCardRetryToken}`);
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketCardOpenToken}`);
     const frame = await waitForMarketplaceFrame(page);
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await frame.locator('[data-destination="media"]').click();
-    const card = frame.locator(`[data-id="${firstLoadMarketItemId}"]`);
-    const retryButton = card.locator('[data-action="retry-access"]');
-    const checking = card.getByRole("button", { name: "Checking…", exact: true });
-    await retryButton.waitFor();
-    assert(await card.getByRole("button", { name: "Buy", exact: true }).count() === 0,
-      "An unanswered access check must not offer Buy");
+    const openCard = frame.locator(`[data-id="${firstLoadMarketItemId}"]`);
+    const buyCard = frame.locator(`[data-id="${firstLoadMarketItem.ledger}:0x5"]`);
+    await openCard.locator('.card-actions > [data-action="open-catalog-item"]').waitFor();
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').waitFor();
+    const listingReads = () => requestLog.filter((entry) =>
+      entry.token === marketCardOpenToken && entry.path === "/api/apps/marketplace/listing").length;
+    const cardFacts = (card) => card.evaluate((node) => ({
+      text: node.textContent || "",
+      controls: [...node.querySelectorAll(".card-actions > button")].map((button) => button.textContent.trim()),
+      accessKeys: node.querySelectorAll("[data-access-key]").length,
+      menu: [...node.querySelectorAll('[role="menuitem"]')].map((item) => ({
+        text: item.textContent.trim(),
+        action: item.dataset.action || "",
+        disabled: item.getAttribute("aria-disabled") === "true",
+        title: item.getAttribute("title") || "",
+      })),
+    }));
+    const owned = await cardFacts(openCard);
+    const buyable = await cardFacts(buyCard);
+    for (const facts of [owned, buyable]) {
+      assert(
+        !/Checking…|Try again|Purchased|\bView\b|\bGet\b|Details/.test(facts.text) && facts.accessKeys === 0,
+        "A catalog card shows no waiting, retry, view, Get, Details or Purchased state",
+        facts,
+      );
+    }
+    assert(listingReads() === 0, "No listing is read to draw a card", listingReads());
+    assert(/You have access|In your library/.test(owned.text),
+      "An item this person can open says they have access", owned);
+    assert(
+      JSON.stringify(owned.menu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
+        && owned.menu[2].action === "list-catalog-item" && !owned.menu[2].disabled
+        && owned.menu[1].action === "download-catalog-copy" && !owned.menu[1].disabled,
+      "An owned card's menu offers Open, Download and List",
+      owned,
+    );
+    assert(
+      JSON.stringify(buyable.menu.map((item) => item.text)) === JSON.stringify(["Buy"]),
+      "A card this person does not own offers only Buy in its menu",
+      buyable,
+    );
 
-    await frame.locator("#import-listing-uri").fill(importedListingUri);
-    await frame.locator("#import-listing-submit").click();
-    await waitForRequestCount(requestLog, marketCardRetryToken, "/api/provider/object/import_runtime_custody", 1);
-    await page.clock.fastForward(16_000);
-    await page.clock.runFor(100);
-    assert(retry.reads === 1 && await retryButton.isVisible(),
-      "A card retry that comes due during Add must wait for the import to finish", retry.reads);
-    importReply.release();
-    await waitForToastText(frame, "Listing added.");
-    await checking.waitFor();
-    assert(await checking.isDisabled(), "An automatic retry shows a disabled Checking button");
-    retry.automaticReply.release();
-    await retryButton.waitFor();
+    // Buy with everything in the row opens the sheet with no listing read.
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').click();
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(listingReads() === 0, "A row with its claim and offers opens its sheet without a read", listingReads());
+    const catalogFirstBuySheet = await frame.locator("#detail-modal").evaluate((node) => ({
+      statusText: node.querySelector(".offer-sheet-status")?.textContent || "",
+      buyButtons: [...node.querySelectorAll('[data-action="buy-offer"]')].map((button) => ({
+        disabled: Boolean(button.disabled),
+        ariaDisabled: button.getAttribute("aria-disabled"),
+      })),
+      connectPoolCount: node.querySelectorAll('[data-action="connect-default-pool"]').length,
+    }));
+    assert(
+      catalogFirstBuySheet.statusText.includes(
+        "This item's hosting pool availability has not been checked yet. ElastOS will verify it before payment.",
+      )
+        && catalogFirstBuySheet.buyButtons.length > 0
+        && catalogFirstBuySheet.buyButtons.every((button) => !button.disabled && button.ariaDisabled !== "true")
+        && catalogFirstBuySheet.connectPoolCount === 0
+        && listingReads() === 0,
+      "Catalog-first Buy sheet must warn about unchecked hosting pool availability without blocking Buy, showing Connect pool, or reading /listing",
+      catalogFirstBuySheet,
+    );
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
-    await retryButton.press("Enter");
-    await checking.waitFor();
-    retry.manualReply.release();
-    await card.getByRole("button", { name: "Open", exact: true }).waitFor();
-    assert(retry.reads === 3, "Each retry asks once and the granted account reaches Open", retry.reads);
+    // Open builds a copy by the item's own claim and opens it in its viewer.
+    const downloads = () => requestLog.filter((entry) =>
+      entry.token === marketCardOpenToken && entry.path === "/api/provider/object/download_owned_copy");
+    const opensBefore = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
+    await openCard.locator('.card-actions > [data-action="open-catalog-item"]').click();
+    await waitForRequestCount(requestLog, marketCardOpenToken, "/api/provider/object/download_owned_copy", 1);
+    assert(
+      JSON.stringify(downloads()[0].body) === JSON.stringify({
+        item: {
+          chain_namespace: "eip155:8453",
+          network: "base",
+          ledger: firstLoadMarketItem.ledger,
+          token_id: firstLoadMarketItem.tokenId,
+          kid: marketListingKid,
+        },
+      }) && listingReads() === 0,
+      "Open names the catalog's own claim and reads no listing",
+      downloads()[0],
+    );
+    await page.waitForFunction(
+      (count) => window.homeMessages.filter((entry) => entry.message?.type === "home:open-target").length > count,
+      opensBefore,
+    );
+    const opened = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target");
+    assert(opened.length === opensBefore + 1, "Open opens the built copy through Home once", opened.at(-1));
+
+    // This Home holds a copy now: Download is disabled in the menu.
+    await frame.waitForFunction(
+      (id) => document.querySelector(`[data-id="${id}"] [role="menuitem"][title="Already in this Home"]`) !== null,
+      firstLoadMarketItemId,
+    );
+    const held = await cardFacts(openCard);
+    assert(
+      held.menu[1].text === "Download" && held.menu[1].disabled && held.menu[1].action === "",
+      "Download is disabled once a copy is in this Home",
+      held,
+    );
   } finally {
-    importReply.release();
-    retry.automaticReply.release();
-    retry.manualReply.release();
     await page.close();
+  }
+}
+
+async function runCreatorNavigationScenario(browser, port, state, requestLog) {
+  const token = "marketplace-creator-navigation-token";
+  const creator = (index) => ({
+    ...mediaListing({
+      mintId: String(index).repeat(64),
+      displayName: `Film ${index}.mp4`,
+      accessState: "creator",
+      quantity: "0x1",
+      price: "0x2",
+    }),
+    listing_uri: `elastos://Qm${String(index).repeat(44)}`,
+    published_at: 1_756_293_600 + index,
+  });
+  // The target is older than the first row of cards. A bought copy also
+  // has a local row, but only the creator should land in My listings.
+  const cold = creator(1);
+  const warm = creator(2);
+  const bought = { ...creator(3), access_state: "purchased", listing_uri: marketAssetLink };
+  const mediaListings = [creator(7), creator(6), creator(5), creator(4), bought, cold];
+  state[token] = { mediaListings };
+  const count = (path) => requestLog.filter((request) => request.token === token && request.path === path).length;
+  const reads = () => count("/api/provider/object/list_runtime_custody");
+  const page = await browser.newPage({ viewport: { width: 900, height: 640 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}?listing_uri=${encodeURIComponent(cold.listing_uri)}&creator_launch=1`);
+    await page.frameLocator("#shell").frameLocator("#creator").locator("#view-in-marketplace").click();
+    const frame = await waitForMarketplaceFrame(page);
+    const post = (...messages) => page.evaluate((batch) => batch.forEach(window.postToMarketplace), messages);
+    const layout = (visible) => ({ type: "elastos:shell-layout", layout: { visible } });
+    const navigate = (item, homeToken = token) => ({
+      type: "elastos.marketplace.navigate/v1", homeToken, query: { listing_uri: item.listing_uri },
+    });
+    const card = (item) => frame.locator(`.card[data-mint="${item.mint_id}"]`);
+    const checkSelection = async (item) => {
+      await frame.locator('[data-media-tab="mine"][aria-selected="true"]').waitFor({ timeout: 5000 });
+      // The metadata response repaints the cards. The target stays selected.
+      await card(item).getByText("Big Buck Bunny").waitFor({ timeout: 5000 });
+      await card(item).locator('.card-actions [data-action="open-media"]:focus').waitFor({ timeout: 5000 });
+      assert(await card(item).evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.top < innerHeight && rect.bottom > 0;
+      }), "View in Marketplace must scroll to the listing it opens");
+    };
+    await checkSelection(cold);
+    assert(reads() === 1, "A cold open must use the initial local list");
+    await frame.locator("#search-input").fill("unrelated search");
+    mediaListings.push(warm);
+    await page.evaluate((message) => window.postToMarketplaceDirect(message), navigate(bought));
+    const ipfsLink = warm.listing_uri.replace("elastos://", "ipfs://");
+    await post(navigate(bought, "wrong-token"), layout(false), navigate({ listing_uri: ipfsLink }), layout(true));
+    await checkSelection(warm);
+    assert(await frame.locator("#search-input").inputValue() === "", "A Home link clears the old search");
+    assert(reads() === 2, "Restoring and navigating to a new listing must share one local read", reads());
+
+    // An ordinary restore, with no navigation, picks up new publications.
+    const next = creator(8);
+    mediaListings.push(next);
+    await post(layout(false), layout(true));
+    await card(next).waitFor({ timeout: 5000 });
+    await post(layout(true));
+    await card(next).getByText("Big Buck Bunny").waitFor({ timeout: 5000 });
+    assert(
+      reads() === 3 && !count("/api/apps/marketplace/items")
+        && !count("/api/apps/marketplace/listing") && !count("/api/provider/object/import_runtime_custody"),
+      "My listings reads this Home once per return and skips lookup and import for a creator’s own link",
+      requestLog.filter((request) => request.token === token).map((request) => request.path),
+    );
+
+    await post(navigate(bought));
+    await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
+    assert(count("/api/apps/marketplace/listing") === 1 && reads() === 4,
+      "A buyer link still opens the offer sheet after one local check");
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
+    await post(navigate({ listing_uri: marketForeignAssetLink }));
+    await frame.locator("#detail-modal.active .offer-list").waitFor({ timeout: 5000 });
+    assert(count("/api/apps/marketplace/listing") === 2 && reads() === 5,
+      "A link outside the local list still opens the offer sheet");
+  } finally {
+    await page.close();
+  }
+}
+
+async function runUnknownCompatibilityScenario(browser, port, state, requestLog) {
+  const token = "marketplace-unknown-compatibility-token";
+  const baseListing = marketListingFixture();
+  state[token] = {
+    catalogFailuresRemaining: 0,
+    mediaListings: [],
+    refreshedListing: {
+      ...baseListing,
+      item: {
+        ...baseListing.item,
+        ledger: firstLoadMarketItem.ledger,
+        token_id: "0x6",
+      },
+      source: { start: "item", read_at_block: "0x2c" },
+    },
+    catalogItems: [
+      {
+        ...firstLoadMarketItem,
+        tokenId: "0x6",
+        displayName: "Market Unknown Film",
+        playbackCompatibility: "unknown",
+        item: {
+          chain_namespace: "eip155:8453",
+          network: "base",
+          ledger: firstLoadMarketItem.ledger,
+          token_id: "0x6",
+        },
+        assetUri: marketAssetLink,
+        offers: [{ seller: firstLoadMarketItem.sellerAddress, price: "0x4c4b40", payToken: mediaPayToken, quantity: "0x2" }],
+        cardAction: "buy",
+      },
+    ],
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').waitFor({ state: "visible" });
+    await frame.locator('[data-destination="media"]').click();
+    const buyCard = frame.locator(`[data-id="${firstLoadMarketItem.ledger}:0x6"]`);
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').waitFor();
+    const listingReads = () => requestLog.filter((entry) =>
+      entry.token === token && entry.path === "/api/apps/marketplace/listing").length;
+    assert(listingReads() === 0, "Unknown-compatibility card must not read /listing before click");
+    await buyCard.locator('.card-actions > [data-action="buy-listing"]').click();
+    await frame.locator("#detail-modal.active").waitFor();
+    assert(
+      listingReads() === 1,
+      "Clicking Buy on an unknown-compatibility catalog row must verify /api/apps/marketplace/listing first",
+      listingReads(),
+    );
+  } finally {
+    await page.close();
+  }
+}
+
+async function runCatalogApprovalInboxScenario(browser, port) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  try {
+    let reads = 0;
+    await context.route("**/api/apps/marketplace/items?*", (route) => {
+      reads += 1;
+      return route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({
+          asOf: 1_790_000_000, unavailable: true, needsApproval: true, hasWalletAccount: true,
+          items: [], total: null, nextOffset: null, truncated: false,
+          note: "approval required", finalityLagSecs: 0,
+        }),
+      });
+    });
+    await page.goto(`http://127.0.0.1:${port}/fixture-media-empty`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    await frame.locator(".store-catalog-approval").waitFor({ timeout: 15000 });
+    const text = (await frame.locator("#store-sections").innerText()).replace(/\s+/g, " ");
+    assert(reads > 0, "Catalog approval scenario must read the catalog");
+    assert(text.includes("listings from other Homes") && text.includes("“Marketplace requests the channel list”"),
+      "The Feed should name the exact Inbox request that enables discovery", text);
+    assert(!/No items in the catalog yet/i.test(text),
+      "Feed must not claim the catalog is empty while approval is pending", text);
+    const before = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").length;
+    await frame.locator('.store-catalog-approval [data-action="open-inbox"]').click();
+    await page.waitForFunction(
+      (count) => window.homeMessages.filter((entry) => entry.message?.type === "home:open-target").length > count,
+      before,
+      { timeout: 5000 },
+    );
+    const open = (await readHomeMessages(page)).filter((entry) => entry.type === "home:open-target").at(-1);
+    assert(
+      open && open.target === "inbox" && open.query?.notification_id === "external-http-request:marketplace-directory",
+      "Catalog approval Open Inbox must target external-http-request:marketplace-directory",
+      open,
+    );
+  } finally {
+    await context.close();
+  }
+}
+
+async function runUnsellableCatalogCardScenario(browser, port) {
+  for (const [label, answer, toast, expectNotForSale] of [
+    ["unbound", { status: 404, json: { code: "unbound" } }, "This isn’t an item this market can sell.", true],
+    ["unavailable", { status: 503, json: { code: "unavailable" } }, "The market couldn’t be reached. Try again.", false],
+  ]) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    try {
+      let reads = 0;
+      await context.route("**/api/apps/marketplace/listing", (route) => {
+        reads += 1;
+        return route.fulfill(answer);
+      });
+      await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketUnpricedToken}`);
+      const frame = await waitForMarketplaceFrame(page);
+      await frame.locator('[data-destination="media"]').click();
+      const card = frame.locator(`[data-id="${marketExploreLedger}:${marketExploreTokenId}"]`);
+      const buy = card.locator('.card-actions > [data-action="buy-listing"]');
+      await buy.waitFor({ timeout: 15000 });
+      await buy.click();
+      await waitForToastText(frame, toast);
+      assert(reads === 1, `${label}: expected one listing read`, reads);
+      const activeBuys = await card.locator('[data-action="buy-listing"]:not([disabled])').count();
+      const mainBuys = await card.locator('.card-actions > [data-action="buy-listing"]:not([disabled])').count();
+      if (expectNotForSale) {
+        const disabledNotForSale = await card.locator('.card-actions > button[disabled]').innerText();
+        const menuButtons = await card.locator('[role="menuitem"]').count();
+        assert(
+          activeBuys === 0 && disabledNotForSale.trim() === "Not for sale" && menuButtons === 0,
+          "A final unbound refusal must replace Buy with disabled Not for sale and drop the menu",
+          { activeBuys, disabledNotForSale, menuButtons },
+        );
+      } else {
+        assert(mainBuys === 1, "A transient 503 must keep Buy active for retry", { mainBuys, activeBuys });
+      }
+    } finally {
+      await context.close();
+    }
+  }
+}
+
+async function runChannelStockScenario(browser, port, state, requestLog) {
+  const token = "marketplace-channel-stock-token";
+  const start = requestLog.length;
+  const [owned, available] = state[marketCardOpenToken].catalogItems;
+  const sold = { ...available, tokenId: "0x6", item: { ...available.item, token_id: "0x6" }, quantity: 0, offers: [] };
+  state[token] = {
+    mediaListings: [],
+    refreshedListing: marketListingFixture({ item: { ...sold.item, operative: marketListingOperative } }),
+    catalogPageSize: 2,
+    catalogItems: [{ ...owned, quantity: 0, offers: [] }, sold, available],
+    channels: [{ address: owned.ledger, name: "Studio", itemsCount: 3, state: "none", categories: ["video"], plans: [] }],
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    const cards = frame.locator("article.pc2-card");
+    const soldCard = frame.locator(`[data-id="${sold.ledger}:${sold.tokenId}"]`);
+    await soldCard.getByText("Sold out", { exact: true }).first().waitFor();
+    assert(await soldCard.locator('[data-action="buy-listing"]').count() === 0
+      && await soldCard.locator('[data-action="view-offers"]').count() === 2,
+      "A sold-out card and its menu should offer Details without promising a purchase");
+    await frame.locator(`[data-id="${firstLoadMarketItemId}"] .card-actions > [data-action="open-catalog-item"]`).waitFor();
+    await frame.locator('.chip[data-filter="images"]').click();
+    await cards.first().waitFor({ state: "detached" });
+    await frame.locator('[data-media-tab="shops"]').click();
+    await frame.locator('[data-action="open-channel"]').first().click();
+    await frame.locator(".channel-detail").waitFor();
+    await cards.nth(1).waitFor({ timeout: 5000 });
+    await frame.locator('.channel-detail [data-action="explore-load-more"]').click();
+    await cards.nth(2).waitFor({ timeout: 5000 });
+    assert(await cards.count() === 3 && await cards.locator('.card-actions > [data-action="buy-listing"]').count() === 1,
+      "A channel should show its own items across pages regardless of the last Feed filter");
+    await soldCard.locator('.card-actions > [data-action="view-offers"]').click();
+    await frame.locator('#detail-modal [data-action="buy-offer"]').first().waitFor({ timeout: 5000 });
+    const requests = requestLog.slice(start).filter((entry) => entry.token === token);
+    assert(requests.filter((entry) => entry.path === "/api/apps/marketplace/listing").length === 1
+      && !requests.some((entry) => entry.path === "/api/provider/object/buy_offer"),
+      "Details should show newly available offers without starting a purchase");
+  } finally {
+    await page.close();
+    delete state[token];
   }
 }
 
@@ -2276,6 +2934,14 @@ async function run() {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const pageErrors = [];
   const consoleErrors = [];
+  const recordConsoleError = (message) => {
+    if (message.type() === "error") {
+      consoleErrors.push({
+        text: message.text(),
+        url: message.location()?.url || "",
+      });
+    }
+  };
   const nonOkResponses = [];
   const requestFailures = [];
   try {
@@ -2286,18 +2952,19 @@ async function run() {
     const address = server.address();
     assert(address && typeof address === "object", "fixture server did not bind");
     const port = address.port;
+    await runCreatorNavigationScenario(browser, port, state, requestLog);
     await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
-    await runCardAccessRetryScenario(browser, port, state, requestLog);
+    await runCatalogCardScenario(browser, port, state, requestLog);
+    await runChannelStockScenario(browser, port, state, requestLog);
+    await runUnknownCompatibilityScenario(browser, port, state, requestLog);
+    await runCatalogApprovalInboxScenario(browser, port);
+    await runUnsellableCatalogCardScenario(browser, port);
 
     page.on("pageerror", (error) => {
       pageErrors.push(error?.stack || String(error));
     });
-    page.on("console", (message) => {
-      if (message.type() === "error") {
-        consoleErrors.push(message.text());
-      }
-    });
+    page.on("console", recordConsoleError);
     page.on("response", async (response) => {
       if (response.status() < 400) {
         return;
@@ -2327,6 +2994,14 @@ async function run() {
     state[normalToken].initialCatalogBarrier.release();
     state[normalToken].initialInterfacesBarrier.release();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/list_runtime_custody", 1);
+    await frame.locator(".store-row-skeleton").first().waitFor();
+    const initialTitleWithProtectedContent = await frame.locator("#store-title").textContent();
+    assert(
+      initialTitleWithProtectedContent?.trim() === "Feed",
+      "Marketplace must land on Feed when protected content is enabled",
+      { initialTitleWithProtectedContent },
+    );
+    await frame.locator('[data-destination="discover"]').click();
     await frame.locator(".store-row").filter({ hasText: "People" }).first().waitFor();
     const discoverTextWhileMediaPending = await frame.locator("#store-main").textContent();
     assert(
@@ -2409,13 +3084,16 @@ async function run() {
     await frame.locator('[data-destination="media"]').click();
     await frame.locator('.store-row-media').first().waitFor();
     const mediaTitle = await frame.locator("#store-title").textContent();
-    assert(mediaTitle?.trim() === "Media", "Marketplace must expose the Media destination", { mediaTitle });
+    assert(mediaTitle?.trim() === "Feed", "Marketplace must expose the Feed destination", { mediaTitle });
+    const homeContent = frame.locator('#category-list [data-destination="content"]');
+    assert(!await homeContent.isVisible(), "Media and signed models must not create an empty Home content category");
+    assert(!await frame.locator(".store-product-context").count(), "Keep the Marketplace title free of a second description");
     await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
     const mediaRows = await frame.locator(".store-row-media").evaluateAll((nodes) =>
       nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      mediaRows.some((row) => /Creator Video/.test(row) && /2 available/.test(row) && /0\.0₅5/.test(row))
+      mediaRows.some((row) => /Creator Video/.test(row) && /2 originally listed/.test(row) && /0\.0₅5/.test(row))
         // A uint256 is a hex string all the way to the moment it is shown.
         // Whatever the card's wording, none of it may be a raw one.
         && mediaRows.every((row) => !/0x[0-9a-f]+\s*(units|available)/.test(row)),
@@ -2435,35 +3113,59 @@ async function run() {
     );
     await frame.locator("#search-input").fill("");
 
-    // The shelf is grouped by what each item IS, newest first, and a section
-    // exists only when it has something in it.
+    // Unified PC2 Feed shows all 8 items across Videos, Audio, and Documents
+    // without category-row shelf headings on All.
     const sectionTitles = await frame.locator("#store-sections .section-head h2").evaluateAll(
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      // Each section says how many it holds, which is the design's own way of
-      // telling a shelf of three from a shelf of thirty.
-      // Five videos and two documents: this Home's own, plus the market's.
-      sectionTitles.join("|") === "Videos 5|Audio 1|Documents 2",
-      "Explore must group items by kind, in order, with counts and no empty section",
+      sectionTitles.length === 0,
+      "Explore All must render one unified PC2 Feed without category shelf headers",
       sectionTitles,
     );
-    const videoTitles = await frame
-      .locator("#store-sections .section:has(.section-head h2:has-text('Videos')) .card-title")
-      .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() || ""));
-    // A section shows three and offers the rest, so a shelf fits on screen.
+    // PC2 unified Feed grid: one responsive grid containing every media kind
+    // with 3 columns at 1040 px desktop, full uncropped artwork, and no
+    // category-row slicing.
+    const gridStats = (width) => frame
+      .locator("#store-sections .pc2-feed-grid")
+      .evaluate((grid) => {
+        const cards = [...grid.querySelectorAll(":scope > .card.pc2-card")];
+        const firstThumb = cards[0]?.querySelector(".thumb");
+        const firstImg = firstThumb?.querySelector("img");
+        const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
+        return {
+          width: document.documentElement.clientWidth,
+          cols,
+          count: cards.length,
+          skeletons: grid.querySelectorAll(".skeleton").length,
+          firstThumbTop: firstThumb ? Math.round(firstThumb.getBoundingClientRect().top) : 9999,
+          objectFit: firstImg ? getComputedStyle(firstImg).objectFit : "contain",
+        };
+      });
+    await page.setViewportSize({ width: 1040, height: 900 });
+    await waitForFrameWidth(frame, 1040);
+    const desktop1040 = await gridStats(1040);
     assert(
-      videoTitles.length === 3
-        && (await frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]').count()) === 1,
-      "A section shows three items and offers the rest behind See all",
-      videoTitles,
+      desktop1040.cols === 3
+        && desktop1040.count === 8
+        && desktop1040.skeletons === 0
+        && desktop1040.firstThumbTop <= 145
+        && desktop1040.objectFit === "contain",
+      "Desktop 1040px Feed must show a 3-column unified PC2 grid with uncropped artwork and first cover <= 145px",
+      desktop1040,
     );
+    await page.setViewportSize({ width: 1920, height: 900 });
+    await waitForFrameWidth(frame, 1920);
+    const wide1920 = await gridStats(1920);
     assert(
-      (await frame.locator('.section:has(.section-head h2:has-text("Audio")) [data-action="explore-more"]').count()) === 0,
-      "A section with nothing held back offers no See all",
+      wide1920.cols > desktop1040.cols,
+      "A wider window fits more cards across the unified PC2 Feed grid",
+      { desktop1040, wide1920 },
     );
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await waitForFrameWidth(frame, 1280);
     const musicTitles = await frame
-      .locator("#store-sections .section:has(.section-head h2:has-text('Audio')) .card-title")
+      .locator('#store-sections .pc2-card[data-media-kind="musics"] .card-title')
       .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() || ""));
     assert(
       musicTitles.length === 1 && musicTitles[0] === "A Song.mp3",
@@ -2483,20 +3185,33 @@ async function run() {
       foreignTitles,
     );
     // An item known only to the index has no file name, so the line under its
-    // title says what the card is otherwise missing rather than repeating it.
-    const foreignMeta = await frame
-      .locator('.card:has(.card-title:text-is("Someone Else\'s Film")) .card-meta')
-      .textContent();
+    // title names the channel/seller without repeating the title or the
+    // footer's stock count.
+    const foreignFilmCard = frame.locator('.card:has(.card-title:text-is("Someone Else\'s Film"))');
+    const foreignMeta = await foreignFilmCard.locator(".card-meta").textContent();
+    const foreignStock = await foreignFilmCard.locator(".card-foot .stock").textContent();
     assert(
       !/Someone Else's Film/.test(foreignMeta || "")
-        && /12 available/.test(foreignMeta || "")
-        && /by 0x34daf3/.test(foreignMeta || ""),
-      "A card must not repeat its own title in the line beneath it",
-      { foreignMeta },
+        && !/available/.test(foreignMeta || "")
+        && !/0x[0-9a-f]{4}/i.test(foreignMeta || "")
+        && /12 available/.test(foreignStock || ""),
+      "A card must not repeat its own title or stock count in the line beneath it",
+      { foreignMeta, foreignStock },
     );
     // ...and My listings is this Home's own, which never includes them.
+    // Creator can publish while Marketplace stays open in Home.
+    const newMint = "2".repeat(64);
+    state[normalToken].mediaListings.push(mediaListing({
+      mintId: newMint,
+      displayName: "Second publish",
+      accessState: "creator",
+      quantity: "0x1",
+      price: "0x3",
+    }));
+    const newCard = frame.locator(`.card[data-mint="${newMint}"]`);
     await frame.locator('[data-media-tab="mine"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(`.card[data-mint="${mediaCreatorMint}"]`).waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       !(await frame.locator("#import-listing").isVisible())
         && !(await frame.locator("#media-toolbar").isVisible()),
@@ -2511,7 +3226,7 @@ async function run() {
       mineTitles,
     );
     await frame.locator('[data-media-tab="explore"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
 
     // A cover that has landed leaves no shimmer behind it, and one that never
     // arrives leaves the placeholder rather than a frame that shimmers for
@@ -2568,71 +3283,45 @@ async function run() {
       title: node.querySelector(".card-title")?.textContent?.trim() || "",
       meta: node.querySelector(".card-meta")?.textContent?.trim() || "",
       cover: node.querySelector(".app-icon-img")?.dataset.contentCid || "",
+      preview: !!node.querySelector('[data-action="play-preview"]'),
     }));
     // The line under the title names the file, because that differs from the
     // title and says which copy this is.
     assert(
       titled.title === "Big Buck Bunny"
         && /Creator Video/.test(titled.meta)
-        && titled.cover === mediaCoverCid,
+        && titled.cover === mediaCoverCid && !titled.preview,
       "A published document gives a card its title and cover, with the file still named beneath",
       titled,
     );
     const untitled = await frame.locator(`.card[data-mint="${mediaSongMint}"]`).evaluate((node) => ({
       title: node.querySelector(".card-title")?.textContent?.trim() || "",
       cover: node.querySelector(".app-icon-img")?.getAttribute("src") || "",
+      preview: !!node.querySelector('[data-action="play-preview"]'),
     }));
     assert(
-      untitled.title === "A Song.mp3" && untitled.cover === "",
+      untitled.title === "A Song.mp3" && untitled.cover === "" && !untitled.preview,
       "An item with no published document keeps its file name and its placeholder",
       untitled,
     );
 
-    // Open Videos in full, so every state below is on screen: a shelf shows
-    // three, and these assertions are about the cards rather than the shelf.
-    await frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]').click();
     await frame.locator(`.card[data-mint="${mediaAvailableMint}"]`).waitFor();
 
-    // From here the checks are about cards rather than about the shelf, so
-    // Videos is opened in full: a shelf shows three of a kind on purpose.
     const openVideosInFull = async () => {
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
-      const more = frame.locator('.section:has(.section-head h2:has-text("Videos")) [data-action="explore-more"]');
-      if (await more.count()) {
-        await more.click();
-      }
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
       await frame.locator(`.card[data-mint="${mediaAvailableMint}"]`).waitFor();
     };
     await openVideosInFull();
 
-    // Each state names itself on the card, rather than leaving a person to
-    // work it out from what is missing.
-    // Pressing the tab a person is already on takes them back to the whole
-    // shelf, which is what the helper below relies on.
-    //
-    // A shelf shows three of a kind and holds the rest behind See all, so a
-    // check about one card brings that card into view first. Which section it
-    // lives in is the shelf's business, not the test's.
+    // Ensure the requested card is present on Explore.
     const ensureCard = async (mint) => {
       const card = frame.locator(`.card[data-mint="${mint}"]`);
       if (await card.count()) {
         return;
       }
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
-      if (await card.count()) {
-        return;
-      }
-      const sections = await frame.locator('[data-action="explore-more"]').count();
-      for (let index = 0; index < sections; index += 1) {
-        await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card").first().waitFor();
-        await frame.locator('[data-action="explore-more"]').nth(index).click();
-        if (await card.count()) {
-          return;
-        }
-      }
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
     };
     const cardState = async (mint) => {
       await ensureCard(mint);
@@ -2658,19 +3347,7 @@ async function run() {
         return;
       }
       await frame.locator('[data-media-tab="explore"]').click();
-      await frame.locator(".card").first().waitFor();
-      if (await card.count()) {
-        return;
-      }
-      const sections = await frame.locator('[data-action="explore-more"]').count();
-      for (let index = 0; index < sections; index += 1) {
-        await frame.locator('[data-media-tab="explore"]').click();
-        await frame.locator(".card").first().waitFor();
-        await frame.locator('[data-action="explore-more"]').nth(index).click();
-        if (await card.count()) {
-          return;
-        }
-      }
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
     };
     const catalogCardState = (locator) => locator.evaluate((node) => ({
       badge: node.querySelector(".tag.right")?.textContent?.trim() || "",
@@ -2706,7 +3383,7 @@ async function run() {
     const creatorState = await cardState(mediaCreatorMint);
     assert(
       creatorState.badge === "Listed by you"
-        && creatorState.actions.join("|") === "share-listing|download-copy|open-media",
+        && creatorState.actions.join("|") === "card-menu|share-listing|download-copy|open-media",
       "A listing this Home made says so, and offers its link, a rebuild and the item",
       creatorState,
     );
@@ -2720,7 +3397,7 @@ async function run() {
         && ownedState.stock === ""
         && !/available/.test(ownedState.text)
         && !/Purchased/.test(ownedState.text)
-        && ownedState.actions.join("|") === "download-copy|open-media",
+        && ownedState.actions.join("|") === "card-menu|download-copy|list-catalog-item|open-media",
       "A copy this Home holds says it is in the Library instead of naming a price or a stock again",
       ownedState,
     );
@@ -2728,11 +3405,9 @@ async function run() {
     assert(
       soldOutState.badge === "Sold out"
         && soldOutState.stock === "0 available"
-        // No control at all, rather than one that cannot work: this Home
-        // cannot tell anyone when a copy frees up.
-        && soldOutState.actions.length === 0
-        && soldOutState.note === "Sold out",
-      "An item with nothing left to sell offers nothing, and says why",
+        && soldOutState.actions.join("|") === "view-offers"
+        && /Details/.test(soldOutState.text),
+      "Sold-out cards let the buyer check for new offers without starting a purchase",
       soldOutState,
     );
     // A play control is offered on what this person can open, and on nothing
@@ -2747,8 +3422,11 @@ async function run() {
       (await cardState(mediaAvailableMint)).play === 0 && soldOutState.play === 0,
       "An item this Home cannot open offers no play control",
     );
-    await frame.locator('[data-action="explore-all"]').click();
-    await frame.locator(".card").first().waitFor();
+    const exploreAllBtn = frame.locator('[data-action="explore-all"]');
+    if (await exploreAllBtn.count()) {
+      await exploreAllBtn.click();
+    }
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
 
     // A document folds its two secondary actions behind one control, because
     // a page leaves less room beside it. The actions are the same either way.
@@ -2814,12 +3492,12 @@ async function run() {
         && await paperCard.locator('[data-action="card-menu"]:focus').isVisible(),
       "One Escape closes Share and returns to the same document after a refresh",
     );
-    // A video shows them plainly, in the room it has.
+    // Every PC2 card folds Share and Download cleanly into its overflow menu.
     const videoCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
     assert(
-      (await videoCard.locator('.card-actions > [data-action="download-copy"]').count()) === 1
-        && (await videoCard.locator('[data-action="card-menu"]').count()) === 0,
-      "A video card shows its secondary actions without folding them",
+      (await videoCard.locator('.menu [data-action="download-copy"]').count()) === 1
+        && (await videoCard.locator('[data-action="card-menu"]').count()) === 1,
+      "A video card folds its secondary actions into the overflow menu",
     );
 
     const paperState = await cardState(mediaPaperMint);
@@ -2872,10 +3550,10 @@ async function run() {
       "A video card fills its frame",
     );
     // A price is shortened only when the short form is exactly the price, and
-    // the exact value travels with it either way.
+    // keeps its explicit payment currency token beside the amount.
     assert(
-      soldOutState.units === "$0.1" && soldOutState.unitsTitle === "0.1 USDC",
-      "A price is shown as money, with the token amount kept exactly",
+      soldOutState.units === "0.1 USDC" && soldOutState.unitsTitle === "0.1 USDC",
+      "A price is shown as money with explicit token symbol, exact",
       soldOutState,
     );
     // A price too small to read in full is written with its significant
@@ -2883,7 +3561,7 @@ async function run() {
     // and the exact amount stays on the element.
     const tiny = await cardState(mediaCreatorMint);
     assert(
-      tiny.units === "$0.0₅5" && tiny.unitsTitle === "0.000005 USDC",
+      tiny.units === "0.0₅5 USDC" && tiny.unitsTitle === "0.000005 USDC",
       "A very small price counts its zeros instead of printing them",
       tiny,
     );
@@ -2891,23 +3569,23 @@ async function run() {
     // Every significant digit survives being shortened.
     const smallMulti = await cardState(mediaAvailableMint);
     assert(
-      smallMulti.units === "$0.0₃123" && smallMulti.unitsTitle === "0.000123 USDC",
+      smallMulti.units === "0.0₃123 USDC" && smallMulti.unitsTitle === "0.000123 USDC",
       "Counting a price's zeros must keep every digit that follows them",
       smallMulti,
     );
 
-    // A currency with a mark wears it instead of its name.
+    // Ether keeps its explicit ETH symbol instead of a shorthand mark.
     const ether = await cardState(mediaSongMint);
     assert(
-      ether.units === "Ξ0.0₁₇9" && ether.unitsTitle === "0.000000000000000009 ETH",
-      "A price in ether is marked, not named",
+      ether.units === "0.0₁₇9 ETH" && ether.unitsTitle === "0.000000000000000009 ETH",
+      "A price in ether shows its explicit ETH symbol",
       ether,
     );
 
     // ...and a price no shorter for being shortened stays as it is.
     const longPrice = await cardState(mediaPaperMint);
     assert(
-      longPrice.units === "$12.345" && longPrice.unitsTitle === "12.345 USDC",
+      longPrice.units === "12.345 USDC" && longPrice.unitsTitle === "12.345 USDC",
       "A price keeps every digit it has: no rounding on the way to the card",
       longPrice,
     );
@@ -2935,13 +3613,26 @@ async function run() {
       nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      tabsVisible && tabLabels.join("|") === "Explore|Shops|My listings",
-      "Media must offer Explore, Shops and My listings",
+      tabsVisible && tabLabels.join("|") === "Feed|Channels|My listings|Earnings",
+      "Media must offer Feed, Channels, My listings and Earnings",
       { tabsVisible, tabLabels },
     );
     assert(
       await frame.locator("#import-listing").isVisible(),
-      "Add a listing must be offered on Explore",
+      "Open link must be offered on Feed",
+    );
+    const controlBounds = await frame.evaluate(() =>
+      ["#store-title", "#import-listing .add-input", "#import-listing-submit"].map((selector) => {
+        const { top, bottom } = document.querySelector(selector).getBoundingClientRect();
+        return { top, bottom };
+      }),
+    );
+    assert(
+      Math.abs(controlBounds[1].top - controlBounds[2].top) < 1
+        && Math.abs(controlBounds[1].bottom - controlBounds[2].bottom) < 1
+        && Math.abs(((controlBounds[0].top + controlBounds[0].bottom) / 2) - ((controlBounds[1].top + controlBounds[1].bottom) / 2)) < 4,
+      "Desktop Feed title, listing field and Open link must align on one row",
+      { controlBounds },
     );
     await frame.locator('[data-media-tab="shops"]').click();
     assert(
@@ -2983,7 +3674,7 @@ async function run() {
       shopRows.length === 3
         && /Test CH-3\.0-rc7/.test(shopRows[0])
         && /40 items/.test(shopRows[0])
-        && /Music/.test(shopRows[0]),
+        && /Audio/.test(shopRows[0]),
       "Shops must name each channel and how much is in it",
       shopRows,
     );
@@ -3012,9 +3703,10 @@ async function run() {
       "No directory URL or sentinel may reach the page",
     );
 
-    // A subscription is offered only to someone who could use one. A channel
-    // this Home administers has nothing to sell it, and an unconfirmed state
-    // must not draw the button either.
+    // Each channel card shows the state `/channels` sent: Subscribe priced at
+    // the cheapest plan for a channel this person neither runs nor
+    // subscribes to, Yours for their own, Subscribed for one they pay for.
+    // No per-channel access read is made on load.
     await frame.locator('.store-row-shop [data-action="subscribe-channel"]').first().waitFor();
     const subscribeButtons = await frame.locator('[data-action="subscribe-channel"]').evaluateAll(
       (nodes) => nodes.map((node) => ({
@@ -3026,30 +3718,94 @@ async function run() {
     assert(
       subscribeButtons.length === 1
         && subscribeButtons[0].shop === "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
-        && subscribeButtons[0].label === "Subscribe",
-      "Subscribe must be offered on a channel this Home neither runs nor subscribes to",
+        && subscribeButtons[0].label === "Subscribe · 3 USDC / mo"
+        && !subscribeButtons[0].disabled,
+      "Subscribe, priced at the cheapest plan with explicit currency, is offered only on a channel this person neither runs nor subscribes to",
       subscribeButtons,
     );
-    assert(
-      subscribeButtons[0].disabled,
-      "Subscribe must not look available while the payment path does not exist",
-      subscribeButtons,
-    );
-    const unknownRowText = await frame
+    const subscribedRowText = await frame
       .locator('.store-row-shop[data-shop="0x1234567890abcdef1234567890abcdef12345678"]')
       .textContent();
     assert(
-      /Access unknown/.test(unknownRowText || ""),
-      "A channel whose access could not be read must say so, not offer a subscription",
-      { unknownRowText },
+      /Subscribed/.test(subscribedRowText || "") && !/Subscribe ·/.test(subscribedRowText || ""),
+      "A channel this person subscribes to says Subscribed instead of offering a subscription",
+      { subscribedRowText },
     );
     const adminRowText = await frame
       .locator('.store-row-shop[data-shop="0x56d2d76a8e3a1c9551efe1201e15b517f77cb9b0"]')
       .textContent();
     assert(
-      /Yours/.test(adminRowText || ""),
-      "A channel this Home administers must say so instead of offering a subscription",
+      /Yours/.test(adminRowText || "") && !/Subscribe/.test(adminRowText || ""),
+      "A channel this person runs must say Yours instead of offering a subscription",
       { adminRowText },
+    );
+    assert(
+      requestLog.filter((entry) => entry.path === "/api/apps/marketplace/channel-access").length === 0,
+      "Shops must not ask /channel-access: each card's state comes from /channels",
+    );
+    // Subscribe opens the channel's plans in a sheet, on its own Close; the
+    // sheet still links to the channel's page on ela.city through Home.
+    await frame.locator('[data-action="subscribe-channel"]').click();
+    await frame.locator('#detail-modal.active [data-action="subscribe-plan"]').first().waitFor();
+    const planRows = await frame.locator('#detail-modal [data-action="subscribe-plan"]').evaluateAll(
+      (buttons) => buttons.map((button) => button.dataset.plan),
+    );
+    const sheetFocus = await frame.evaluate(() => document.activeElement?.dataset?.action || "");
+    assert(
+      planRows.length === 2 && planRows.includes("1") && planRows.includes("2") && sheetFocus === "close-detail",
+      "The Subscribe sheet lists every plan and opens on Close, never on a payment",
+      { planRows, sheetFocus },
+    );
+    const externalBefore = await page.evaluate(() =>
+      window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").length);
+    await frame.locator('#detail-modal [data-action="open-channel-web"]').click();
+    await page.waitForFunction(
+      (count) => window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").length > count,
+      externalBefore,
+    );
+    const subscribeOpen = await page.evaluate(() =>
+      window.homeMessages.filter((entry) => entry.message?.type === "home:open-external").at(-1)?.message);
+    assert(
+      subscribeOpen?.url === "https://base.ela.city/channels/0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"
+        && subscribeOpen.homeToken === normalToken,
+      "View on ela.city must open the channel through Home",
+      subscribeOpen,
+    );
+    await frame.locator('#detail-modal [data-action="subscribe-plan"][data-plan="1"]').click();
+    await waitForToastText(frame, "Subscribed to Test CH-3.0-rc7.");
+    const subscribeRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/subscribe_plan").at(-1);
+    assert(
+      subscribeRequest?.token === normalToken
+        && JSON.stringify(subscribeRequest.body) === JSON.stringify({
+          channel: "0x0ebac909d31ef0074495e752c0cf4ea49ba13c41",
+          plan_id: 1,
+          agreed: { price: "0x2dc6c0", pay_token: mediaPayToken },
+        }),
+      "Subscribe sends the channel, the plan and the terms the person saw",
+      subscribeRequest,
+    );
+    const paidRowText = await frame
+      .locator('.store-row-shop[data-shop="0x0ebac909d31ef0074495e752c0cf4ea49ba13c41"]')
+      .textContent();
+    assert(
+      /Subscribed/.test(paidRowText || "") && !/Subscribe ·/.test(paidRowText || ""),
+      "A channel subscribed to from the sheet says Subscribed at once",
+      { paidRowText },
+    );
+    await frame.locator('[data-action="close-detail"]').first().click();
+    await frame.locator('.store-row-shop [data-action="open-channel"]').first().click();
+    await frame.locator(".channel-detail").waitFor();
+    assert(
+      /Test CH-3\.0-rc7/.test((await frame.locator(".channel-detail-title").textContent()) || ""),
+      "Opening a channel must show its publisher page",
+    );
+    await frame.locator('[data-action="all-channels"]').click();
+    await frame.locator(".store-row-shop").first().waitFor();
+
+    // Without Library in catalog, the My Library shortcut stays hidden.
+    assert(
+      !(await frame.locator("#media-library-shortcut").isVisible()),
+      "My Library shortcut must stay hidden when Library is not available in catalog",
     );
 
 
@@ -3057,13 +3813,13 @@ async function run() {
     // My listings: Explore is other people's shelf, and adding to that means
     // buying rather than minting.
     await frame.locator('[data-media-tab="explore"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       (await frame.locator('[data-action="open-creator"]').count()) === 0,
       "Explore must not offer to mint",
     );
     await frame.locator('[data-media-tab="mine"]').click();
-    await frame.locator(".card").first().waitFor();
+    await frame.locator(".card:not(.skeleton)").first().waitFor();
     assert(
       !(await frame.locator("#import-listing").isVisible())
         && !(await frame.locator("#media-toolbar").isVisible()),
@@ -3094,12 +3850,14 @@ async function run() {
       await frame.locator("#import-listing").isVisible(),
       "Returning to Explore must restore the shelf and its Add-a-listing control",
     );
-    // A tab lives in Media. Leaving for Apps and coming back must not leave a
-    // tab strip stranded over a catalog that has no tabs.
+    // Sidebar media links stay in the sidebar with none selected on Home apps,
+    // while Media link import and filter toolbar stay hidden on Home apps.
     await frame.locator('[data-destination="discover"]').click();
     assert(
-      !(await frame.locator("#media-tabs").isVisible()),
-      "The Media tabs must not follow the person to the catalog",
+      !(await frame.locator("#media-head").isVisible())
+        && !(await frame.locator("#media-toolbar").isVisible())
+        && (await frame.locator('#media-tabs [aria-selected="true"]').count()) === 0,
+      "Leaving for Home apps must clear Media tab selection and hide Media controls",
     );
     await frame.locator('[data-destination="media"]').click();
     await frame.locator(".store-row-media").first().waitFor();
@@ -3150,7 +3908,10 @@ async function run() {
       "The purchase confirmation must open with focus on Cancel, not on Buy",
       confirmFocus,
     );
-    const buyTermsText = await frame.locator("#detail-content").textContent();
+    const terms = frame.locator("#detail-content");
+    assert(!/0x[0-9a-f]{6}/i.test(await terms.innerText()), "Keep token and seller addresses under Technical details");
+    await terms.getByText("Technical details", { exact: true }).click();
+    const buyTermsText = await terms.innerText();
     assert(
       /0\.000123 USDC/.test(buyTermsText || "")
         && /0x111111\.\.\.111111/.test(buyTermsText || "")
@@ -3234,7 +3995,14 @@ async function run() {
       "Marketplace must not ask Runtime about a link it already knows is wrong -- neither the listing read nor the import",
     );
 
+    const importedMiss = page.waitForResponse((response) =>
+      response.url().endsWith(importedMetadataPath) && response.status() === 404);
     await frame.locator("#import-listing-uri").fill(importedListingUri);
+    assert(
+      (await frame.locator(".toast.visible.error").count()) === 0
+        && !(await frame.locator("#import-listing-uri").getAttribute("aria-invalid")),
+      "Editing the listing link must clear its previous validation error",
+    );
     await frame.locator("#import-listing-submit").click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/import_runtime_custody", 1);
     const importRequest = requestLog.find(
@@ -3246,9 +4014,31 @@ async function run() {
       "Marketplace must send the listing link as the one typed request Runtime verifies",
       importRequest,
     );
+    // A verified import opens the live offers for that item before the
+    // person can return to the shelf and refresh its missing preview.
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    const followUp = requestLog.slice(requestLog.indexOf(importRequest) + 1).find(
+      (entry) => entry.token === normalToken && entry.path === "/api/apps/marketplace/listing",
+    );
+    assert(
+      followUp?.body?.start?.item?.ledger === localMediaLedger
+        && followUp.body.start.item.token_id === `0x${mediaImportedMint.slice(0, 2)}`,
+      "The imported package must open offers for its own ledger and token",
+      followUp?.body?.start,
+    );
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
+    await frame.locator("#detail-modal:not(.active)").waitFor({ state: "attached" });
     await ensureCard(mediaImportedMint);
     const importedCard = frame.locator(`.store-row-media[data-mint="${mediaImportedMint}"]`);
     await importedCard.locator('[data-action="buy-media"]').waitFor();
+    await importedMiss;
+    assert(await importedCard.locator('[data-action="play-preview"]').count() === 0,
+      "A missing document must leave Buy available without a preview");
+    state[normalToken].importedMetadataReady = true;
+    await frame.locator('[data-action="refresh-media"]').click();
+    await importedCard.locator(`[data-action="play-preview"][data-preview-cid="${importedPreviewCid}"]`).waitFor();
+    assert(requestLog.filter((entry) => entry.path === importedMetadataPath && entry.token === normalToken).length === 2,
+      "Refresh must retry a failed metadata read exactly once");
     const importedRowText = await importedCard.textContent();
     assert(
       // The control says what it does: an item this Home does not hold is
@@ -3271,27 +4061,79 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const offerRowCount = await frame.locator("#detail-modal .offer-row").count();
     assert(offerRowCount === 2, "Pasting an asset link must open the offer sheet with one row per live offer", { offerRowCount });
-    // The sheet opens on its Close, never on a Buy (UI-M6).
-    assert(
-      await frame.evaluate(() => document.activeElement?.classList.contains("modal-close") === true),
-      "The offer sheet must open with focus on its Close, not on a Buy",
-    );
-    // Each Buy names who it buys from and at what price, for a person who
-    // cannot see the row around it (UI-M5).
-    const buyALabel = await frame
-      .locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"] [data-action="buy-offer"]`)
-      .getAttribute("aria-label");
-    const sellerATitle = await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"] .offer-row-seller`).getAttribute("title");
-    assert(
-      buyALabel === `Buy from ${marketSellerA} for 3 USDC` && sellerATitle === marketSellerA,
-      "A row's Buy must be labelled with the full seller and the price, and the seller's full address must be its title",
-      { buyALabel, sellerATitle },
-    );
+    // Back takes initial focus, so Enter cannot spend.
+    const inPage = await frame.evaluate(() => {
+      const back = document.activeElement;
+      return back?.dataset.action === "close-detail" && back.textContent.includes("Back")
+        && back.closest("main, [role=main]") && !back.closest("[role=dialog]")
+        && !document.querySelector("#store-main").checkVisibility();
+    });
+    assert(inPage, "Item details must open as a page with focus on Back");
+    const previewButton = frame.locator('#detail-modal.active [data-action="play-preview"]');
+    const previewPath = `/content/${marketAssetLinkCid}/preview.mp4`;
+    const previewRequests = () => requestLog.filter((entry) => entry.path === previewPath);
+    const paymentRequests = () => requestLog.filter((entry) =>
+      ["/api/provider/object/buy", "/api/provider/object/buy_offer"].includes(entry.path)).length;
+    const paymentsBeforePreview = paymentRequests();
+    await previewButton.waitFor();
+    assert(previewRequests().length === 0, "Opening the listing must not fetch the preview");
+    await previewButton.press("Enter");
+    const inlineRetry = frame.locator("#detail-modal.active .offer-preview-stage [data-retry-preview]");
+    await inlineRetry.waitFor();
+    assert(previewRequests().length === 1 && previewRequests()[0].token === normalToken,
+      "Preview must read only the advertised clip with the current Home token");
+    await inlineRetry.press("Escape");
+    await frame.locator("#detail-modal.active .offer-preview-stage.is-playing").waitFor({ state: "detached" });
+    assert(paymentRequests() === paymentsBeforePreview
+      && await previewButton.evaluate((button) => button === document.activeElement),
+      "Closing a failed preview returns to the same listing without starting a purchase");
+    // Each offer names a distinct seller and price. Reveal the complete address on demand.
+    const sellerRow = frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerA}"]`);
+    const sellerInfo = sellerRow.locator("summary");
+    assert(await sellerRow.getByRole("button", { name: "Buy from Seller 1 for 3 USDC" }).count() === 1
+      && !/0x[0-9a-f]{4}/i.test(await sellerRow.innerText()), "Buy must identify the seller and price without reading a wallet address");
+    await sellerInfo.press("Enter");
+    assert((await sellerRow.innerText()).includes(marketSellerA), "Seller details must show the exact address");
+    await sellerInfo.press("Enter");
+    assert(paymentRequests() === paymentsBeforePreview && !(await sellerRow.innerText()).includes(marketSellerA),
+      "Inspecting a seller cannot start a purchase");
+    for (const [width, height] of [[1440, 900], [1040, 714], [844, 390], [390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await setPhoneFormFactor(frame, width < 500);
+      await waitForFrameWidth(frame, width);
+      await frame.waitForFunction(height => innerHeight === height, height);
+      const geometry = await frame.locator("#detail-modal").evaluate(view => {
+        const reachable = selector => {
+          const node = view.querySelector(selector);
+          const rect = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        };
+        const box = selector => view.querySelector(selector).getBoundingClientRect();
+        const buy = box('[data-action="buy-offer"]');
+        const title = box("h1");
+        return {
+          reachable: reachable(".listing-back") && reachable('[data-action="buy-offer"]'),
+          ordered: box(".offer-preview-stage").bottom <= title.top && title.bottom <= buy.top,
+          fits: view.scrollWidth <= view.clientWidth + 1 && buy.right <= view.getBoundingClientRect().right + 1,
+          visible: buy.bottom <= innerHeight + 1 && box(".offer-row-price").bottom <= innerHeight + 1,
+          nestedScroll: [...view.querySelectorAll("*")].some(node =>
+            /auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1),
+        };
+      });
+      assert(geometry.reachable && geometry.ordered && geometry.fits && geometry.visible && !geometry.nestedScroll,
+        "Preview, title and first purchase must fit on one page without nested scrolling", { width, height, geometry });
+      if (process.env.PROOF_DIR) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await page.screenshot({ animations: "disabled", path: process.env.PROOF_DIR + "/item-" + width + ".png" });
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await setPhoneFormFactor(frame, false);
     const offerPrices = await frame.locator("#detail-modal .offer-row-price").evaluateAll(
       (nodes) => nodes.map((node) => node.textContent?.trim() || ""),
     );
     assert(
-      offerPrices.some((text) => /\$3\b/.test(text)) && offerPrices.some((text) => /\$2\b/.test(text)),
+      offerPrices.some((text) => /\b3 USDC\b/.test(text)) && offerPrices.some((text) => /\b2 USDC\b/.test(text)),
       "The offer sheet must show each live offer's own price",
       offerPrices,
     );
@@ -3312,7 +4154,7 @@ async function run() {
     const goneRowText = await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerB}"]`).textContent();
     const goneSheetText = await frame.locator("#detail-modal").textContent();
     assert(
-      !/\d+ available|new terms|\$2/.test(goneRowText || "")
+      !/\d+ available|new terms|\b2 USDC\b/.test(goneRowText || "")
         && !/Review and confirm/.test(goneSheetText || "")
         && (await frame.locator(`#detail-modal .offer-row[data-seller="${marketSellerB}"].offer-row-changed`).count()) === 0,
       "A gone offer's row must say it is no longer available and nothing that contradicts it",
@@ -3342,7 +4184,7 @@ async function run() {
     const termsChangedText = await frame.locator("#detail-modal").textContent();
     assert(
       /The seller changed the terms\. Review and confirm\./.test(termsChangedText || "")
-        && /\$5\b/.test(termsChangedText || ""),
+        && /\b5 USDC\b/.test(termsChangedText || ""),
       "A terms_changed answer must re-render the sheet with the seller's fresh terms",
       { termsChangedText },
     );
@@ -3398,9 +4240,11 @@ async function run() {
       { adoptedToast },
     );
     assert(
-      !(await frame.locator("#detail-modal").evaluate((node) => node.classList.contains("active"))),
-      "A completed purchase must close the sheet that was showing it",
+      await frame.locator('#detail-modal.active [data-action="open-catalog-item"]').count() === 1
+        && await frame.locator('#detail-modal.active [data-action="buy-offer"]').count() === 0,
+      "A completed purchase must keep the sheet open with a primary Open button and no remaining Buy buttons",
     );
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
     // Readability is advisory (shared-context.md D8): a foreign asset still
     // opens the same sheet, and says only where it opens.
@@ -3408,6 +4252,7 @@ async function run() {
     await frame.locator("#import-listing-submit").click();
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const foreignSheetText = await frame.locator("#detail-modal").textContent();
+    assert(await previewButton.count() === 0, "An older listing must not inherit another listing’s preview");
     assert(
       /Opens on ela\.city/.test(foreignSheetText || ""),
       "A foreign listing's sheet must say it opens on ela.city",
@@ -3420,7 +4265,7 @@ async function run() {
     await frame.locator('[data-media-tab="explore"]').click();
     await frame.locator('.card-title:text-is("Someone Else\'s Film")').waitFor();
     const exploreFilmCard = frame.locator('.card:has(.card-title:text-is("Someone Else\'s Film"))');
-    const filmBuy = exploreFilmCard.locator('[data-action="buy-listing"]');
+    const filmBuy = exploreFilmCard.locator('.card-actions > [data-action="buy-listing"]');
     await filmBuy.waitFor();
     const filmListingRequests = () => requestLog.filter((entry) =>
       entry.path === "/api/apps/marketplace/listing"
@@ -3428,16 +4273,16 @@ async function run() {
       && entry.body?.start?.item?.ledger === marketExploreLedger
       && entry.body?.start?.item?.token_id === marketExploreTokenId);
     const listingRequestsBeforeExplore = filmListingRequests().length;
-    // Let the automatic account check answer before holding the read
-    // triggered by the person's click.
+    // The row names no live offer, so the person's click reads the listing;
+    // the read is held to watch the card while it works.
     state[normalToken].exploreListingBarrier = createBarrier();
     await filmBuy.click();
     await filmBuy.and(exploreFilmCard.locator('[aria-busy="true"]')).waitFor();
     // While the listing is read the card says it is working, and a second
     // press asks nothing more (UI-M11).
-    const exploreBuyBusy = await exploreFilmCard.locator('[data-action="buy-listing"]').getAttribute("aria-busy");
+    const exploreBuyBusy = await exploreFilmCard.locator('.card-actions > [data-action="buy-listing"]').getAttribute("aria-busy");
     // A press on a control marked busy still reaches the page's handler.
-    await exploreFilmCard.locator('[data-action="buy-listing"]').dispatchEvent("click");
+    await exploreFilmCard.locator('.card-actions > [data-action="buy-listing"]').dispatchEvent("click");
     await page.waitForTimeout(200);
     assert(
       exploreBuyBusy === "true" && await filmBuy.isDisabled()
@@ -3469,9 +4314,12 @@ async function run() {
     // in the background. What it must never do is repaint whatever sheet is
     // open by the time its next tick lands -- proven here by opening a
     // different item's sheet and letting a tick pass over it undisturbed.
-    const exploreBuyOfferRequestsBefore = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").length;
+    const offerRequests = () => requestLog.filter((entry) =>
+      entry.path === "/api/provider/object/buy_offer" && entry.token === normalToken);
+    const exploreBuyOfferRequestsBefore = offerRequests().length;
     await frame.locator('#detail-modal .offer-row [data-action="buy-offer"]').click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", exploreBuyOfferRequestsBefore + 1);
+    const explorePoll = JSON.stringify(offerRequests().at(-1).body);
     await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
     await frame.locator("#import-listing-uri").fill(marketForeignAssetLink);
@@ -3484,7 +4332,8 @@ async function run() {
     await page.waitForTimeout(4500);
     const foreignSheetTextAfterTick = await frame.locator("#detail-modal").textContent();
     assert(
-      foreignSheetTextAfterTick === foreignSheetTextBeforeTick
+      offerRequests().filter((entry) => JSON.stringify(entry.body) === explorePoll).length >= 2
+        && foreignSheetTextAfterTick === foreignSheetTextBeforeTick
         && /Opens on ela\.city/.test(foreignSheetTextAfterTick || "")
         && (await frame.locator("#detail-modal .offer-row").count()) === 1,
       "A background buy still polling for one item must never repaint another item's open sheet",
@@ -3505,9 +4354,15 @@ async function run() {
     };
     const pendingAdoptionToast = "Bought. Use Download copy to add it to your Library here.";
     const offerRow = (seller) => frame.locator(`#detail-modal .offer-row[data-seller="${seller}"]`);
-    const buyOfferCount = () => requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").length;
+    // One item's purchases. The Explore film's buy keeps polling in the
+    // background, so a page-wide count can tick during a step about another
+    // item.
+    const itemBuyOfferCount = (tokenId) => requestLog.filter(
+      (entry) => entry.path === "/api/provider/object/buy_offer" && entry.body?.item?.token_id === tokenId,
+    ).length;
+    const buyOfferCount = () => offerRequests().filter((entry) => JSON.stringify(entry.body) !== explorePoll).length;
     const pressBuy = async (seller) => {
-      const before = buyOfferCount();
+      const before = offerRequests().length;
       await offerRow(seller).locator('[data-action="buy-offer"]').click();
       await waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", before + 1);
     };
@@ -3520,6 +4375,7 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerA);
     await waitForToast("Bought. It opens on ela.city.");
+    await closeSheet();
 
     // `ipfs://<cid>/<file>` is the folder's link with a file named inside
     // it: the page asks for the folder (UI-M16).
@@ -3541,7 +4397,7 @@ async function run() {
     await pasteLink(`${siteLink}/4`);
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const lookup = requestLog.slice(beforeLink).filter(entry =>
-      entry.path === "/api/apps/marketplace/listing" && !entry.body.card_access);
+      entry.path === "/api/apps/marketplace/listing");
     assert(
       lookup.length === 1 && lookup[0].body.start.item?.ledger === firstLoadMarketItem.ledger
         && lookup[0].body.start.item.token_id === firstLoadMarketItem.tokenId,
@@ -3605,10 +4461,10 @@ async function run() {
     state[normalToken].expiredHandoffSeller = marketSellerDeclined;
     await pressBuy(marketSellerDeclined);
     await frame.locator(".offer-sheet-status").getByText(expiredHandoffMessage).waitFor();
-    const afterExpiredHandoff = buyOfferCount();
+    const afterExpiredHandoff = itemBuyOfferCount("0x3c");
     await page.waitForTimeout(200);
     assert(
-      buyOfferCount() === afterExpiredHandoff
+      itemBuyOfferCount("0x3c") === afterExpiredHandoff
         && await offerRow(marketSellerDeclined).locator('[data-action="buy-offer"]').textContent() === "Check status",
       "An expired handoff keeps the purchase open for a status check",
     );
@@ -3620,6 +4476,7 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerUnknownOk);
     await waitForToast("Bought. The item is in your Library.");
+    await closeSheet();
 
     // The scenario item: one seller per typed refusal.
     await pasteLink(marketScenarioLink);
@@ -3634,13 +4491,24 @@ async function run() {
     );
     for (const [seller, toast] of [
       [marketSellerOwn, "You can’t buy your own offer."],
-      [marketSellerOwned, "You already own this."],
       [marketSellerMismatch, "This listing no longer matches the item."],
       [marketSellerDeclined, "You declined this in your wallet."],
     ]) {
       await pressBuy(seller);
       await waitForToast(toast);
     }
+    await pressBuy(marketSellerOwned);
+    await waitForToast("You already own this.");
+    const ownedSheetText = await frame.locator("#detail-modal").textContent();
+    const ownedBuyButtons = await frame.locator('#detail-modal [data-action="buy-offer"]').count();
+    assert(
+      /You own this/.test(ownedSheetText || "") && ownedBuyButtons === 0,
+      "already_owned must transition the offer sheet to owned state and remove stale Buy controls",
+      { ownedSheetText, ownedBuyButtons },
+    );
+    await closeSheet();
+    await pasteLink(marketScenarioLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
 
     // A buy whose answer is still on its way holds every other seller's Buy
     // (UI-DEF1), and its answer lands on the sheet that is showing -- even
@@ -3667,7 +4535,7 @@ async function run() {
     const slowRowText = await offerRow(marketSellerSlow).textContent();
     const focusAfterSlow = await frame.evaluate(() => document.activeElement?.closest(".offer-row")?.dataset.seller || "");
     assert(
-      /\$8\b/.test(slowRowText || "") && !/\$6\b/.test(slowRowText || "") && /new terms/.test(slowRowText || ""),
+      /\b8 USDC\b/.test(slowRowText || "") && !/\b6 USDC\b/.test(slowRowText || "") && /new terms/.test(slowRowText || ""),
       "New terms answered after the sheet was reopened must reach the reopened sheet, not only the closed one",
       { slowRowText },
     );
@@ -3694,7 +4562,7 @@ async function run() {
     assert(
       recordedRow?.inProgress
         && /Purchase in progress/.test(recordedRow.text)
-        && /\$4\b/.test(recordedRow.text)
+        && /\b4 USDC\b/.test(recordedRow.text)
         && JSON.stringify(recordedRow.buy) === JSON.stringify(["Continue"])
         && afterRace.filter((row) => row.seller !== marketSellerRecorded).every((row) =>
           row.buy.length === 0 && !row.inProgress && /Another purchase of this item is in progress/.test(row.text)),
@@ -3712,6 +4580,7 @@ async function run() {
     // Bought, and adoption still pending (UI-I2, R45): the toast names the
     // control that finishes it rather than promising it arrives by itself.
     await waitForToast(pendingAdoptionToast);
+    await closeSheet();
 
     // R44: after a reload the page learns of a recorded purchase only from
     // `attempt_in_progress`, and that purchase's seller may no longer list
@@ -3725,6 +4594,14 @@ async function run() {
     );
     // Another account opens the same item before Runtime answers the first.
     // It sees only its own actions, even after the old response arrives.
+    // Both reads name their account (`access_subject`): a sheet that names
+    // none shares the purchase with one that does, by design.
+    await closeSheet();
+    const firstAccount = marketGoneRecordedListingFixture();
+    firstAccount.access_subject = "ab".repeat(16);
+    state[normalToken].refreshedListing = firstAccount;
+    await pasteLink(marketGoneRecordedLink);
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
     const delayed = createBarrier();
     state[normalToken].recordedBarrier = delayed;
     const late = page.waitForResponse(r => r.url().endsWith("/api/provider/object/buy_offer"));
@@ -3757,11 +4634,11 @@ async function run() {
       "An unresolved access check offers a retry before Buy");
     delete switched.access_unknown;
     switched.buyer_balances = [{ pay_token: switched.offers[0].pay_token, balance: "0x1e8480" }];
-    const accessBefore = buyOfferCount();
+    const accessBefore = itemBuyOfferCount("0x3f");
     await retryAccess.click();
     await newBuyer.waitFor();
-    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have $2")
-      && buyOfferCount() === accessBefore, "Checking access reads the balance without buying");
+    assert((await offerRow(marketSellerGoneOther).innerText()).includes("You have 2 USDC")
+      && itemBuyOfferCount("0x3f") === accessBefore, "Checking access reads the balance without buying");
     await closeSheet();
     delete state[normalToken].refreshedListing;
     await pasteLink(marketGoneRecordedLink);
@@ -3779,7 +4656,7 @@ async function run() {
     assert(
       goneRecordedRows.length === 2
         && /Purchase in progress/.test(goneRecordedRow?.text || "")
-        && /\$4\b/.test(goneRecordedRow?.text || "")
+        && /\b4 USDC\b/.test(goneRecordedRow?.text || "")
         && JSON.stringify(goneRecordedRow?.buy) === JSON.stringify(["Continue"])
         && goneOtherRow?.buy.length === 0
         && /Another purchase of this item is in progress/.test(goneOtherRow?.text || ""),
@@ -3796,13 +4673,14 @@ async function run() {
     const empty = marketGoneRecordedListingFixture();
     empty.offers = [];
     state[normalToken].refreshedListing = empty;
-    const beforeReopen = buyOfferCount();
+    const beforeReopen = itemBuyOfferCount("0x3f");
     await pasteLink(marketGoneRecordedLink);
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     const resumeGone = offerRow(marketSellerRecorded).locator('[data-action="buy-offer"]');
+    await resumeGone.waitFor();
     assert(await resumeGone.count() === 1 && await resumeGone.textContent() === "Continue"
       && await frame.locator('#detail-modal [data-action="buy-offer"]').count() === 1
-      && buyOfferCount() === beforeReopen,
+      && itemBuyOfferCount("0x3f") === beforeReopen,
       "Reopening a sold-out listing must keep Continue without starting a purchase");
     delete state[normalToken].refreshedListing;
     await pressBuy(marketSellerRecorded);
@@ -3815,6 +4693,7 @@ async function run() {
       goneContinueRequest,
     );
     await waitForToast(pendingAdoptionToast);
+    await closeSheet();
 
     // A purchase in progress through the other path names no seller: the
     // sheet says so as a whole, and holds every Buy.
@@ -3869,6 +4748,10 @@ async function run() {
       );
       assert(heldFocus === "close-detail", "A held item's sheet must open on Close", { link, heldFocus });
       if (!offerLists) {
+        const technical = frame.locator("#detail-modal .item-properties details");
+        assert(!await technical.locator("dl").isVisible(), "Keep item identifiers behind Technical details");
+        await technical.locator("summary").click();
+        await technical.locator("dl").waitFor();
         const heldProperties = await itemProperties();
         assert(
           heldProperties.Title?.text === "Held purchased"
@@ -3887,7 +4770,7 @@ async function run() {
     // that spends nothing. Download copy names the item (never a mint this
     // Home may not hold), Runtime reruns adoption and fetches the copy, and
     // the page reloads what it shows.
-    const marketDownloads = () => requestLog.filter((entry) => entry.path === "/api/provider/object/download_owned_copy");
+    const marketDownloads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy");
     const mediaReads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/provider/object/list_runtime_custody").length;
     const catalogReads = () => requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/apps/marketplace/items").length;
     // Purchases of one item. The Explore item's buy above is still polling in
@@ -3896,8 +4779,8 @@ async function run() {
       (entry) => entry.path === "/api/provider/object/buy_offer" && entry.body?.item?.token_id === tokenId,
     ).length;
     // The Explore film this page already read a listing for is now held,
-    // and not adopted here: the market still lists it without a mint.
-    state[normalToken].catalogItems[0].accessState = "purchased";
+    // and not adopted here: the index's own access answer now says Open.
+    state[normalToken].catalogItems[0].cardAction = "open";
     await pasteLink(marketPurchasedLink);
     await frame.locator("#detail-modal.active .item-properties").waitFor();
     // An item the chain grants without a purchase is held exactly as a bought
@@ -3927,7 +4810,7 @@ async function run() {
     const buyOffersBeforeDownload = buyOffersFor("0x3e");
     await frame.locator('#detail-modal [data-action="download-market-copy"]').click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", sheetDownloadsBefore + 1);
-    await waitForToast("Saved to your Library");
+    await waitForToast("Saved to this Home.");
     await waitForRequestCount(requestLog, normalToken, "/api/apps/marketplace/items", sheetCatalogBefore + 1);
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/list_runtime_custody", sheetMediaBefore + 1);
     const sheetDownload = marketDownloads().at(-1);
@@ -3952,53 +4835,49 @@ async function run() {
       "A finished Download copy must close the sheet it was pressed on",
     );
 
+    // The index now says this person can open the film, and no copy is here
+    // yet: the card offers Open, says "You have access" (never Purchased,
+    // never In your library), and its menu offers Open, Download and a
+    // disabled List. Details left the menu.
     const preparingCard = frame.locator('.card:has(.card-title:text-is("Someone Else\'s Film"))');
-    await preparingCard.locator('[data-action="download-market-copy"]').waitFor();
+    await preparingCard.locator('.card-actions > [data-action="open-catalog-item"]').waitFor();
+    const catalogMenu = (card) => card.locator('[role="menuitem"]').evaluateAll((items) => items.map((item) => ({
+      text: item.textContent.trim(),
+      action: item.dataset.action || "",
+      disabled: item.getAttribute("aria-disabled") === "true" || item.disabled,
+      title: item.getAttribute("title") || "",
+    })));
     const preparingState = await catalogCardState(preparingCard);
+    const preparingMenu = await catalogMenu(preparingCard);
     assert(
-      preparingState.badge === "Purchased"
-        && preparingState.owned === "✓ Purchased"
+      preparingState.badge === "You have access"
+        && preparingState.owned === "✓ You have access"
         && preparingState.stock === ""
-        && !/In your library/.test(preparingState.text)
+        && !/In your library|Purchased|Details|Checking…|Try again/.test(preparingState.text)
         && !/available/.test(preparingState.text)
-        && /by 0x34daf3/.test(preparingState.text)
+        && /Test CH-3\.0-rc7/.test(preparingState.text)
+        && !/by 0x34daf3/.test(preparingState.text)
         && preparingState.play === 0
-        && preparingState.actions.join("|") === "download-market-copy|item-details",
-      "A bought market item with no copy here yet says Purchased, keeps its seller, and offers Download copy and Details -- never Buy",
+        && !preparingState.actions.includes("buy-listing")
+        && !preparingState.actions.includes("item-details"),
+      "An item the index lets this person open, with no copy here, says You have access and offers Open -- never Buy, Purchased or Details",
       preparingState,
     );
-    // Details: what the item is, from its own listing, with focus on Close.
-    await preparingCard.locator('[data-action="item-details"]').click();
-    await frame.locator("#detail-modal.active .item-properties").waitFor();
-    const preparingProperties = await itemProperties();
-    const preparingSheet = await sheetFacts();
     assert(
-      preparingProperties.Title?.text === "Someone Else's Film"
-        && preparingProperties["Listed by"]?.title === "0x34daf3000000000000000000000000000000beef"
-        && preparingProperties["Listed by"]?.text !== "0x34daf3000000000000000000000000000000beef"
-        && preparingProperties.Ledger?.title === marketExploreLedger
-        && preparingProperties["Token ID"]?.text === marketExploreTokenId
-        && preparingProperties.Operative?.title === marketListingOperative
-        && preparingProperties["Media type"]?.text === "video/mp4"
-        && preparingProperties.Opens?.text === "Opens here"
-        && !preparingProperties.KID
-        && !preparingProperties.Description
-        && preparingSheet.focus === "close-detail"
-        && preparingSheet.offerLists === 0
-        && preparingSheet.buyControls === 0
-        && preparingSheet.fullAddresses.length === 0
-        && /You own this\./.test(preparingSheet.status),
-      "Details on a bought item shows its properties, no offers and no full address, and opens on Close",
-      { preparingProperties, preparingSheet },
+      JSON.stringify(preparingMenu.map((item) => item.text)) === JSON.stringify(["Open", "Download", "List"])
+        && preparingMenu[1].action === "download-catalog-copy" && !preparingMenu[1].disabled
+        && preparingMenu[2].action === "list-catalog-item" && !preparingMenu[2].disabled,
+      "An owned card's menu offers Open, Download and List",
+      preparingMenu,
     );
-    await closeSheet();
     const rowDownloadsBefore = marketDownloads().length;
-    // The second film is bought too, from elsewhere; the reload that follows
-    // this Download copy brings it back as purchased.
-    state[normalToken].catalogItems[1].accessState = "purchased";
-    await preparingCard.locator('[data-action="download-market-copy"]').click();
+    // The second item is bought too, from elsewhere; the reload that follows
+    // this Download brings it back as one this person can open.
+    state[normalToken].catalogItems[1].cardAction = "open";
+    await preparingCard.locator('[data-action="card-menu"]').click();
+    await preparingCard.locator('[role="menuitem"][data-action="download-catalog-copy"]').click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", rowDownloadsBefore + 1);
-    await waitForToast("Saved to your Library");
+    await waitForToast("Saved to this Home.");
     const rowDownload = marketDownloads().at(-1);
     assert(
       JSON.stringify(rowDownload?.body) === JSON.stringify({
@@ -4007,65 +4886,59 @@ async function run() {
           network: "base",
           ledger: marketExploreLedger,
           token_id: marketExploreTokenId,
+          kid: "0x27df70c564295e2fbc1967719ffdb12e",
         },
       }),
-      "Download copy on an Explore row must name exactly the item this page read the listing for",
+      "Download in a card's menu must name exactly the catalog row's own claim",
       rowDownload,
     );
+    // A copy is here now: the card says In your library, and Download is
+    // disabled with the reason.
+    await frame.waitForFunction(
+      (id) => document.querySelector(`.card[data-id="${id}"] [role="menuitem"][title="Already in this Home"]`) !== null,
+      `${marketExploreLedger}:${marketExploreTokenId}`,
+    );
+    const heldState = await catalogCardState(preparingCard);
+    const heldMenu = await catalogMenu(preparingCard);
+    assert(
+      heldState.badge === "In your library"
+        && heldMenu[1].text === "Download" && heldMenu[1].disabled && heldMenu[1].action === "",
+      "Once a copy is here the card says In your library and Download is disabled",
+      { heldState, heldMenu },
+    );
 
-    // A bought item this Home has not learned about yet: it says Purchased,
-    // never In your library, and Details finds out -- the item is foreign,
-    // so the card then says where it opens.
+    // An item the index lets this person open, minted elsewhere: Open asks
+    // Runtime for a copy, learns the item opens on ela.city, and the card
+    // says so from then on -- with no menu and no Buy.
     const foreignCard = frame.locator(`.card[data-id="${marketExploreLedger}:${marketExplorePaperTokenId}"]`);
     await ensureCardBy(`.card[data-id="${marketExploreLedger}:${marketExplorePaperTokenId}"]`);
-    await foreignCard.locator('[data-action="item-details"]').waitFor();
+    await foreignCard.locator('.card-actions > [data-action="open-catalog-item"]').waitFor();
     const unlearnedState = await catalogCardState(foreignCard);
     assert(
-      unlearnedState.badge === "Purchased"
+      unlearnedState.badge === "You have access"
         && unlearnedState.stock === ""
-        && !/In your library/.test(unlearnedState.text)
-        && !/available/.test(unlearnedState.text)
-        && unlearnedState.actions.includes("item-details")
+        && !/In your library|Purchased|Details/.test(unlearnedState.text)
         && !unlearnedState.actions.includes("buy-listing"),
-      "A bought item whose readability is not learned yet says Purchased and offers Details",
+      "An item this person can open says You have access before any click",
       unlearnedState,
     );
-    await foreignCard.locator('[data-action="item-details"]').press("Enter");
-    await frame.locator("#detail-modal.active .item-properties").waitFor();
-    const foreignProperties = await itemProperties();
-    const foreignSheet = await sheetFacts();
-    assert(
-      foreignProperties.Title?.text === "Someone Else's Paper"
-        && foreignProperties.Description?.text === "A <b>paper</b> minted elsewhere."
-        && foreignProperties.Description?.html.includes("&lt;b&gt;")
-        && foreignProperties["Listed by"]?.title === "0x34daf3000000000000000000000000000000beef"
-        && foreignProperties.Ledger?.title === marketExploreLedger
-        && foreignProperties["Token ID"]?.text === marketExplorePaperTokenId
-        && foreignProperties.Operative?.title === marketExplorePaperOperative
-        && foreignProperties["Media type"]?.text === "application/pdf"
-        && foreignProperties.Opens?.text === "Opens on ela.city"
-        && !foreignProperties.KID
-        && foreignSheet.focus === "close-detail"
-        && foreignSheet.offerLists === 0
-        && foreignSheet.buyControls === 0
-        && foreignSheet.downloads === 0
-        && foreignSheet.fullAddresses.length === 0
-        && /You own this\./.test(foreignSheet.status),
-      "Details on a foreign bought item shows its properties and where it opens, with no offers, no download and no full address",
-      { foreignProperties, foreignSheet },
-    );
-    await closeSheet();
+    state[normalToken].downloadRefusal = "foreign";
+    const foreignDownloadsBefore = marketDownloads().length;
+    await foreignCard.locator('.card-actions > [data-action="open-catalog-item"]').press("Enter");
+    await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", foreignDownloadsBefore + 1);
+    await waitForToast("This item opens on ela.city.");
+    state[normalToken].downloadRefusal = null;
     await foreignCard.locator(".store-row-state").waitFor();
     const foreignState = await catalogCardState(foreignCard);
     assert(
-      foreignState.badge === "Purchased"
-        && foreignState.stock === ""
+      JSON.stringify(marketDownloads().at(-1)?.body?.item?.token_id) === JSON.stringify(marketExplorePaperTokenId)
         && /Opens on ela\.city/.test(foreignState.text)
-        && !/In your library/.test(foreignState.text)
-        && !/available/.test(foreignState.text)
-        && /by 0x34daf3/.test(foreignState.text)
-        && foreignState.actions.join("|") === "item-details",
-      "A foreign bought item says Purchased and Opens on ela.city, and offers only Details",
+        && !/In your library|Purchased/.test(foreignState.text)
+        && /Test CH-3\.0-rc7/.test(foreignState.text)
+        && !/by 0x34daf3/.test(foreignState.text)
+        && foreignState.actions.length === 0
+        && (await foreignCard.locator('[data-action="card-menu"]').count()) === 0,
+      "An Open refused as foreign leaves the card saying Opens on ela.city, with no control and no menu",
       foreignState,
     );
 
@@ -4146,7 +5019,7 @@ async function run() {
     await frame.locator("#search-input").focus();
     await page.keyboard.press("ArrowDown");
     currentDestination = await frame.locator('[aria-current="page"]').textContent();
-    assert(/Discover/.test(currentDestination || ""), "Marketplace sidebar keys must not steal ArrowDown from inputs", { currentDestination });
+    assert(/Home apps/.test(currentDestination || ""), "Marketplace sidebar keys must not steal ArrowDown from inputs", { currentDestination });
 
     const countsBeforeInvalidRefresh = {
       catalog: requestLog.filter((entry) => entry.token === normalToken && entry.path === "/api/capsules/catalog").length,
@@ -4180,24 +5053,65 @@ async function run() {
 
     await assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, requestLog, state });
 
+    // Adding and removing launchable Home content changes the sidebar, not the media Feed.
+    const refreshFromHome = () => page.evaluate(() => {
+      window.postToMarketplace({ type: "elastos:menu-command", cmd: "refresh" });
+    });
+    state[normalToken].homeContent = true;
+    await refreshFromHome();
+    await homeContent.waitFor({ state: "visible" });
+    assert((await homeContent.innerText()).trim() === "Home content", "Distinguish Home content from the Feed");
+    await homeContent.click();
+    await frame.locator('.store-row[data-app="puzzle"] .store-pill').click();
+    assert((await lastOpenTarget(page))?.target === "puzzle", "Launch Home content through its catalog target");
+    await frame.locator("#search-input").fill("unmatched");
+    assert(await homeContent.isVisible(), "Searching must keep the selected category available");
+    await frame.locator("#search-input").fill("");
+    state[normalToken].homeContent = false;
+    await refreshFromHome();
+    await homeContent.waitFor({ state: "hidden" });
+    await frame.locator('[data-destination="discover"][aria-current="page"]').waitFor();
+    assert((await frame.locator("#store-title").innerText()).trim() === "Home apps", "Return to Home apps when the last content item leaves");
+
+    // A shelf at rest stays put: nothing redraws it unless something
+    // changed. A redraw that feeds itself -- a resize answered with a redraw
+    // that resizes again -- leaves no control in place long enough to press.
+    const shelfRedrawsAtRest = async (label) => {
+      await frame.locator(".card:not(.skeleton)").first().waitFor();
+      await frame.waitForTimeout(800);
+      const redraws = await frame.evaluate(() => new Promise((resolveCount) => {
+        let count = 0;
+        const observer = new MutationObserver(() => { count += 1; });
+        observer.observe(document.querySelector("#store-sections"), { childList: true });
+        setTimeout(() => { observer.disconnect(); resolveCount(count); }, 1500);
+      }));
+      assert(redraws < 4, "A Marketplace shelf at rest must not keep redrawing itself", { label, redraws });
+    };
+
     await page.setViewportSize({ width: 1280, height: 900 });
     await waitForFrameWidth(frame, 1280);
     await frame.locator('[data-destination="media"]').click();
     await frame.locator('.store-row-media').first().waitFor();
     await assertNoHorizontalOverflow(frame, "wide Marketplace layout");
+    await shelfRedrawsAtRest("wide Marketplace layout");
 
     await page.setViewportSize({ width: 640, height: 900 });
     await waitForFrameWidth(frame, 640);
     await assertNoHorizontalOverflow(frame, "narrow Marketplace layout");
+    await shelfRedrawsAtRest("narrow Marketplace layout");
     const narrowTitleTop = await frame.locator(".store-product-name").evaluate((node) => node.getBoundingClientRect().top);
     assert(narrowTitleTop >= 52, "The narrow Marketplace title must clear the Home window controls", { narrowTitleTop });
 
     // A copy someone owns can be built again, whether it never arrived or was
     // deleted. The control belongs to copies they hold and to nothing else.
     const downloadsBefore = requestLog.filter(
-      (entry) => entry.path === "/api/provider/object/download_owned_copy",
+      (entry) => entry.token === normalToken && entry.path === "/api/provider/object/download_owned_copy",
     ).length;
     await ensureCard(mediaPurchasedMint);
+    // Focus the resized nested sandboxed iframe so Brave refreshes its OOPIF hit-test before scrolling.
+    await frame.locator("#store-title").click();
+    const ownedMenuBtn = frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="card-menu"]`);
+    await ownedMenuBtn.click();
     await frame.locator(`.store-row-media[data-mint="${mediaPurchasedMint}"] [data-action="download-copy"]`).click();
     await waitForRequestCount(requestLog, normalToken, "/api/provider/object/download_owned_copy", downloadsBefore + 1);
     const downloadRequest = requestLog.filter(
@@ -4210,20 +5124,15 @@ async function run() {
       downloadRequest,
     );
 
-    // The person who listed an item has a link to pass on. It is the other
-    // half of Add a listing: without it, reaching an item on another Home
-    // meant already knowing its address.
-    // Share is an icon now, so the control is asserted rather than its label
-    // -- and the label it does carry is asserted too, because an icon with no
-    // accessible name is a control only some people have.
+    // The person who listed an item has a link to pass on, inside the card menu.
     const creatorCard = frame.locator(`.card[data-mint="${mediaCreatorMint}"]`);
     const creatorRowText = await creatorCard.textContent();
     const shareLabel = await creatorCard
-      .locator('[data-action="share-listing"]')
-      .getAttribute("aria-label");
+      .locator('.menu [data-action="share-listing"]')
+      .textContent();
     assert(
-      shareLabel === "Share listing" && /Listed by you/.test(creatorRowText || ""),
-      "A creator's own card must offer the link to their listing, and name the control",
+      shareLabel?.trim() === "Share" && /Listed by you/.test(creatorRowText || ""),
+      "A creator's own card must offer the link to their listing in its menu",
       { creatorRowText, shareLabel },
     );
     assert(
@@ -4231,8 +5140,12 @@ async function run() {
       "A bought copy is not a listing to share",
     );
     await ensureCard(mediaCreatorMint);
+    await creatorCard.locator('[data-action="card-menu"]').click();
     await frame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"] [data-action="share-listing"]`).click();
     await frame.locator("#share-listing-uri").waitFor();
+    const instructions = await frame.locator("#detail-content").innerText();
+    assert(instructions.includes("Open link") && !/buy a copy|Add a listing/i.test(instructions),
+      "Share explains how to open the link without promising a sale", instructions);
     assert(
       (await frame.locator("#share-listing-uri").inputValue()) === importedListingUri,
       "The share control must show the address Runtime published the listing at",
@@ -4247,6 +5160,32 @@ async function run() {
     await page.waitForTimeout(DRAWER_SETTLE_MS);
     await assertNoHorizontalOverflow(frame, "phone Marketplace layout");
     await page.screenshot({ path: PHONE_SCREENSHOT });
+    const modeSwitchVisible = await frame.locator("#store-mode-switch").isVisible();
+    const modePills = await frame.locator("#store-mode-switch .store-mode-pill").evaluateAll((pills) =>
+      pills.map((pill) => ({
+        label: pill.textContent.trim(),
+        height: Math.round(pill.getBoundingClientRect().height),
+      })),
+    );
+    assert(
+      modeSwitchVisible
+        && modePills.length === 2
+        && modePills.every((pill) => pill.height >= PHONE_TOUCH_TARGET_PX),
+      "phone Marketplace must show 44 px Media | Apps quick switcher without opening the drawer",
+      { modeSwitchVisible, modePills },
+    );
+    await frame.locator('#store-mode-switch [data-quick-destination="media"]').click();
+    await frame.locator(".card.video").first().waitFor();
+    const mobileCardWidth = await frame.locator(".card.video").first().evaluate((card) =>
+      Math.round(card.getBoundingClientRect().width),
+    );
+    assert(
+      mobileCardWidth >= 340,
+      "phone Marketplace video cards must fill the viewport width",
+      { mobileCardWidth },
+    );
+    await frame.locator('#store-mode-switch [data-quick-destination="discover"]').click();
+    await frame.locator('.store-row[data-app="people"]').first().waitFor();
     const phonePills = await frame.locator(".store-pill").evaluateAll((pills) =>
       pills.map((pill) => {
         const rect = pill.getBoundingClientRect();
@@ -4292,6 +5231,53 @@ async function run() {
     });
 
     await frame.evaluate(() => document.querySelector('[data-destination="media"]')?.click());
+    await frame.locator(".card.video").first().waitFor();
+    const phoneLinkCollapsed = !(await frame.locator("#import-listing").isVisible());
+    const phoneCardTop = await frame.locator(".card.video").first().evaluate((card) =>
+      Math.round(card.getBoundingClientRect().top),
+    );
+    const phoneLinkToggleRect = await frame.locator("#import-listing-toggle").evaluate((btn) => {
+      const rect = btn.getBoundingClientRect();
+      return { visible: rect.width > 0 && rect.height > 0, height: Math.round(rect.height) };
+    });
+    assert(
+      phoneLinkCollapsed && phoneLinkToggleRect.visible && phoneLinkToggleRect.height >= PHONE_TOUCH_TARGET_PX && phoneCardTop <= 125,
+      "phone Feed must collapse Open link behind a 44 px Link toggle and keep artwork <= 125px",
+      { phoneLinkCollapsed, phoneLinkToggleRect, phoneCardTop },
+    );
+    const phoneFilterLayout = await frame.evaluate(() => {
+      const chips = document.getElementById("media-chips");
+      const docs = chips?.querySelector('[data-action="explore-filter"][data-filter="documents"]');
+      const optToggle = document.getElementById("media-options-toggle");
+      if (!chips || !docs || !optToggle) return null;
+      const c = chips.getBoundingClientRect();
+      const d = docs.getBoundingClientRect();
+      const o = optToggle.getBoundingClientRect();
+      const overlaps = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+      return {
+        chipsLeft: Math.round(c.left),
+        chipsRight: Math.round(c.right),
+        docLeft: Math.round(d.left),
+        docRight: Math.round(d.right),
+        docWidth: Math.round(d.width),
+        docScrollWidth: docs.scrollWidth,
+        docClientWidth: docs.clientWidth,
+        overlapsOptions: overlaps(c, o),
+      };
+    });
+    assert(
+      phoneFilterLayout
+        && phoneFilterLayout.docWidth > 0
+        && phoneFilterLayout.docLeft >= phoneFilterLayout.chipsLeft - 1
+        && phoneFilterLayout.docRight <= phoneFilterLayout.chipsRight + 1
+        && phoneFilterLayout.docRight <= PHONE_VIEWPORT.width
+        && phoneFilterLayout.docScrollWidth <= phoneFilterLayout.docClientWidth + 1
+        && !phoneFilterLayout.overlapsOptions,
+      "phone Feed Documents filter chip must remain fully visible and unclipped without overlapping options toggle",
+      phoneFilterLayout,
+    );
+    await frame.locator("#import-listing-toggle").click();
+    await frame.locator("#import-listing-uri").waitFor({ state: "visible" });
     await frame.locator("#import-listing-uri").fill(marketUnresolvedLink);
     await frame.locator("#import-listing-submit").click();
     const connectPoolBtn = frame.locator('#detail-content .modal-footer-actions [data-action="connect-default-pool"]');
@@ -4305,7 +5291,7 @@ async function run() {
       "phone offer sheet for unresolved pool must offer a 44 px Connect default hosting pool action",
       connectPoolRect,
     );
-    await frame.locator('#detail-content .modal-btn[data-action="close-detail"]').click();
+    await frame.locator('#detail-content .listing-back').click();
     await frame.evaluate(() => document.querySelector('[data-destination="discover"]')?.click());
     await setPhoneFormFactor(frame, false);
 
@@ -4339,9 +5325,23 @@ async function run() {
       await pendingPage.goto(`http://127.0.0.1:${port}/fixture-media-pending-buy`);
       const pendingBuyFrame = await waitForMarketplaceFrame(pendingPage);
       await pendingBuyFrame.locator('[data-destination="media"]').click();
+      // A shelf is one row, and at this width a row holds one video: the
+      // purchase already under way leads it rather than waiting behind See
+      // all. The checks below are about both purchases, so Videos is then
+      // opened in full.
+      await pendingBuyFrame.locator(".card:not(.skeleton)").first().waitFor();
+      const videosRow = await pendingBuyFrame
+        .locator("#store-sections .pc2-feed-grid > .store-row-media")
+        .evaluateAll((cards) => cards.map((card) => card.dataset.mint));
+      assert(
+        videosRow[0] === mediaImportedMint,
+        "A purchase under way leads the unified Feed grid",
+        { videosRow, mediaImportedMint },
+      );
       // A card is read for access only near the viewport, so the person
       // scrolls to it first, as they would to press it.
       // The shelf may repaint meanwhile, so the card is found afresh.
+      await pendingBuyFrame.locator("#store-title").click();
       await pendingBuyFrame.waitForFunction((mint) => {
         const card = document.querySelector(`.store-row-media[data-mint="${mint}"]`);
         card?.scrollIntoView({ block: "center" });
@@ -4427,6 +5427,22 @@ async function run() {
       assert(requests("buy").length === declinedCount + 3 && !await confirm.isVisible(),
         "Check status must continue once without offering a new purchase");
 
+      // A missing receipt is uncertain. Read this mint before restoring the
+      // normal confirmation path, without submitting another purchase.
+      scenario.missingReceipt = true;
+      await again.click();
+      await confirm.click();
+      await check.waitFor({ timeout: 3000 });
+      const attempts = requests("buy").length;
+      const reads = requests("list_runtime_custody").length;
+      await check.click();
+      await card.locator('[data-action="buy-media"]:enabled').click({ timeout: 3000 });
+      await confirm.waitFor({ timeout: 3000 });
+      assert(requests("buy").length === attempts && requests("list_runtime_custody").length > reads,
+        "Checking an idle purchase must read custody and reopen terms without a second buy");
+      await pendingBuyFrame.locator('#detail-content .modal-footer [data-action="close-detail"]').click();
+      scenario.missingReceipt = false;
+
       scenario.buyOfferWaitingSellers = new Set([marketSellerDeclined]);
       await pendingBuyFrame.locator("#import-listing-uri").fill(marketScenarioLink);
       await pendingBuyFrame.locator("#import-listing-submit").click();
@@ -4438,17 +5454,17 @@ async function run() {
       await pendingPage.clock.fastForward(16 * 60_000);
       const resumeOffer = sellerRow.getByRole("button", { name: /Check status/ });
       await resumeOffer.waitFor({ timeout: 3_000 });
-      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      await pendingBuyFrame.locator('#detail-modal [data-action="close-detail"]').click();
       const refreshed = marketScenarioListingFixture();
       // A different asset cannot continue the purchase, even on the same chain row.
       const otherAsset = marketScenarioListingFixture();
-      otherAsset.asset.uri = `elastos://Qm${"X".repeat(44)}`;
+      otherAsset.asset.uri = marketOtherAssetLink;
       scenario.refreshedListing = otherAsset;
       await pendingBuyFrame.locator("#import-listing-uri").fill(otherAsset.asset.uri);
       await pendingBuyFrame.locator("#import-listing-submit").click();
       await pendingBuyFrame.locator("#detail-modal.active .offer-list").waitFor();
       assert(await resumeOffer.count() === 0, "The previous asset's payment belongs only to that asset");
-      await pendingBuyFrame.locator('#detail-modal .modal-footer [data-action="close-detail"]').click();
+      await pendingBuyFrame.locator('#detail-modal [data-action="close-detail"]').click();
       const changedOffer = refreshed.offers.find((row) => row.seller === marketSellerDeclined);
       changedOffer.price = "0x7a1200";
       changedOffer.pay_token = mediaPayToken;
@@ -4473,8 +5489,8 @@ async function run() {
         JSON.stringify(r.body) === JSON.stringify(offerRequests[0].body)),
         "The status check must send the original seller and terms once");
 
-      assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have $2"),
-        "After decline the current offer must show its own price and balance");
+      assert((await price.getAttribute("title")) === "8 USDC" && (await sellerRow.textContent()).includes("You have 2 USDC"),
+        "After decline the current offer must show its own price and explicit balance currency");
       for (const [code, text] of [
         ["insufficient_balance", "enough USDC"],
         ["insufficient_allowance", "USDC spending approval"],
@@ -4496,7 +5512,7 @@ async function run() {
 
     await page.goto(`http://127.0.0.1:${port}/fixture-media-error`);
     const mediaErrorFrame = await waitForMarketplaceFrame(page);
-    await mediaErrorFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await mediaErrorFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await mediaErrorFrame.locator('[data-destination="media"]').click();
     await mediaErrorFrame.locator(".store-error-card").waitFor();
     const mediaErrorText = await mediaErrorFrame.locator("#load-error").textContent();
@@ -4510,7 +5526,17 @@ async function run() {
     await mediaEmptyFrame.locator('[data-destination="media"]').click();
     await mediaEmptyFrame.locator(".empty-state").waitFor();
     const mediaEmptyText = await mediaEmptyFrame.locator("#store-main").textContent();
-    assert(/No protected items yet/.test(mediaEmptyText || ""), "Marketplace must keep a clear empty state for the protected shelf", { mediaEmptyText });
+    assert(/No items in the catalog yet/.test(mediaEmptyText || ""), "Marketplace must keep a clear empty state for the protected shelf", { mediaEmptyText });
+
+    await mediaEmptyFrame.locator('[data-media-tab="mine"]').click();
+    const firstItem = mediaEmptyFrame.locator('[data-action="open-creator"]');
+    await firstItem.waitFor({ state: "visible" });
+    assert(await firstItem.count() === 1 && await firstItem.isVisible(), "My listings needs one first-item action");
+    const creatorLaunches = async () => (await readHomeMessages(page))
+      .filter(item => item.type === "home:open-target" && item.target === "creator").length;
+    const beforeFirst = await creatorLaunches();
+    await firstItem.click();
+    assert(await creatorLaunches() === beforeFirst + 1, "The first listing opens Creator exactly once");
 
     // A row this app cannot read is refused on its own. It never reaches the
     // shelf, and the person is told one item is hidden rather than losing the
@@ -4538,11 +5564,12 @@ async function run() {
     // Explore is the market. A fresh page waits for it rather than passing
     // this Home's own items off as the market, and a first read that fails
     // is asked once more on its own, without the person pressing refresh.
+    // All and every kind each read one page from the market.
     const marketReads = (token) => requestLog.filter((entry) =>
       entry.token === token && entry.path === "/api/apps/marketplace/items").length;
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketRetryToken)}`);
     const retryFrame = await waitForMarketplaceFrame(page);
-    await retryFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await retryFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await retryFrame.locator('[data-destination="media"]').click();
     await waitForRequestCount(requestLog, marketRetryToken, "/api/apps/marketplace/items", 1);
     await retryFrame.locator('#store-sections [role="status"]', { hasText: "Loading the market" }).waitFor();
@@ -4557,7 +5584,9 @@ async function run() {
     const retryText = await retryFrame.locator("#store-sections").textContent();
     assert(
       marketReads(marketRetryToken) === 2
-        && (await retryFrame.locator(`.store-row-media[data-mint="${mediaCreatorMint}"]`).count()) === 1
+        // The market's video leads the one-row shelf; this Home's own video
+        // is joined to it, after it, whatever the width shows.
+        && (await retryFrame.locator('#store-sections .pc2-feed-grid > .card.pc2-card[data-media-kind="videos"]').count()) === 2
         && (await retryFrame.locator('[data-action="retry-market"]').count()) === 0
         && !/Couldn’t reach the market/.test(retryText || ""),
       "A first market read that fails must be retried once on its own, and the market shown with this Home's items joined to it",
@@ -4568,7 +5597,7 @@ async function run() {
     // again, and the page stops asking by itself after the second read.
     await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketDownToken)}`);
     const downFrame = await waitForMarketplaceFrame(page);
-    await downFrame.locator('.store-row[data-app="people"]').first().waitFor();
+    await downFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
     await downFrame.locator('[data-destination="media"]').click();
     await downFrame.locator('#store-sections [role="status"]', { hasText: "Loading the market" }).waitFor();
     state[marketDownToken].firstMarketBarrier.release();
@@ -4605,9 +5634,433 @@ async function run() {
     assert(!/provider launch failed/.test(errorText || ""), "Marketplace must not expose raw internal load errors", { errorText });
     const errorMessagesBeforeRetry = (await readHomeMessages(page)).filter((entry) => entry.type === "home:menu-manifest").length;
     await errorFrame.locator('[data-action="retry"]').click();
+    await errorFrame.locator('[data-destination="media"]').waitFor({ state: "visible" });
+    await errorFrame.locator('[data-destination="discover"]').click();
     await errorFrame.locator('.store-row[data-app="people"]').first().waitFor();
     const errorMessagesAfterRetry = (await readHomeMessages(page)).filter((entry) => entry.type === "home:menu-manifest").length;
     assert(errorMessagesAfterRetry === errorMessagesBeforeRetry, "Marketplace must deduplicate unchanged menu manifests across retry");
+
+    // Mixed-category sorting (kind=all), 4-page pointer + keyboard pagination,
+    // and untruncated single-column filtered phone layouts (incl. Documents).
+    const sortExpectedAsc = [
+      "Strata",
+      "Second Light",
+      "Forms in Motion",
+      "Blue Hour",
+      "Wavelength",
+      "The Alpine Route",
+      "Between Peaks",
+      "Valley Atlas",
+    ];
+    const sortExpectedDesc = [...sortExpectedAsc].reverse();
+    await page.setViewportSize({ width: 1040, height: 860 });
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+    const sortFrame = await waitForMarketplaceFrame(page);
+    await sortFrame.locator('[data-destination="media"]').click();
+    await sortFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+    if (await sortFrame.locator("#media-options-toggle").isVisible()) {
+      await sortFrame.locator("#media-options-toggle").click();
+    }
+    await sortFrame.locator("#media-sort").waitFor({ state: "visible" });
+    await sortFrame.locator("#media-sort").selectOption("price-asc");
+    await sortFrame.locator('#store-sections .pc2-feed-grid .card-title').filter({ hasText: "Strata" }).waitFor();
+    const readFeedTitles = () => sortFrame.locator("#store-sections .pc2-feed-grid .card-title").allTextContents()
+      .then((list) => list.map((s) => s.trim()));
+    const eq = (a, b, msg) => assert(JSON.stringify(a) === JSON.stringify(b), msg, { actual: a, expected: b });
+    eq(await readFeedTitles(), sortExpectedAsc.slice(0, 2), "price-asc page 1 starts with cheapest Image then Video");
+    for (const expectedCount of [4, 6, 8]) {
+      await sortFrame.locator('[data-action="explore-load-more"]').click();
+      await sortFrame.locator(`#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(${expectedCount})`).waitFor();
+      eq(await readFeedTitles(), sortExpectedAsc.slice(0, expectedCount), `pointer Load more page reaches ${expectedCount} items in global price-asc order`);
+    }
+    eq(await sortFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more disappears after last page");
+
+    await sortFrame.locator("#media-sort").selectOption("price-desc");
+    await sortFrame.locator('#store-sections .pc2-feed-grid .card-title').filter({ hasText: "Valley Atlas" }).waitFor();
+    eq(await readFeedTitles(), sortExpectedDesc.slice(0, 2), "price-desc page 1 starts with most expensive Document");
+    // Focus Load more ONCE and press Enter across 4 pages without refocusing,
+    // waiting past async metadata redraws after each page.
+    await sortFrame.locator('[data-action="explore-load-more"]').focus();
+    for (const expectedCount of [4, 6, 8]) {
+      const metaBefore = requestLog.filter((entry) =>
+        entry.token === marketSortPaginationToken && entry.path?.endsWith("/metadata.json")).length;
+      await page.keyboard.press("Enter");
+      await sortFrame.locator(`#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(${expectedCount})`).waitFor();
+      const targetMeta = metaBefore + 2;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const metaNow = requestLog.filter((entry) =>
+          entry.token === marketSortPaginationToken && entry.path?.endsWith("/metadata.json")).length;
+        if (metaNow >= targetMeta) break;
+        await page.waitForTimeout(25);
+      }
+      await page.waitForTimeout(140);
+      eq(await readFeedTitles(), sortExpectedDesc.slice(0, expectedCount), `keyboard Load more reaches ${expectedCount} items in global price-desc order`);
+      if (expectedCount < 8) {
+        const activeAction = await sortFrame.evaluate(() => document.activeElement?.dataset?.action || "");
+        eq(activeAction, "explore-load-more", `Load more keeps keyboard focus after async metadata redraw on page ${expectedCount / 2}`);
+      } else {
+        const focusInside = await sortFrame.evaluate(() => document.activeElement !== document.body && document.activeElement !== null);
+        eq(focusInside, true, "keyboard focus stays inside Marketplace after final page");
+      }
+    }
+    eq(await sortFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more disappears after last keyboard page");
+
+    // Search across unloaded pages: starting on page 1 (2 loaded, 8 total),
+    // searching "Valley Atlas" (on page 4) finds it without falsely showing "No results".
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+    const searchFrame = await waitForMarketplaceFrame(page);
+    await searchFrame.locator('[data-destination="media"]').click();
+    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+    const sawFalseNoResults = await searchFrame.evaluate(() => {
+      window.__sawNoResults = false;
+      const root = document.getElementById("store-sections");
+      if (root) {
+        const observer = new MutationObserver(() => {
+          if (/\bNo results\b/.test(root.textContent || "")) {
+            window.__sawNoResults = true;
+          }
+        });
+        observer.observe(root, { childList: true, subtree: true, characterData: true });
+        window.__noResultsObserver = observer;
+      }
+      return false;
+    });
+    assert(!sawFalseNoResults, "observer setup");
+    await searchFrame.locator("#search-input").fill("Valley Atlas");
+    await searchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+    const falseNoResults = await searchFrame.evaluate(() => {
+      window.__noResultsObserver?.disconnect();
+      return Boolean(window.__sawNoResults);
+    });
+    eq(falseNoResults, false, "searching an item on page 4 never flashes 'No results'");
+    await searchFrame.locator("#search-input").fill("NoSuchReleaseXYZ");
+    await searchFrame.locator("#store-sections").filter({ hasText: "No results" }).waitFor();
+    eq(await searchFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more absent after exhausting search");
+    await searchFrame.locator("#search-input").fill("");
+    await searchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+
+    // Held-page-2 typing race: type "v", hold offset=2 while typing "alley"
+    // past the 50 ms debounce, release page 2, and confirm search resumes past
+    // 4 items to find "Valley Atlas" on page 4 without flashing "No results".
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+    const raceFrame = await waitForMarketplaceFrame(page);
+    await raceFrame.locator('[data-destination="media"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+    let releaseRacePage2;
+    const racePage2Gate = new Promise((resolve) => { releaseRacePage2 = resolve; });
+    let racePage2Arrived;
+    const racePage2ArrivedPromise = new Promise((resolve) => { racePage2Arrived = resolve; });
+    state[marketSortPaginationToken].holdOffsetOnce = {
+      offset: 2,
+      onArrived: () => racePage2Arrived(),
+      gate: racePage2Gate,
+    };
+    state[marketSortPaginationToken].catalogPageDelayMs = 40;
+    try {
+      await raceFrame.evaluate(() => {
+        window.__sawNoResultsRace = false;
+        const root = document.getElementById("store-sections");
+        if (root) {
+          const observer = new MutationObserver(() => {
+            if (/\bNo results\b/.test(root.textContent || "")) {
+              window.__sawNoResultsRace = true;
+            }
+          });
+          observer.observe(root, { childList: true, subtree: true, characterData: true });
+          window.__noResultsRaceObserver = observer;
+        }
+      });
+      const raceInput = raceFrame.locator("#search-input");
+      await raceInput.click();
+      await raceInput.pressSequentially("v", { delay: 15 });
+      await racePage2ArrivedPromise;
+      await raceInput.pressSequentially("alley", { delay: 15 });
+      await page.waitForTimeout(140);
+      releaseRacePage2();
+      await raceFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+      eq(await raceInput.inputValue(), "valley", "search input preserves latest typed query");
+      const raceFalseNoResults = await raceFrame.evaluate(() => {
+        window.__noResultsRaceObserver?.disconnect();
+        return Boolean(window.__sawNoResultsRace);
+      });
+      eq(raceFalseNoResults, false, "held-page-2 typing race never flashes 'No results'");
+    } finally {
+      releaseRacePage2?.();
+      state[marketSortPaginationToken].holdOffsetOnce = null;
+      state[marketSortPaginationToken].catalogPageDelayMs = 0;
+    }
+    await raceFrame.locator("#search-input").fill("");
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+
+    // Delayed metadata search: "Valley Atlas" is absent from catalog displayName
+    // and arrives only via metadata while a peer metadata read is held open.
+    const atlasCatalogItem = state[marketSortPaginationToken].catalogItems.find((entry) => entry.tokenId === "0x17");
+    const origAtlasDisplayName = atlasCatalogItem.displayName;
+    let releaseSlowMeta;
+    const slowMetaGate = new Promise((resolve) => { releaseSlowMeta = resolve; });
+    atlasCatalogItem.displayName = "Protected item";
+    state[marketSortPaginationToken].metaNameOverride = { "0x17": "Valley Atlas" };
+    state[marketSortPaginationToken].holdMetaTokenOnce = { tokenId: "0x11", gate: slowMetaGate };
+    const metaPage = await browser.newPage({ viewport: { width: 1040, height: 900 } });
+    metaPage.on("pageerror", (error) => pageErrors.push(String(error)));
+    metaPage.on("console", recordConsoleError);
+    metaPage.on("response", (response) => { if (response.status() >= 400) nonOkResponses.push({ url: response.url(), status: response.status(), method: response.request().method(), token: response.request().headers()["x-elastos-home-token"] || "" }); });
+    metaPage.on("requestfailed", (request) => requestFailures.push({ url: request.url(), error: request.failure()?.errorText || "failed" }));
+    try {
+      await metaPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+      const metaFrame = await waitForMarketplaceFrame(metaPage);
+      await metaFrame.locator('[data-destination="media"]').click();
+      await metaFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+      await metaFrame.locator("#search-input").fill("Valley Atlas");
+      await metaFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Valley Atlas" }).waitFor();
+      releaseSlowMeta();
+      await metaPage.waitForTimeout(100);
+    } finally {
+      releaseSlowMeta?.();
+      atlasCatalogItem.displayName = origAtlasDisplayName;
+      state[marketSortPaginationToken].metaNameOverride = null;
+      state[marketSortPaginationToken].holdMetaTokenOnce = null;
+      await metaPage.close();
+    }
+
+    // Phone touch pagination inside the real opaque sandboxed iframe.
+    const touchContext = await browser.newContext({ viewport: PHONE_VIEWPORT, hasTouch: true, isMobile: true });
+    try {
+      const touchPage = await touchContext.newPage();
+      touchPage.setDefaultTimeout(10000);
+      await touchPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketSortPaginationToken)}`);
+      const touchFrame = await waitForMarketplaceFrame(touchPage);
+      if (await touchFrame.locator('[data-destination="media"]').isVisible()) {
+        await touchFrame.locator('[data-destination="media"]').click();
+      }
+      await touchFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(2)").waitFor();
+      await setPhoneFormFactor(touchFrame, true);
+      if (await touchFrame.locator("#media-options-toggle").isVisible()) {
+        await touchFrame.locator("#media-options-toggle").click();
+      }
+      await touchFrame.locator("#media-sort").selectOption("price-asc");
+      await touchFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Strata" }).waitFor();
+      await touchPage.waitForTimeout(160);
+      const readTouchTitles = () => touchFrame.locator("#store-sections .pc2-feed-grid .card-title").allTextContents()
+        .then((list) => list.map((s) => s.trim()));
+      for (const expectedCount of [4, 6, 8]) {
+        const tapBtn = touchFrame.locator('[data-action="explore-load-more"]');
+        await tapBtn.tap();
+        await touchFrame.locator(`#store-sections .pc2-feed-grid > .card.pc2-card:nth-child(${expectedCount})`).waitFor();
+        await touchPage.waitForTimeout(160);
+        eq(await readTouchTitles(), sortExpectedAsc.slice(0, expectedCount), `phone touch Load more reaches ${expectedCount} items`);
+      }
+      eq(await touchFrame.locator('[data-action="explore-load-more"]').count(), 0, "Load more disappears after last phone tap");
+    } finally {
+      await touchContext.close();
+    }
+
+    await page.setViewportSize(PHONE_VIEWPORT);
+    await waitForFrameWidth(raceFrame, PHONE_VIEWPORT.width);
+    await setPhoneFormFactor(raceFrame, true);
+    await raceFrame.locator('.chip[data-filter="documents"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid .card-title").filter({ hasText: "Between Peaks" }).waitFor();
+    const docsPhone = await raceFrame.evaluate(() => {
+      const grid = document.querySelector("#store-sections .pc2-feed-grid");
+      const hasLegacyDocsGrid = Boolean(document.querySelector("#store-sections .grid.docs"));
+      const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0;
+      const titles = [...document.querySelectorAll("#store-sections .card-title")].map((el) => ({
+        text: el.textContent.trim(),
+        scrollW: Math.round(el.scrollWidth),
+        clientW: Math.round(el.clientWidth),
+      }));
+      const publishers = [...document.querySelectorAll("#store-sections .card-meta")].map((el) => ({
+        text: el.textContent.trim(),
+        scrollW: Math.round(el.scrollWidth),
+        clientW: Math.round(el.clientWidth),
+      }));
+      return { hasLegacyDocsGrid, cols, overflowX: document.documentElement.scrollWidth > window.innerWidth + 1, titles, publishers };
+    });
+    eq(docsPhone.hasLegacyDocsGrid, false, "Documents must reuse unified pc2-feed-grid instead of .grid.docs");
+    eq(docsPhone.cols, 1, "Documents must render 1 column on phone");
+    eq(docsPhone.overflowX, false, "Documents phone view must not overflow horizontally");
+    eq(docsPhone.titles.map((t) => t.text).sort(), ["Between Peaks", "Valley Atlas"], "Documents phone titles");
+    for (const entry of [...docsPhone.titles, ...docsPhone.publishers]) {
+      assert(entry.scrollW <= entry.clientW + 1, `Documents phone label truncated: ${JSON.stringify(entry)}`);
+    }
+    for (const filter of ["videos", "musics", "images"]) {
+      await raceFrame.locator(`.chip[data-filter="${filter}"]`).click();
+      await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+      const check = await raceFrame.evaluate(() => {
+        const grid = document.querySelector("#store-sections .pc2-feed-grid");
+        return {
+          cols: grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length : 0,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      eq(check.cols, 1, `${filter} must render 1 column on phone`);
+      eq(check.overflowX, false, `${filter} must not overflow horizontally on phone`);
+    }
+    await raceFrame.locator('[data-action="explore-all"]').click();
+    await raceFrame.locator("#store-sections .pc2-feed-grid > .card.pc2-card").first().waitFor();
+    await setPhoneFormFactor(raceFrame, false);
+
+    // PC2 navigation shortcuts: authorized My Library launch + Subscriptions
+    // shortcut & Channels filter across desktop, 390px phone, and 320px phone,
+    // plus signed-out/empty and standalone unauthorized gating.
+    const navPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    navPage.on("pageerror", (error) => pageErrors.push(String(error)));
+    navPage.on("console", recordConsoleError);
+    navPage.on("response", (response) => { if (response.status() >= 400) nonOkResponses.push({ url: response.url(), status: response.status(), method: response.request().method(), token: response.request().headers()["x-elastos-home-token"] || "" }); });
+    navPage.on("requestfailed", (request) => requestFailures.push({ url: request.url(), error: request.failure()?.errorText || "failed" }));
+    try {
+      const channelsReadsFor = (tok) => requestLog.filter((entry) =>
+        entry.token === tok && entry.path === "/api/apps/marketplace/channels").length;
+      await navPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketNavLibraryToken)}`);
+      const navFrame = await waitForMarketplaceFrame(navPage);
+      await navFrame.locator("#media-library-shortcut").waitFor({ state: "visible" });
+      await navFrame.locator("#media-subscriptions-shortcut").waitFor({ state: "visible" });
+      assert(
+        channelsReadsFor(marketNavLibraryToken) === 0,
+        "Subscriptions shortcut must not trigger a background /channels read before selection",
+      );
+      const libOpenBefore = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+      await navFrame.locator("#media-library-shortcut").click();
+      const libOpens = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+      const libOpen = libOpens.at(-1);
+      assert(
+        libOpens.length === libOpenBefore + 1
+          && libOpen?.target === "library"
+          && libOpen.homeToken === marketNavLibraryToken
+          && JSON.stringify(libOpen.keys) === JSON.stringify(["homeToken", "target", "type"]),
+        "My Library shortcut must send the exact authorized Home launch command",
+        libOpen,
+      );
+      await navFrame.locator("#media-subscriptions-shortcut").click();
+      await navFrame.locator('.store-row-shop[data-shop="0x1234567890abcdef1234567890abcdef12345678"]').waitFor();
+      assert(
+        channelsReadsFor(marketNavLibraryToken) === 1
+          && (await navFrame.locator(".store-row-shop").count()) === 1
+          && (await navFrame.locator("#store-title").textContent())?.trim() === "Subscriptions"
+          && /Showing subscriptions in this channel list\./.test((await navFrame.locator("[data-shops-scope-note]").textContent()) || ""),
+        "Subscriptions shortcut must load channels on demand, filter to subscribed channels, and state list scope",
+      );
+      await navFrame.locator("#search-input").fill("Subscribed");
+      assert((await navFrame.locator(".store-row-shop").count()) === 1, "Search must match subscribed channel");
+      await navFrame.locator("#search-input").fill("NoSuchChannelXYZ");
+      await navFrame.locator("#store-sections").filter({ hasText: "No results" }).waitFor();
+      await navFrame.locator('.store-empty-actions [data-action="shops-filter"][data-clear-search="true"]').click();
+      await navFrame.locator(".store-row-shop").nth(2).waitFor();
+      assert(
+        (await navFrame.locator("#search-input").inputValue()) === ""
+          && (await navFrame.locator(".store-row-shop").count()) === 3,
+        "Empty-state Show all channels must clear the no-match search and reveal all loaded channels",
+      );
+      await navFrame.locator("#media-subscriptions-shortcut").click();
+      await navFrame.locator(".store-row-shop").first().waitFor();
+
+      // Verify 390px phone and 320px narrow phone layouts & interactions.
+      for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 640 }]) {
+        await navPage.setViewportSize(vp);
+        await waitForFrameWidth(navFrame, vp.width);
+        await setPhoneFormFactor(navFrame, true);
+        await navFrame.locator("#media-view-trigger").click();
+        await navFrame.locator("#media-view-menu").waitFor({ state: "visible" });
+        const menuButtons = await navFrame.locator("#media-view-menu button:visible").evaluateAll((nodes) =>
+          nodes.map((node) => ({
+            text: node.textContent?.trim() || "",
+            height: Math.round(node.getBoundingClientRect().height),
+          })),
+        );
+        assert(
+          menuButtons.map((b) => b.text).join("|") === "Feed|Channels|Subscriptions|My listings|Earnings|My Library"
+            && menuButtons.every((b) => b.height >= 44),
+          `Phone media view menu at ${vp.width}px must expose Subscriptions, Earnings and My Library as >= 44px targets`,
+          menuButtons,
+        );
+        const beforeMenuLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+        await navFrame.locator("#media-view-library").click();
+        const afterMenuLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+        assert(
+          afterMenuLib.length === beforeMenuLib + 1 && afterMenuLib.at(-1)?.target === "library",
+          `Phone view menu My Library at ${vp.width}px must launch Library through Home`,
+          afterMenuLib.at(-1),
+        );
+        await navFrame.locator("#media-view-trigger").click();
+        await navFrame.locator("#media-view-subscriptions").click();
+        await navFrame.locator(".store-row-shop").first().waitFor();
+        const subOverflow = await navFrame.evaluate(() => ({
+          label: document.getElementById("media-view-label")?.textContent?.trim() || "",
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          scrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        }));
+        assert(
+          subOverflow.label === "Subscriptions" && !subOverflow.overflowX,
+          `Phone Subscriptions at ${vp.width}px must fit without horizontal overflow`,
+          subOverflow,
+        );
+        await navFrame.locator('[data-action="shops-filter"][data-shops-filter="all"]').click();
+        await navFrame.locator(".store-row-shop").nth(2).waitFor();
+        const allOverflow = await navFrame.evaluate(() => ({
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          scrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        }));
+        assert(
+          !allOverflow.overflowX,
+          `Phone All channels at ${vp.width}px must fit without horizontal overflow`,
+          allOverflow,
+        );
+        await navFrame.locator('[data-el-drawer-toggle="store-sidebar"]').click();
+        await navFrame.locator('#store-sidebar[data-el-drawer-state="open"]').waitFor();
+        const drawerItems = await navFrame.locator("#media-subscriptions-shortcut, #media-library-shortcut").evaluateAll((nodes) =>
+          nodes.map((node) => ({
+            id: node.id,
+            visible: node.getBoundingClientRect().height > 0,
+            height: Math.round(node.getBoundingClientRect().height),
+          })),
+        );
+        assert(
+          drawerItems.length === 2 && drawerItems.every((item) => item.visible && item.height >= 44),
+          `Phone drawer at ${vp.width}px must expose Subscriptions and My Library as >= 44px targets`,
+          drawerItems,
+        );
+        const beforeDrawerLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target").length;
+        await navFrame.locator("#media-library-shortcut").click();
+        const afterDrawerLib = (await readHomeMessages(navPage)).filter((entry) => entry.type === "home:open-target");
+        assert(
+          afterDrawerLib.length === beforeDrawerLib + 1 && afterDrawerLib.at(-1)?.target === "library",
+          `Phone drawer My Library at ${vp.width}px must launch Library through Home`,
+          afterDrawerLib.at(-1),
+        );
+      }
+
+      // Signed-out / zero-subscriptions state: excludes owned & none, offers Show all channels.
+      await navPage.setViewportSize({ width: 1280, height: 900 });
+      await navPage.goto(`http://127.0.0.1:${port}/fixture-token/${encodeURIComponent(marketNavNoSubToken)}`);
+      const noSubFrame = await waitForMarketplaceFrame(navPage);
+      await noSubFrame.locator("#media-subscriptions-shortcut").waitFor({ state: "visible" });
+      await noSubFrame.locator("#media-subscriptions-shortcut").click();
+      await noSubFrame.locator("#store-sections").filter({ hasText: "No subscriptions found in this list" }).waitFor();
+      assert(
+        (await noSubFrame.locator(".store-row-shop").count()) === 0,
+        "Owned and unsubscribed channels must not appear under Subscriptions",
+      );
+      await noSubFrame.locator('.store-empty-actions [data-action="shops-filter"][data-clear-search="true"]').click();
+      await noSubFrame.locator(".store-row-shop").nth(1).waitFor();
+      assert(
+        (await noSubFrame.locator(".store-row-shop").count()) === 2,
+        "Show all channels from empty Subscriptions must reveal all channels",
+      );
+
+      // Standalone / missing Home authorization: My Library shortcuts stay hidden.
+      await navPage.goto(`http://127.0.0.1:${port}/apps/marketplace/`);
+      await navPage.locator("#store-title").waitFor();
+      assert(
+        !(await navPage.locator("#media-library-shortcut").isVisible())
+          && !(await navPage.locator("#media-view-library").isVisible()),
+        "Standalone Marketplace without Home authorization must hide My Library shortcuts",
+      );
+    } finally {
+      await navPage.close();
+    }
 
     assert(notFoundPaths.length === 0, "Marketplace layout smoke hit unexpected fixture paths", notFoundPaths);
     // An item that published no metadata document answers 404, and the shelf
@@ -4615,10 +6068,14 @@ async function run() {
     // failure, so it is named here rather than counted.
     const metadataMisses = nonOkResponses.filter((entry) =>
       entry.url.endsWith(`/content/${mediaBareMetadataCid}/metadata.json`) && entry.status === 404);
+    const importedMisses = nonOkResponses.filter((entry) =>
+      entry.url.endsWith(importedMetadataPath) && entry.status === 404 && entry.token === normalToken);
+    assert(importedMisses.length === 1, "Only the first imported preview document read should fail", importedMisses);
     // The deliberate `/listing` refusals whose wording the sheet test reads.
     const listingRefusals = nonOkResponses.filter((entry) =>
       entry.url.endsWith("/api/apps/marketplace/listing") && [400, 404, 409, 503].includes(entry.status));
-    const unexpectedNonOk = nonOkResponses.filter((entry) => !metadataMisses.includes(entry) && !listingRefusals.includes(entry));
+    const unexpectedNonOk = nonOkResponses.filter((entry) =>
+      !metadataMisses.includes(entry) && !importedMisses.includes(entry) && !listingRefusals.includes(entry));
     assert(
       metadataMisses.length > 0,
       "An item with no published document must be answered, not left hanging",
@@ -4642,6 +6099,10 @@ async function run() {
     );
     assert(pageErrors.length === 0, "Marketplace layout smoke saw page errors", pageErrors);
     const expectedConsoleError = "Failed to load resource: the server responded with a status of 500 (Internal Server Error)";
+    const expectedConsole500Urls = [
+      `http://127.0.0.1:${port}/api/capsules/catalog`,
+      `http://127.0.0.1:${port}/api/provider/object/list_runtime_custody`,
+    ];
     const expectedMetadataMiss = "Failed to load resource: the server responded with a status of 404 (Not Found)";
     const expectedListingRefusals = [
       "Failed to load resource: the server responded with a status of 400 (Bad Request)",
@@ -4649,13 +6110,18 @@ async function run() {
       "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
     ];
     assert(listingRefusals.length === 4, "Each deliberate listing refusal must be answered once", listingRefusals);
+    const console500Errors = consoleErrors.filter((entry) => entry.text === expectedConsoleError);
     const unexpectedConsoleErrors = consoleErrors.filter(
-      (entry) => entry !== expectedConsoleError && entry !== expectedMetadataMiss && !expectedListingRefusals.includes(entry),
+      (entry) => entry.text !== expectedConsoleError
+        && entry.text !== expectedMetadataMiss
+        && !expectedListingRefusals.includes(entry.text),
     );
+    const observedConsole500Urls = [...new Set(console500Errors.map((entry) => entry.url))].sort();
     assert(
-      consoleErrors.filter((entry) => entry === expectedConsoleError).length === 2,
-      "Marketplace layout smoke must see only the deliberate catalog and media fixture console errors",
-      consoleErrors,
+      console500Errors.every((entry) => expectedConsole500Urls.includes(entry.url))
+        && JSON.stringify(observedConsole500Urls) === JSON.stringify([...expectedConsole500Urls].sort()),
+      "Marketplace layout smoke must see console 500 errors only for the deliberate catalog and media fixture URLs",
+      { console500Errors, expectedConsole500Urls },
     );
     assert(unexpectedConsoleErrors.length === 0, "Marketplace layout smoke saw console errors", unexpectedConsoleErrors);
     // A person can leave the shelf while its documents are still arriving, and

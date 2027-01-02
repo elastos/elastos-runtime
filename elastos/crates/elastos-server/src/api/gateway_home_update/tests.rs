@@ -2202,10 +2202,10 @@ async fn update_notice_task_signed_stable_test_head_unreachable_and_normal_retri
         let (_, summary) =
             home_test_get_json(&app, UPDATE_APPLY_ROUTE, &owner.system_token, "null").await;
         assert_eq!(summary["runtime_update"]["can_apply"], false);
-        assert!(summary["runtime_update"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("Could not check"));
+        assert_eq!(
+            summary["runtime_update"]["message"],
+            "You are up to date on Stable."
+        );
         cache.lock().await.expire_response();
         notice_tick(&wall, 1180 + 43200 + 3600).await;
         assert_eq!(
@@ -3082,4 +3082,58 @@ async fn update_repair_details_go_only_to_home_log() {
     );
     assert!(!output.contains("private-path-sentinel"));
     assert!(!output.contains("private-content-sentinel"));
+}
+
+#[tokio::test]
+async fn stable_home_channel_mismatch_reports_up_to_date_not_carrier_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    configure_update_summary(dir.path());
+    let mut source = crate::sources::load_trusted_sources(dir.path())
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    source.channel = "stable".into();
+    let mut config = crate::sources::load_trusted_sources(dir.path()).unwrap();
+    config.sources[0].channel = "stable".into();
+    crate::sources::save_trusted_sources(dir.path(), &config).unwrap();
+    let err = crate::update::verify_source_channel(&source, "canary").unwrap_err();
+    let outcome = super::checked_outcome(&source, Err(err));
+    assert!(matches!(
+        outcome,
+        CheckOutcome::ChannelMismatch { ref subscribed, ref offered }
+            if subscribed == "stable" && offered == "canary"
+    ));
+
+    let cache = std::sync::Arc::new(tokio::sync::Mutex::new(super::UpdateCheckCache::default()));
+    let context = HomeLaunchTokenContext {
+        principal_id: owner.principal_id.clone(),
+        session_id: owner.session_id.clone(),
+        proof_binding_id: Some(owner.proof_binding_id.clone()),
+        grant_id: owner.grant_id.clone(),
+    };
+    let work_source = source.clone();
+    let _ = system_runtime_update_summary_with_cache(
+        dir.path(),
+        &context,
+        &cache,
+        move |_, _, _| async move {
+            let err = crate::update::verify_source_channel(&work_source, "canary").unwrap_err();
+            super::checked_outcome(&work_source, Err(err))
+        },
+    )
+    .await;
+    // Wait briefly for the worker task to complete cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let summary =
+        system_runtime_update_summary_with_cache(dir.path(), &context, &cache, |_, _, _| async {
+            CheckOutcome::Unavailable
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary["available"], false);
+    assert_eq!(summary["can_apply"], false);
+    assert_eq!(summary["message"], "You are up to date on Stable.");
 }

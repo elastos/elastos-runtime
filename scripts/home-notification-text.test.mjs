@@ -40,7 +40,7 @@ const shell = `<!doctype html><meta name="viewport" content="width=device-width,
     notifications.bindNotificationCenter();
     setup.bindSetupSheet(); setup.showSetupSheet();
     window.fixture = { notifications, core,
-      surface: await import('/apps/home-gui/shell-surface.js?v=home-20261101d') };
+      surface: await import('/apps/home-gui/shell-surface.js?v=home-20261226a') };
   </script>`;
 
 // Set a ref to capture and confirm the original clipping beside the fix.

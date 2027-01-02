@@ -29,7 +29,7 @@ async function setup(engine, width, {empty = false, preload = false, pricesReady
     browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
     context = await browser.newContext({viewport:{width, height:1000}, reducedMotion:'reduce'});
     await context.addInitScript(installSigninProviders, {evmAddress, bitcoinAddress, theme:'light'});
-    const page = await context.newPage(); page.setDefaultTimeout(5000);
+    const page = await context.newPage(); page.setDefaultTimeout(5000); page.setDefaultNavigationTimeout(15000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => requests.push(new URL(request.url())));
     if (pricesReady) await page.route('**/api/wallet/prices**', async route => {
@@ -64,7 +64,7 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
       await f.page.mouse.move(box.x+box.width/2,box.y+box.height/2);
       await f.page.mouse.down();
       prices.resolve();
-      await f.wallet.locator('#wallet-balance-state').filter({hasText:'without price'}).waitFor();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'Prices unavailable.'}).waitFor();
       const after=await remove.boundingBox();
       await f.page.mouse.up();
       assert.deepEqual(after,box,'The price notice keeps the signer control in place');
@@ -92,6 +92,169 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
 }
 
 for (const engine of ['chromium','webkit']) {
+  test(`restored Wallet never shows partial USD total when only ELA is priced in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(15n * 10n**17n),
+        'base-mainnet':String(9997858n * 10n**12n),
+      }};
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ELA:{usd:2,change24h:1.5}},stale:false}),
+      }));
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await f.wallet.locator('#wallet-assets').getByText('9.997858 ETH',{exact:true}).waitFor();
+      await f.wallet.locator('#wallet-assets').getByText('1.5 ELA',{exact:true}).waitFor();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'Prices unavailable.'}).waitFor();
+      const heroText=await total.textContent();
+      assert.equal(heroText,'—');
+      assert.doesNotMatch(heroText,/\$3/);
+      const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
+      assert.equal(cardBalance,'—');
+      assert.doesNotMatch(cardBalance,/\$3/);
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'Prices unavailable.');
+      assert.equal(await f.wallet.locator('#wallet-delta').evaluate(node=>node.hidden),true);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet never drops failed USDC balance or shows partial USD total in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(12n * 10n**18n),
+        'base-mainnet':String(15n * 10n**17n),
+      }};
+      let usdcAvailable=false;
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ETH:{usd:3000,change24h:1},ELA:{usd:2,change24h:1},USDC:{usd:1,change24h:0}},stale:false}),
+      }));
+      await f.page.route('**/api/apps/wallet/wallet/token-balance**', route=>{
+        if(!usdcAvailable){
+          return route.fulfill({
+            status:503,
+            contentType:'application/json',
+            headers:{'access-control-allow-origin':'*'},
+            body:JSON.stringify({status:'error',message:'Balance unavailable'}),
+          });
+        }
+        return route.fulfill({
+          status:200,
+          contentType:'application/json',
+          headers:{'access-control-allow-origin':'*'},
+          body:JSON.stringify({status:'ok',data:{balance_hex:'0x1dcd6500'}}),
+        });
+      });
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'USDC unavailable'}).waitFor();
+      assert.equal(await total.textContent(),'—');
+      assert.equal(await f.wallet.locator('#wallet-balance-state').textContent(),'Couldn’t load USDC.');
+      assert.equal(await f.wallet.locator('#wallet-delta').isVisible(),false);
+      const cardBalance=await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-card-balance').textContent();
+      assert.equal(cardBalance,'—');
+      assert.doesNotMatch(cardBalance,/\$4,524/);
+      usdcAvailable=true;
+      await f.wallet.locator('#wallet-balance-retry').click();
+      await total.filter({hasText:'$5,024'}).waitFor();
+      assert.equal(await f.wallet.locator('#wallet-balance-state').evaluate(node=>node.hidden),true);
+      await f.wallet.locator('[data-wallet-account-detail="home-address"] .wallet-chip').filter({hasText:'500 USDC'}).waitFor();
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet distinguishes an unavailable ELA balance from zero in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      const unavailableNetworks=new Set(['esc-mainnet']);
+      await f.page.route('**/api/provider/chain/balance', route=>{
+        const {network,address}=route.request().postDataJSON();
+        if(address!==homeAddress||!unavailableNetworks.has(network))return route.continue();
+        return route.fulfill({headers:{'access-control-allow-origin':'*'},json:{status:'error',message:'private provider detail'}});
+      });
+      f.fixture.state.balanceValues[homeAddress]['esc-mainnet']='0';
+      await f.show('wallet'); await f.refresh();
+      const ela=f.wallet.locator('.wallet-asset-row').filter({hasText:'Elastos Smart Chain'});
+      const total=f.wallet.locator('#wallet-total-balance');
+      const status=f.wallet.locator('#wallet-balance-state');
+      await ela.getByText('Unavailable',{exact:true}).waitFor();
+      assert.equal(await total.textContent(),'—');
+      assert.equal(await status.textContent(),'Couldn’t load ELA.');
+      assert.doesNotMatch(await f.wallet.locator('.wallet-page').innerText(),/private provider detail/);
+      await f.wallet.locator('#wallet-assets').getByText('0.5 ETH',{exact:true}).waitFor();
+      await f.wallet.getByRole('button',{name:'Hide balances'}).click();
+      assert.equal(await total.textContent(),'••••••');
+      assert.equal(await f.wallet.locator('#wallet-balance-retry').isVisible(),false);
+      assert.equal(await status.isVisible(),false);
+      assert.doesNotMatch(await f.wallet.locator('.wallet-page').innerText(),/0\.5 ETH/);
+      await f.wallet.getByRole('button',{name:'Show balances'}).click();
+      unavailableNetworks.add('base-mainnet');
+      await f.refresh();
+      await status.filter({hasText:'Couldn’t load balances.'}).waitFor();
+      assert.equal(await total.textContent(),'—');
+      unavailableNetworks.clear();
+      await f.wallet.locator('#wallet-balance-retry').click();
+      await ela.getByText('0 ELA',{exact:true}).waitFor();
+      assert.equal(await total.textContent(),'—');
+      assert.equal(await status.textContent(),'Prices unavailable.');
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet keeps BTC selected when its price is missing in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=[
+        {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
+      ];
+      f.fixture.state.methods=[];
+      f.fixture.state.balanceValues={[homeAddress]:{
+        'esc-mainnet':String(12n * 10n**18n),
+        'base-mainnet':String(15n * 10n**17n),
+      }};
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:{'access-control-allow-origin':'*'},
+        body:JSON.stringify({prices:{ETH:{usd:3000,change24h:0},ELA:{usd:2,change24h:0}},stale:false}),
+      }));
+      await f.show('wallet'); await f.refresh();
+      const total=f.wallet.locator('#wallet-total-balance');
+      await total.filter({hasText:'$4,524'}).waitFor();
+      assert.notEqual((await total.textContent()).trim(),'—');
+      await f.wallet.locator('#wallet-settings-open').click();
+      await f.wallet.locator('#wallet-currency-settings [data-wallet-currency="btc"]').click();
+      await f.wallet.getByRole('button',{name:'Close settings',exact:true}).click();
+      await f.wallet.locator('#wallet-balance-state').filter({hasText:'BTC price unavailable.'}).waitFor();
+      assert.equal(await total.textContent(),'—');
+      assert.equal(await f.wallet.locator('#wallet-delta').isVisible(),false);
+      await f.page.route('**/api/wallet/prices**', route=>route.fulfill({
+        headers:{'access-control-allow-origin':'*'},
+        json:{prices:{ETH:{usd:3000},ELA:{usd:2},BTC:{usd:30000}},stale:false},
+      }));
+      await f.wallet.locator('#wallet-balance-retry').click();
+      await total.filter({hasText:'₿ 0.1508'}).waitFor();
+      await f.wallet.locator('#wallet-settings-open').click();
+      await f.wallet.locator('#wallet-currency-settings [data-wallet-currency="ela"]').click();
+      await f.wallet.getByRole('button',{name:'Close settings',exact:true}).click();
+      await total.filter({hasText:'2,262 ELA'}).waitFor();
+      assert.equal(await f.wallet.locator('#wallet-assets').getByText('12 ELA',{exact:true}).count(),1);
+      assert.equal(await f.wallet.locator('#wallet-balance-retry').isVisible(),false);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
   test(`restored Wallet keeps ESC and Base balances separate in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390);
     try {

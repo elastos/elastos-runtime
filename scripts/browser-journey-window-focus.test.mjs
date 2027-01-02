@@ -32,7 +32,7 @@ const taskbarPinMenuItem = () => ({ action: "pin-taskbar", label: "Keep in Shelf
 const targetTitle = (summary, targetId) => targetId, isPhone = () => false;
 const contextMenuItems = target => targetContextMenuItems(target);
 const hideDesktopContextMenu = () => { desktopContextMenu.hidden = true; };
-${["browserWindowEntries", "browserWindowEntriesForTarget", "sortWindowEntriesByZOrder", "focusWindow", "focusWindowControl"].map(name => declaration(windows, name)).join("\n")}
+${["browserWindowEntries", "browserWindowEntriesForTarget", "sortWindowEntriesByZOrder", "deactivateWindow", "focusWindow", "focusWindowControl"].map(name => declaration(windows, name)).join("\n")}
 ${["targetContextMenuItems", "renderContextMenu", "handleContextAction"].map(name => declaration(surface, name)).join("\n")}
 ${menuListener}
 desktopContextMenu.addEventListener("click", event => evidence.actions.push({ action: event.target.dataset.contextAction, trusted: event.isTrusted }));

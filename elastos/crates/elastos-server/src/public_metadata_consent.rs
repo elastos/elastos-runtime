@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Bump with every change to [`CONSENT_WORDING`].
-pub(crate) const CONSENT_WORDING_VERSION: u32 = 2;
+pub(crate) const CONSENT_WORDING_VERSION: u32 = 3;
 
 /// Concise consent copy shown in Inbox before enabling public IPFS metadata sharing.
-pub(crate) const CONSENT_WORDING: &str = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\n\
-Published before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
+pub(crate) const CONSENT_WORDING: &str = "Public IPFS shares the title, description, cover, optional preview clips, price, terms and your wallet address. Your Home keeps the encrypted files.\n\
+Sharing starts before mint approval and shows your Home's network address. You can stop sharing. Others can keep copies.";
 
 /// The passkey step-up operation that enables the public store.
 pub(crate) const ENABLE_OPERATION: &str = "creator.public_ipfs.enable";
@@ -39,6 +39,7 @@ pub(crate) const WITHDRAWAL_LOCK_BUDGET: Duration = Duration::from_secs(120);
 const PUBLIC_IPFS_DIR: &str = "public-ipfs";
 const CONSENT_FILE: &str = "consent.json";
 const WITHDRAWAL_MARKER_FILE: &str = "withdraw-requested";
+const OFFER_REQUESTED_FILE: &str = "offer-requested";
 const STATE_LOCK_FILE: &str = "state.lock";
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_STOP_PENDING_CHARS: usize = 512;
@@ -203,6 +204,25 @@ fn consent_path(data_dir: &Path) -> PathBuf {
 
 fn withdrawal_marker_path(data_dir: &Path) -> PathBuf {
     public_ipfs_dir(data_dir).join(WITHDRAWAL_MARKER_FILE)
+}
+
+fn offer_requested_path(data_dir: &Path) -> PathBuf {
+    public_ipfs_dir(data_dir).join(OFFER_REQUESTED_FILE)
+}
+
+/// Records idempotently that an admin opened Creator while public metadata
+/// sharing is offered, so pure Buyer Homes never see Creator-only metadata
+/// sharing prompts in Inbox until Creator is used.
+pub(crate) fn mark_offer_requested(data_dir: &Path) -> anyhow::Result<()> {
+    let path = offer_requested_path(data_dir);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Ok(());
+    }
+    crate::protected_content_runtime::write_owner_only_bytes(&path, b"1")
+}
+
+pub(crate) fn offer_requested(data_dir: &Path) -> bool {
+    std::fs::symlink_metadata(offer_requested_path(data_dir)).is_ok()
 }
 
 fn state_lock_path(data_dir: &Path) -> PathBuf {
@@ -884,11 +904,12 @@ pub(crate) mod tests {
         (dir, data_dir)
     }
 
-    /// A Home as it is by default: no config, so nothing is offered.
+    /// A Home with protected content explicitly disabled, so nothing is offered.
     pub(crate) fn closed_data_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
+        std::fs::write(data_dir.join("config.toml"), "protected_content = false\n").unwrap();
         (dir, data_dir)
     }
 
@@ -970,8 +991,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             enable_step_up_request(),
-            serde_json::json!({ "wording_version": 2, "wording_sha256": sha })
+            serde_json::json!({ "wording_version": 3, "wording_sha256": sha })
         );
+        assert!(CONSENT_WORDING.contains("optional preview clips"));
         assert!(CONSENT_WORDING.len() <= 300);
         assert!(CONSENT_WORDING.lines().count() <= 3);
         assert!(!CONSENT_WORDING.starts_with("Publish your assets' metadata on IPFS\n"));
@@ -996,21 +1018,23 @@ pub(crate) mod tests {
         assert_eq!(read_consent(&data_dir).unwrap(), Some(record.clone()));
         assert!(!consent_enabled(&data_dir).unwrap());
 
-        let old_version = ConsentRecord {
-            wording_version: CONSENT_WORDING_VERSION + 1,
-            wording_sha256: consent_wording_sha256(),
-            ..record
-        };
-        crate::protected_content_runtime::write_owner_only_bytes(
-            &consent_path(&data_dir),
-            &serde_json::to_vec(&old_version).unwrap(),
-        )
-        .unwrap();
-        assert!(!consent_enabled(&data_dir).unwrap());
-        assert_eq!(
-            phase_allowed(&data_dir).unwrap_err().code(),
-            PublicMetadataErrorCode::Disabled
-        );
+        for wording_version in [2, CONSENT_WORDING_VERSION + 1] {
+            let other_version = ConsentRecord {
+                wording_version,
+                wording_sha256: consent_wording_sha256(),
+                ..record.clone()
+            };
+            crate::protected_content_runtime::write_owner_only_bytes(
+                &consent_path(&data_dir),
+                &serde_json::to_vec(&other_version).unwrap(),
+            )
+            .unwrap();
+            assert!(!consent_enabled(&data_dir).unwrap());
+            assert_eq!(
+                phase_allowed(&data_dir).unwrap_err().code(),
+                PublicMetadataErrorCode::Disabled
+            );
+        }
     }
 
     #[tokio::test]
@@ -1381,6 +1405,17 @@ pub(crate) mod tests {
             "public_metadata"
         );
 
+        // Absent config.toml defaults protected_content on (offering sharing),
+        // while phase_allowed still fails closed until passkey consent exists.
+        let (_fresh_dir, fresh_data_dir) = {
+            let dir = safe_ancestor_tempdir();
+            let data_dir = dir.path().join("data");
+            owner_only_dir(&data_dir);
+            (dir, data_dir)
+        };
+        assert!(public_metadata_offered(&fresh_data_dir));
+        assert!(phase_allowed(&fresh_data_dir).is_err());
+
         let (_dir, data_dir) = closed_data_dir();
         assert!(!public_metadata_offered(&data_dir));
         assert_eq!(
@@ -1437,6 +1472,17 @@ pub(crate) mod tests {
     /// snapshot does.
     #[test]
     fn public_offering_reads_both_flags_from_one_config_snapshot() {
+        // Absent config.toml defaults protected_content on (offering sharing),
+        // while phase_allowed still fails closed until passkey consent exists.
+        let (_fresh_dir, fresh_data_dir) = {
+            let dir = safe_ancestor_tempdir();
+            let data_dir = dir.path().join("data");
+            owner_only_dir(&data_dir);
+            (dir, data_dir)
+        };
+        assert!(public_metadata_offered(&fresh_data_dir));
+        assert!(phase_allowed(&fresh_data_dir).is_err());
+
         let (_dir, data_dir) = closed_data_dir();
         let key = crate::custody_surface::PUBLIC_METADATA_CONFIG_KEY;
         set_config_flags(&data_dir, &[("protected_content", true), (key, false)]);

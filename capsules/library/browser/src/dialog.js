@@ -49,6 +49,8 @@ export function createLibraryDialog({
   // General shows what a person can read or act on, omitting a row rather
   // than showing "-"; Details keeps the one address and content ID.
   function showProperties(object) {
+    if (dialog.dataset) delete dialog.dataset.previewUri;
+    onBeforeClose?.();
     const file = !isDirectory(object);
     const trashed = inTrash(object);
     const blocked = isBlockedObject(object);
@@ -484,7 +486,7 @@ export function createLibraryDialog({
         </div>
       </div>
     `;
-    dialog.dataset.previewUri = object.uri || "";
+    if (dialog.dataset) dialog.dataset.previewUri = object.uri || "";
     dialog.classList.remove("hidden");
   }
 
@@ -530,7 +532,7 @@ export function createLibraryDialog({
         </div>
       </div>
     `;
-    dialog.dataset.previewUri = object.uri || "";
+    if (dialog.dataset) dialog.dataset.previewUri = object.uri || "";
     dialog.classList.remove("hidden");
   }
 
@@ -681,8 +683,8 @@ export function createLibraryDialog({
   }
 
   function hideDialog() {
-    onBeforeClose();
-    delete dialog.dataset.previewUri;
+    onBeforeClose?.();
+    if (dialog.dataset) delete dialog.dataset.previewUri;
     dialog.classList.add("hidden");
     dialog.innerHTML = "";
     resolveDialogDecision(false);
@@ -729,7 +731,7 @@ export function createLibraryDialog({
         return;
       }
       if (event.target.closest('[data-dialog-action="properties"]')) {
-        const object = objectByUri(dialog.dataset.previewUri);
+        const object = objectByUri(dialog.dataset?.previewUri);
         if (object) showProperties(object);
         return;
       }

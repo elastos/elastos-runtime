@@ -257,6 +257,154 @@
     }
   });
 
+  // Full-width top-bar drag relay for framed desktop windows. Unified-sidebar
+  // apps render their right-hand top bar inside the opaque capsule frame, so
+  // the shell cannot receive pointerdown directly there. Screen-coordinate
+  // deltas prevent feedback oscillation while the frame moves with the window.
+  const WINDOW_DRAG_MESSAGE = "elastos:window-drag";
+  const WINDOW_DRAG_INTERACTIVE = [
+    "button",
+    "a",
+    "input",
+    "select",
+    "textarea",
+    "label",
+    "summary",
+    '[role="button"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[role="textbox"]',
+    '[role="combobox"]',
+    '[role="searchbox"]',
+    "[contenteditable]",
+    ".search",
+    ".chip",
+    ".tab",
+    ".breadcrumb",
+    ".path-crumb",
+    ".sidebar-resizer",
+    "[data-no-window-drag]",
+  ].join(",");
+  const WINDOW_DRAG_HEADER = "header, .toolbar, .store-header, .topbar, .window-toolbar";
+  const WINDOW_DRAG_THRESHOLD_PX = 3;
+
+  function isWindowDragTarget(event) {
+    if (!window.parent || window.parent === window) {
+      return false;
+    }
+    if (document.documentElement.getAttribute("data-el-form-factor") === "phone") {
+      return false;
+    }
+    if (event.button !== 0) {
+      return false;
+    }
+    const target = event.target;
+    const isElement = typeof window.Element === "function"
+      ? target instanceof window.Element
+      : Boolean(target && typeof target.closest === "function");
+    if (!isElement || target.closest(WINDOW_DRAG_INTERACTIVE)) {
+      return false;
+    }
+    const y = Number(event.clientY);
+    if (!Number.isFinite(y) || y < 0) {
+      return false;
+    }
+    if (y <= 52) {
+      return true;
+    }
+    return y <= 68 && Boolean(target.closest(WINDOW_DRAG_HEADER));
+  }
+
+  function postWindowDrag(payload) {
+    try {
+      window.parent?.postMessage({ type: WINDOW_DRAG_MESSAGE, ...payload }, "*");
+    } catch (_error) {
+      // Frame mid-teardown.
+    }
+  }
+
+  if (window.parent && window.parent !== window) {
+    let activeDrag = null;
+
+    const finishDrag = (phase, event) => {
+      if (!activeDrag) {
+        return;
+      }
+      if (event && event.pointerId !== undefined && event.pointerId !== activeDrag.pointerId) {
+        return;
+      }
+      const drag = activeDrag;
+      activeDrag = null;
+      if (!drag.started) {
+        return;
+      }
+      try {
+        document.documentElement.releasePointerCapture?.(drag.pointerId);
+      } catch (_error) {
+        // Capture may already be released.
+      }
+      const screenX = Number.isFinite(event?.screenX) ? event.screenX : drag.startScreenX;
+      const screenY = Number.isFinite(event?.screenY) ? event.screenY : drag.startScreenY;
+      postWindowDrag({
+        phase,
+        dx: screenX - drag.startScreenX,
+        dy: screenY - drag.startScreenY,
+      });
+    };
+
+    window.addEventListener("pointerdown", (event) => {
+      if (event.defaultPrevented || !isWindowDragTarget(event)) {
+        return;
+      }
+      postWindowDrag({ phase: "focus" });
+      activeDrag = {
+        pointerId: event.pointerId,
+        startScreenX: Number(event.screenX) || 0,
+        startScreenY: Number(event.screenY) || 0,
+        startClientX: Number(event.clientX) || 0,
+        startClientY: Number(event.clientY) || 0,
+        started: false,
+      };
+    });
+
+    window.addEventListener("pointermove", (event) => {
+      if (!activeDrag || event.pointerId !== activeDrag.pointerId) {
+        return;
+      }
+      const dx = (Number(event.screenX) || 0) - activeDrag.startScreenX;
+      const dy = (Number(event.screenY) || 0) - activeDrag.startScreenY;
+      if (!activeDrag.started) {
+        if (Math.hypot(dx, dy) < WINDOW_DRAG_THRESHOLD_PX) {
+          return;
+        }
+        activeDrag.started = true;
+        try {
+          document.documentElement.setPointerCapture?.(event.pointerId);
+        } catch (_error) {
+          // Synthetic events may lack pointer capture support.
+        }
+        event.preventDefault?.();
+        postWindowDrag({
+          phase: "start",
+          clientX: activeDrag.startClientX,
+          clientY: activeDrag.startClientY,
+        });
+      }
+      postWindowDrag({ phase: "move", dx, dy });
+    });
+
+    window.addEventListener("pointerup", (event) => finishDrag("end", event));
+    window.addEventListener("pointercancel", (event) => finishDrag("cancel", event));
+    window.addEventListener("blur", () => finishDrag("cancel", null));
+
+    window.addEventListener("dblclick", (event) => {
+      if (event.defaultPrevented || !isWindowDragTarget(event)) {
+        return;
+      }
+      postWindowDrag({ phase: "dblclick" });
+    });
+  }
+
   window.elastosTheme = {
     // Installed by a host that is permitted to own browser-profile storage.
     // Capsule frames never call this, so they never touch that storage.

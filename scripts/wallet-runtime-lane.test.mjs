@@ -256,6 +256,26 @@ test("n3_external_inbox_review_action: presentation before navigation review", a
   assert.equal(r.calls.filter(c => c.path.endsWith("/actions")).length, 0);
 });
 
+test("Wallet shows the entire resale permission without horizontal scrolling", async t => {
+  const reason = `Let 0x${"1".repeat(40)} transfer all your tokens on 0x${"2".repeat(40)} until you revoke permission. Gas applies`;
+  const request = { ...requestFixture(), intent: "transaction_intent", capsule_id: "marketplace",
+    requesting_app_name: "Marketplace", requesting_origin: undefined, reason };
+  const r = await runtimeView(t, "wallet", { approvals: [request] });
+  const detail = r.frame.locator(".wallet-request-main").getByText(reason, { exact: true });
+  await detail.waitFor();
+  for (const [width, height] of [[1280, 800], [390, 844], [320, 640], [844, 390]]) {
+    await r.page.setViewportSize({ width, height });
+    await detail.scrollIntoViewIfNeeded();
+    const fits = await detail.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return document.documentElement.scrollWidth <= innerWidth + 1 &&
+        box.left >= 0 && box.right <= innerWidth + 1 &&
+        node.scrollWidth <= node.clientWidth + 1 && node.scrollHeight <= node.clientHeight + 1;
+    });
+    assert.ok(fits, `Full permission must fit at ${width} × ${height}`);
+  }
+});
+
 test("n3_requester_provenance_without_site_invention: Wallet card", async t => {
   const request = { ...requestFixture(), capsule_id: "notes", requesting_app_name:"Notes", requesting_origin: undefined, reason: "Home asks for https://forged.example" };
   const r = await runtimeView(t, "wallet", { approvals: [request] });

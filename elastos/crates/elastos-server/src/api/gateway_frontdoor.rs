@@ -269,8 +269,13 @@ pub(super) async fn gateway_admission(
         && gateway_walletconnect::admit_attempt(&state, headers)
             .await
             .is_ok();
-    let ticket =
-        read && gateway_home_terminal::admitted_terminal_ticket(path, request.uri().query()).await;
+    let ticket = read
+        && (gateway_home_terminal::admitted_terminal_ticket(path, request.uri().query()).await
+            || gateway_provider_proxy::admitted_library_preview_ticket(
+                &state.data_dir,
+                path,
+                request.uri().query(),
+            ));
     // An opaque connector cannot send a launch-token header on a WebSocket.
     // Its first bounded frame redeems capsule-scoped, single-use admission.
     let walletconnect_transport = method == Method::GET

@@ -30,14 +30,25 @@ pub(super) async fn inbox_summary(
     ) {
         return inbox_error_response(err);
     }
-    let wallet_approvals = system_wallet_approvals_summary(&state, &authority, false).await;
+    let wallet_approvals = system_wallet_approvals_summary(&state, &authority, true).await;
+    let (pending_wallet_approvals, resolved_wallet_approvals): (Vec<_>, Vec<_>) = wallet_approvals
+        .approval_requests
+        .into_iter()
+        .partition(|request| request.status == "pending");
     append_inbox_requests(
         &state,
         &context,
-        wallet_approvals.approval_requests,
+        pending_wallet_approvals,
         &mut notifications,
     )
     .await;
+    let mut approval_history =
+        wallet_approval_history_entries(&state, &context, resolved_wallet_approvals);
+    approval_history.extend(
+        super::gateway_home_system::resolved_home_service_access_history(&state.data_dir, &context),
+    );
+    approval_history.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    approval_history.truncate(50);
     // Inbox draws hosted decisions and their history from `hosted_routes`.
     #[cfg(unix)]
     let hosted_routes = match owner_hosted_routes(&state.data_dir, &context) {
@@ -45,6 +56,7 @@ pub(super) async fn inbox_summary(
             let pending = routes.iter().filter(|route| route.is_pending()).count();
             notifications.attention_count += pending;
             notifications.unread_count += pending;
+            notifications.pending_count += pending;
             routes
         }
         Err(err) => return inbox_error_response(err),
@@ -59,6 +71,7 @@ pub(super) async fn inbox_summary(
             route: "/apps/inbox/".to_string(),
         },
         notifications,
+        approval_history,
         #[cfg(unix)]
         hosted_routes,
     })
@@ -141,6 +154,168 @@ pub(super) async fn append_inbox_requests(
     {
         append_inspect_action_notifications(notifications, inspect_requests);
     }
+    finalize_inbox_notifications(notifications);
+}
+
+/// Canonical Runtime-owned classification for Inbox, Home, and Control Centre.
+pub(in crate::api::gateway) fn classify_inbox_entry(entry: &mut HomeNotificationEntrySummary) {
+    let action_id = entry
+        .action_ref
+        .as_ref()
+        .map(|action| action.action_id.as_str())
+        .unwrap_or("");
+    let (section, default_status) = match entry.kind.as_str() {
+        "wallet_approval_request"
+        | "service_access_request"
+        | "capability_request"
+        | "inspect_action_request"
+        | "external_http_request"
+        | "hosted_route_decision"
+        | "contact_request"
+        | "browser_internet_request"
+        | "walletconnect_internet_request"
+        | "community_presence_request"
+        | "public_metadata_consent"
+        | "custody_node_request"
+        | "custody_node_approving"
+        | "custody_node_resumable"
+        | "custody_node_taken"
+        | "custody_node_incomplete"
+        | "public_metadata_stopping" => (Some("pending"), Some("pending")),
+        "service_access_grant" | "public_metadata_sharing" => (Some("permission"), Some("active")),
+        crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_OFF => (Some("permission"), Some("off")),
+        "public_metadata_paused" => (Some("permission"), Some("paused")),
+        "public_metadata_unreadable" => (Some("permission"), Some("unknown")),
+        "browser_internet_decision" => {
+            if action_id.starts_with("browser-internet-turn-off:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), Some("revoked"))
+            }
+        }
+        "walletconnect_internet_decision" => {
+            if action_id.starts_with("walletconnect-internet-turn-off:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), Some("revoked"))
+            }
+        }
+        "hosted_route_history" => {
+            if action_id.starts_with("model-egress-end:") {
+                (Some("permission"), Some("active"))
+            } else {
+                (Some("history"), None)
+            }
+        }
+        "wallet_approval_history" | "service_access_history" | "service_access_decision" => {
+            (Some("history"), None)
+        }
+        "home_update_available" => (None, None),
+        _ => (
+            (entry.severity == "attention" && entry.action_ref.is_some()).then_some("pending"),
+            None,
+        ),
+    };
+    entry.approval_section = section.map(ToString::to_string);
+    if entry.decision_status.is_none() {
+        entry.decision_status = default_status.map(ToString::to_string);
+    }
+}
+
+pub(in crate::api::gateway) fn finalize_inbox_notifications(
+    notifications: &mut HomeNotificationsSummary,
+) {
+    let mut pending_count = 0usize;
+    for entry in &mut notifications.entries {
+        classify_inbox_entry(entry);
+        if entry.approval_section.as_deref() == Some("pending") {
+            pending_count += 1;
+        }
+    }
+    notifications.pending_count = pending_count;
+}
+
+fn wallet_approval_history_reason(request: &SystemWalletApprovalSummary) -> String {
+    match request.playback_item_title.as_deref() {
+        Some(title)
+            if request.intent
+                == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT
+                || request.resource
+                    == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE =>
+        {
+            format!("Open \"{title}\"")
+        }
+        _ => request.reason.clone(),
+    }
+}
+
+fn wallet_approval_history_entries(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    resolved: Vec<SystemWalletApprovalSummary>,
+) -> Vec<HomeNotificationEntrySummary> {
+    let effects_by_approval =
+        gateway_transaction_effects::approval_effect_outcomes(state, &context.principal_id);
+    let wallet_outcomes_by_approval =
+        gateway_transaction_effects::approval_wallet_activity_outcomes(
+            state,
+            &context.principal_id,
+        );
+    resolved
+        .into_iter()
+        .map(|request| {
+            let capsule = request
+                .requesting_app_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if request.capsule_id.trim().is_empty() {
+                        "An app".to_string()
+                    } else {
+                        request.capsule_id.clone()
+                    }
+                });
+            let projection = project_wallet_approval_history(
+                &request,
+                effects_by_approval.get(&request.request_id).copied(),
+                wallet_outcomes_by_approval
+                    .get(&request.request_id)
+                    .copied(),
+            );
+            let timestamp = request
+                .completed_at
+                .or(request.approved_at)
+                .unwrap_or(request.created_at);
+            let reason_text = wallet_approval_history_reason(&request);
+            HomeNotificationEntrySummary {
+                requesting_origin: request.requesting_origin.clone(),
+                id: format!("wallet-approval-history:{}", request.request_id),
+                source_app: if request.capsule_id
+                    == crate::protected_content_runtime::RUNTIME_PROVIDER_ID
+                {
+                    String::new()
+                } else {
+                    request.capsule_id.clone()
+                },
+                kind: "wallet_approval_history".to_string(),
+                title: wallet_approval_display_title(
+                    &request.intent,
+                    &request.resource,
+                    request.product_operation.as_deref(),
+                ),
+                body: format!("{capsule} · {reason_text}. {}.", projection.outcome),
+                action_ref: None,
+                severity: "info".to_string(),
+                read: true,
+                created_at: timestamp,
+                approval_section: Some("history".to_string()),
+                approval_decision: Some(projection.approval_decision.to_string()),
+                decision_status: Some(projection.decision_status.to_string()),
+                outcome: Some(projection.outcome.to_string()),
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 /// Hosted access decisions and their history. They are the owner's alone, so
@@ -194,6 +369,7 @@ pub(super) fn append_hosted_route_notifications(
             created_at: route.requested_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }
@@ -235,13 +411,20 @@ pub(super) fn append_wallet_approval_notifications(
             id: format!("wallet-approval-request:{}", request.request_id),
             source_app,
             kind: "wallet_approval_request".to_string(),
-            title: wallet_approval_title(&request.intent),
+            title: wallet_approval_display_title(
+                &request.intent,
+                &request.resource,
+                request.product_operation.as_deref(),
+            ),
             body: format!(
                 "{} requests wallet approval for {}.{}",
                 capsule,
                 request.reason,
                 // Display only: the hashed approval request is unchanged.
-                if metadata_public_line && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
+                if metadata_public_line
+                    && (request.product_operation.as_deref()
+                        == Some("protected_content_creator_mint")
+                        || request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON)
                 {
                     " This asset's metadata is public on IPFS."
                 } else {
@@ -265,6 +448,7 @@ pub(super) fn append_wallet_approval_notifications(
             created_at: request.created_at,
             passkey_approval,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }
@@ -316,6 +500,7 @@ pub(super) fn append_runtime_capability_notifications(
             created_at: request.requested_at,
             passkey_approval: false,
             step_up_request: None,
+            ..Default::default()
         });
     }
 }
@@ -346,6 +531,35 @@ fn wallet_approval_title(intent: &str) -> String {
         "revocation" => "Review request".to_string(),
         _ => "Review request".to_string(),
     }
+}
+
+fn wallet_approval_display_title(
+    intent: &str,
+    resource: &str,
+    product_operation: Option<&str>,
+) -> String {
+    if intent == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT
+        || resource == elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE
+    {
+        return "Playback access".to_string();
+    }
+    if intent == "transaction_intent" {
+        return match product_operation {
+            Some("protected_content_purchase_approval") => "Spending limit".to_string(),
+            Some("protected_content_purchase_buy") => "Purchase payment".to_string(),
+            Some("protected_content_creator_mint") => "Publish release".to_string(),
+            Some("protected_content_channel_create") => "Create channel".to_string(),
+            Some("protected_content_earnings_withdraw") => "Withdraw earnings".to_string(),
+            Some("protected_content_resale_approval") => "Resale approval".to_string(),
+            Some("protected_content_resale_list") => "List for resale".to_string(),
+            Some("protected_content_resale_cancel") => "Cancel resale listing".to_string(),
+            Some("protected_content_resale_revoke") => "Revoke resale approval".to_string(),
+            Some("marketplace_subscription_approval") => "Subscription spending limit".to_string(),
+            Some("marketplace_subscription_subscribe") => "Channel subscription".to_string(),
+            _ => wallet_approval_title(intent),
+        };
+    }
+    wallet_approval_title(intent)
 }
 
 pub(super) async fn inbox_action(
@@ -972,4 +1186,146 @@ pub(super) async fn deny_runtime_capability_request(
         .await?
         .error_for_status()?;
     Ok("Denied capsule request.".to_string())
+}
+
+#[cfg(test)]
+mod wallet_approval_title_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_spending_limit_purchase_publish_and_playback_titles() {
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_purchase_approval"),
+            ),
+            "Spending limit"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_purchase_buy"),
+            ),
+            "Purchase payment"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_creator_mint"),
+            ),
+            "Publish release"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_channel_create"),
+            ),
+            "Create channel"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_earnings_withdraw"),
+            ),
+            "Withdraw earnings"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_approval"),
+            ),
+            "Resale approval"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_list"),
+            ),
+            "List for resale"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                Some("protected_content_resale_cancel"),
+            ),
+            "Cancel resale listing"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT,
+                elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE,
+                None,
+            ),
+            "Playback access"
+        );
+        assert_eq!(
+            wallet_approval_display_title(
+                "transaction_intent",
+                "elastos://wallet/transaction",
+                None,
+            ),
+            "Send transaction"
+        );
+        assert_eq!(
+            wallet_approval_title("transaction_intent"),
+            "Send transaction"
+        );
+    }
+
+    #[test]
+    fn playback_history_uses_verified_item_title_when_available() {
+        let base = SystemWalletApprovalSummary {
+            wallet_outcome: None,
+            effect_outcome: None,
+            approval_decision: None,
+            decision_status: None,
+            history_outcome: None,
+            product_operation: None,
+            playback_item_title: Some("RC5 UX Audit Feature".to_string()),
+            requesting_app_name: Some("Runtime".to_string()),
+            requesting_origin: None,
+            request_id: "req-titled".to_string(),
+            status: "approved".to_string(),
+            intent: elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT.to_string(),
+            capsule_id: crate::protected_content_runtime::RUNTIME_PROVIDER_ID.to_string(),
+            resource: elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_RESOURCE
+                .to_string(),
+            reason: "Open protected content".to_string(),
+            account_id: "wallet:test".to_string(),
+            chain_namespace: "eip155:8453".to_string(),
+            address: "0xabc".to_string(),
+            proof_type: "managed_evm".to_string(),
+            connector_id: None,
+            review: None,
+            created_at: 1,
+            expires_at: 2,
+            completed_at: Some(3),
+            approved_at: Some(3),
+            transaction_hash: None,
+            client_intent_id: None,
+            send_to: None,
+            send_value_hex: None,
+            send_network: None,
+            resume_send_available: None,
+        };
+        let mut fallback = base.clone();
+        fallback.request_id = "req-fallback".to_string();
+        fallback.playback_item_title = None;
+        assert_eq!(
+            wallet_approval_history_reason(&base),
+            "Open \"RC5 UX Audit Feature\""
+        );
+        assert_eq!(
+            wallet_approval_history_reason(&fallback),
+            "Open protected content"
+        );
+    }
 }

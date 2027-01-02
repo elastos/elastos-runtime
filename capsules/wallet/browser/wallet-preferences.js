@@ -12,13 +12,13 @@ import {
   chainLabel,
   methodForAccount,
   readText,
-} from "./wallet-format.js?v=wallet-20260720k";
+} from "./wallet-format.js?v=wallet-20261230b";
 import {
   actionButton,
   methodMark,
   walletDisplayMark,
   textNode,
-} from "./wallet-render.js?v=wallet-20260720k";
+} from "./wallet-render.js?v=wallet-20261230b";
 import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 
@@ -45,7 +45,7 @@ export function createWalletPreferences({
 
   let methodsKey;
   let privacyMode = readStoredBoolean("wallet.privacy");
-  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "btc", ["btc", "usd", "ela"]);
+  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "usd", ["usd", "btc", "ela"]);
   let activeDrawer = "";
   let drawerCloseTimer = 0;
   const DRAWER_MS = 320;
@@ -193,7 +193,32 @@ export function createWalletPreferences({
         });
       }
     }
-    return { useInventory: true, entries };
+    const result = [];
+    const builtInByAddr = new Map();
+    for (const entry of entries) {
+      const uses = inventoryEntryUses(entry);
+      if (uses.builtIn && String(entry.chain_namespace || "").startsWith("eip155:")) {
+        const key = readText(entry.address).toLowerCase();
+        if (key && builtInByAddr.has(key)) {
+          const primary = builtInByAddr.get(key);
+          primary.merged_entries.push(entry);
+          if (!primary.merged_namespaces.includes(entry.chain_namespace)) {
+            primary.merged_namespaces.push(entry.chain_namespace);
+          }
+          continue;
+        }
+        const merged = {
+          ...entry,
+          merged_entries: [entry],
+          merged_namespaces: [entry.chain_namespace],
+        };
+        if (key) builtInByAddr.set(key, merged);
+        result.push(merged);
+        continue;
+      }
+      result.push(entry);
+    }
+    return { useInventory: true, entries: result };
   }
 
   function paymentRecordForEntry(entry, accounts = []) {
@@ -230,7 +255,11 @@ export function createWalletPreferences({
     const reported = entry.wallet_display_name || entry.accounts[0]?.wallet_display_name;
     if (typeof reported === "string" && reported.trim()) return reported;
     const uses = inventoryEntryUses(entry);
-    if (uses.builtIn) return "Built-in address";
+    if (uses.builtIn) {
+      return Array.isArray(entry.merged_namespaces) && entry.merged_namespaces.length > 1
+        ? "Built-in wallet"
+        : "Built-in address";
+    }
     const connector = walletConnectorKind(entry.sign_in?.connector || entry.accounts[0]?.connector_id || "");
     return ({ metamask: "MetaMask", unisat: "UniSat", walletconnect: "WalletConnect" })[connector] || "Your wallet";
   }
@@ -291,7 +320,7 @@ export function createWalletPreferences({
         existing?.remove();
         head.append(actionButton(label, "walletOpenMethod", method.target, true));
       }
-    } else if (method.connected.length > 0 || method.id === "passkey") {
+    } else if (method.connected.length > 0) {
       existing?.remove();
       if (!chip) head.append(textNode("span", "Connected", "wallet-method-chip"));
     } else {
@@ -314,7 +343,7 @@ export function createWalletPreferences({
           unused.delete(row);
           nextRows.push(row);
         } else {
-          nextRows.push(methodInventoryRow(entry, payment));
+          nextRows.push(methodInventoryRow(entry, payment, accounts));
         }
       }
     } else {
@@ -338,6 +367,7 @@ export function createWalletPreferences({
       inventory_id: entry.inventory_id,
       address: entry.address,
       namespace: entry.chain_namespace,
+      namespaces: entry.merged_namespaces || [entry.chain_namespace],
       sign_in: Boolean(entry.sign_in),
       account_id: payment?.account_id || "",
       name: inventoryRowName(entry),
@@ -360,7 +390,7 @@ export function createWalletPreferences({
         ? method.openLabel || "Open"
         : method.addLabel || "Add";
       row.append(actionButton(label, "walletOpenMethod", method.target, true));
-    } else if (method.connected.length > 0 || method.id === "passkey") {
+    } else if (method.connected.length > 0) {
       row.append(textNode("span", "Connected", "wallet-method-chip"));
     }
     return row;
@@ -373,13 +403,21 @@ export function createWalletPreferences({
     return node;
   }
 
-  function methodInventoryRow(entry, payment) {
+  function methodInventoryRow(entry, payment, accounts = []) {
     const row = document.createElement("article");
     row.className = "wallet-method wallet-method-account";
     if (entry.inventory_id) row.dataset.walletInventoryId = entry.inventory_id;
     const uses = inventoryEntryUses(entry);
     const name = inventoryRowName(entry);
-    const network = `${chainLabel(entry.chain_namespace)} · ${shortAddress(entry.address)}`;
+    const mergedEntries = Array.isArray(entry.merged_entries) && entry.merged_entries.length > 1
+      ? entry.merged_entries
+      : null;
+    const mergedNamespaces = Array.isArray(entry.merged_namespaces) && entry.merged_namespaces.length > 1
+      ? entry.merged_namespaces
+      : null;
+    const network = mergedNamespaces
+      ? `${mergedNamespaces.map(chainLabel).join(", ")} · ${shortAddress(entry.address)}`
+      : `${chainLabel(entry.chain_namespace)} · ${shortAddress(entry.address)}`;
     const displayAccount = {
       address: entry.address,
       chain_namespace: entry.chain_namespace,
@@ -409,7 +447,23 @@ export function createWalletPreferences({
         : walletDisplayMark(display.mark),
       body,
     );
-    if (payment && payment.account_id) {
+    if (mergedEntries) {
+      const actions = document.createElement("div");
+      actions.className = "wallet-method-actions";
+      for (const subEntry of mergedEntries) {
+        const subPayment = paymentRecordForEntry(subEntry, accounts);
+        if (!subPayment?.account_id) continue;
+        const remove = actionButton(`Remove ${chainLabel(subEntry.chain_namespace)}`, "walletRemoveAccount", subPayment.account_id, true);
+        remove.dataset.walletAccountName = name;
+        remove.dataset.walletDisplayName = name;
+        remove.dataset.walletAccountManaged = "true";
+        remove.dataset.walletAccountDescription = `${chainLabel(subEntry.chain_namespace)} · ${shortAddress(subEntry.address)}`;
+        actions.append(remove);
+      }
+      if (actions.children.length > 0) {
+        row.append(actions);
+      }
+    } else if (payment && payment.account_id) {
       const remove = actionButton("Remove", "walletRemoveAccount", payment.account_id, true);
       remove.dataset.walletAccountName = name;
       remove.dataset.walletDisplayName = name;

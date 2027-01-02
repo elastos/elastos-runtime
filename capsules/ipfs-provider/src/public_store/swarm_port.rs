@@ -54,7 +54,7 @@ fn canonical_repo_key(repo: &Path) -> PathBuf {
 }
 
 /// Checks whether `/api/v0/id` `Addresses` includes every required non-relay transport
-/// (`ip4/tcp`, `ip4/udp`, and when IPv6 is bindable on this host, `ip6/tcp`, `ip6/udp`)
+/// (`ip4/tcp`, `ip4/udp`, and when this host has working IPv6, `ip6/tcp`, `ip6/udp`)
 /// bound to `expected_port`. Returns `"Addresses"` if `Addresses` is missing or not an array,
 /// or the first missing listener description, if any.
 pub(super) fn missing_required_swarm_binding(
@@ -89,8 +89,15 @@ pub(super) fn missing_required_swarm_binding(
     None
 }
 
+/// Whether IPv6 listeners can be expected to stay up here: IPv6 sockets bind,
+/// and the host routes public IPv6. Without a route, Kubo closes its own QUIC
+/// listener on its first IPv6 dial, while IPv4 keeps working. Connecting a UDP
+/// socket only looks up the route; nothing is sent (`2001:db8::/32` is the
+/// documentation range).
 pub(super) fn ipv6_swarm_available() -> bool {
-    std::net::TcpListener::bind(("::", 0)).is_ok() && std::net::UdpSocket::bind(("::", 0)).is_ok()
+    std::net::TcpListener::bind(("::", 0)).is_ok()
+        && std::net::UdpSocket::bind(("::", 0))
+            .is_ok_and(|socket| socket.connect("[2001:db8::1]:9").is_ok())
 }
 
 /// Maps `repo` to a deterministic starting port in `4100..=4899` so restarts probe the
@@ -189,6 +196,16 @@ mod tests {
         assert!(fallback_b_busy);
         assert_ne!(fallback_b, preferred);
         assert_ne!(fallback_b, fallback_a);
+    }
+
+    #[test]
+    fn ipv6_listeners_are_not_required_on_a_host_without_an_ipv6_route() {
+        // Hosts differ, so this asserts only on the kind it is about: IPv6
+        // sockets open, but nothing routes them.
+        let socket = std::net::UdpSocket::bind(("::", 0));
+        if socket.is_ok_and(|socket| socket.connect("[2606:4700:4700::1111]:53").is_err()) {
+            assert!(!ipv6_swarm_available());
+        }
     }
 
     #[test]

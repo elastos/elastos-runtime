@@ -247,51 +247,6 @@ fn repeated_transport_failures_are_retried_and_cooled() {
 }
 
 #[test]
-fn evm_rpc_batch_retries_a_rate_limited_batch() {
-    let (url, counter) = spawn_scripted_rpc_server(vec![
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::Json(json!([{ "jsonrpc": "2.0", "id": 0, "result": "0x1" }])),
-    ]);
-    let provider = rate_limited_provider(url);
-    let answers = provider
-        .evm_rpc_batch(
-            &esc_network(&provider),
-            &[("eth_call".to_string(), json!([]))],
-        )
-        .expect("the retried batch answers");
-    assert_eq!(answers, vec![Some(json!("0x1"))]);
-    assert_eq!(requests(&counter), 2);
-    assert_eq!(recorded_sleeps(), vec![Duration::from_millis(250)]);
-}
-
-#[test]
-fn evm_rpc_batch_cools_an_origin_that_stays_rate_limited() {
-    let (url, counter) = spawn_scripted_rpc_server(vec![
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::RateLimited(None),
-        ScriptedReply::RateLimited(None),
-    ]);
-    let provider = rate_limited_provider(url.clone());
-    assert_eq!(
-        error_code_of(provider.evm_rpc_batch(
-            &esc_network(&provider),
-            &[("eth_call".to_string(), json!([]))],
-        )),
-        "upstream_http_error"
-    );
-    assert_eq!(requests(&counter), 3);
-    assert_eq!(
-        recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(500)]
-    );
-    let other = "http://127.0.0.1:9".to_string();
-    assert_eq!(
-        provider.corroboration_order(&[url.clone(), other.clone()]),
-        vec![other, url]
-    );
-}
-
-#[test]
 fn rate_limit_logs_name_the_host_only() {
     let url = "https://user:secret@rpc.example.com:8443/v2/SECRETKEY?apikey=abc123";
     for line in [
@@ -634,4 +589,81 @@ fn market_item_offers_read_stops_once_two_sources_agree() {
     }));
     assert_eq!(offers["offers"].as_array().unwrap().len(), 1);
     assert_eq!(requests(&third_counter), 0);
+}
+
+#[test]
+fn cooled_origin_tries_once_with_zero_sleeps_and_recovers_when_healthy() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        // Initial failure sequence cools the origin after 2 retries.
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        // While cooled: single probe fails -> 0 retry sleeps.
+        ScriptedReply::Status(503),
+        // Next probe succeeds -> origin recovers immediately.
+        chain_id_reply(),
+    ]);
+    let provider = rate_limited_provider(url.clone());
+    let network = esc_network(&provider);
+
+    assert_eq!(
+        error_code_of(provider.evm_rpc(&network, "eth_chainId", json!([]))),
+        "upstream_http_error"
+    );
+    assert_eq!(requests(&counter), 3);
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
+    );
+
+    // Second call while cooled probes once with zero retry sleeps.
+    assert_eq!(
+        error_code_of(provider.evm_rpc(&network, "eth_chainId", json!([]))),
+        "upstream_http_error"
+    );
+    assert_eq!(requests(&counter), 4, "cooled origin must probe only once");
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)],
+        "cooled origin must not sleep on retries"
+    );
+
+    // Third call succeeds on the single probe and clears cooldown.
+    assert_eq!(
+        provider
+            .evm_rpc(&network, "eth_chainId", json!([]))
+            .expect("healthy probe recovers immediately"),
+        json!("0x14")
+    );
+    assert_eq!(requests(&counter), 5);
+    assert!(!provider.is_rpc_origin_cooled(&url));
+}
+
+#[test]
+fn evm_balance_fails_fast_once_origin_is_cooled() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+    ]);
+    let provider = rate_limited_provider(url);
+    let network = esc_network(&provider);
+
+    let first = provider.balance(&network.id, SELLER, None);
+    assert!(matches!(first, Response::Error { ref code, .. } if code == "upstream_http_error"));
+    assert_eq!(requests(&counter), 3);
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
+    );
+
+    let second = provider.balance(&network.id, SELLER, None);
+    assert!(matches!(second, Response::Error { ref code, .. } if code == "upstream_http_error"));
+    assert_eq!(requests(&counter), 4, "cooled balance check must not retry");
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)],
+        "cooled balance check must not add retry sleeps"
+    );
 }

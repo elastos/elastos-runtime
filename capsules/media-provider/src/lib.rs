@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod preview;
 mod probe;
 mod segments;
 
@@ -59,7 +60,11 @@ enum ControlRequest {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum MediaProviderRequest {
-    Prepare { operation_id: String },
+    Prepare {
+        operation_id: String,
+        #[serde(default, deserialize_with = "preview::deserialize_seconds")]
+        preview_seconds: Option<u8>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -211,6 +216,7 @@ struct ProbeOutput {
 #[derive(Debug, Deserialize)]
 struct ProbeStream {
     codec_type: Option<String>,
+    duration: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -356,6 +362,8 @@ enum PrepareError {
     TranscodeFailed,
     /// A tool stopped making progress and was ended.
     Stalled,
+    PreviewTooLong,
+    PreviewFailed,
 }
 
 impl From<()> for PrepareError {
@@ -377,6 +385,11 @@ impl PrepareError {
                 Some(("transcode_failed", "the source could not be converted"))
             }
             Self::Stalled => Some(("stalled", "media preparation stopped making progress")),
+            Self::PreviewTooLong => Some((
+                "preview_too_long",
+                "the source must have a known duration longer than the preview",
+            )),
+            Self::PreviewFailed => Some(("preview_failed", "the preview could not be prepared")),
         }
     }
 }
@@ -453,9 +466,10 @@ impl MediaProvider {
                     return (invalid_request(), false);
                 }
                 match serde_json::from_value::<MediaProviderRequest>(value) {
-                    Ok(MediaProviderRequest::Prepare { operation_id }) => {
-                        (self.prepare(&operation_id), false)
-                    }
+                    Ok(MediaProviderRequest::Prepare {
+                        operation_id,
+                        preview_seconds,
+                    }) => (self.prepare(&operation_id, preview_seconds), false),
                     Err(_) => (invalid_request(), false),
                 }
             }
@@ -489,7 +503,7 @@ impl MediaProvider {
         }))
     }
 
-    fn prepare(&self, operation_id: &str) -> ProviderResponse {
+    fn prepare(&self, operation_id: &str, preview_seconds: Option<u8>) -> ProviderResponse {
         let Some(state) = &self.state else {
             return ProviderResponse::error(
                 INTERNAL_ERROR_CODE,
@@ -500,7 +514,9 @@ impl MediaProvider {
         let result = validate_operation_id(operation_id)
             .map_err(PrepareError::from)
             .and_then(|()| {
-                run_prepare_observed(state, operation_id, &mut |event| lifecycle.push(event))
+                run_prepare_observed(state, operation_id, preview_seconds, &mut |event| {
+                    lifecycle.push(event)
+                })
             });
         let operation_settled = command_lifecycle_is_settled(&lifecycle);
         match result {
@@ -570,6 +586,7 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
 fn run_prepare_observed(
     state: &ConfiguredMediaProvider,
     operation_id: &str,
+    preview_seconds: Option<u8>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> Result<PreparedMediaOutput, PrepareError> {
     // A tool that stopped starting since init (an upgrade removed a library
@@ -579,6 +596,7 @@ fn run_prepare_observed(
     }
     let operation_root = state.staging_root.join(operation_id);
     validate_operation_root(&state.staging_root, &operation_root)?;
+    preview::clear_previous(&operation_root)?;
     let input_path = operation_root.join("input.bin");
     validate_regular_file(&input_path, true, u64::MAX)?;
     let prepared_dir = operation_root.join("prepared");
@@ -587,7 +605,16 @@ fn run_prepare_observed(
     }
     fs::create_dir(&prepared_dir).map_err(|_| ())?;
     set_owner_only_dir_permissions(&prepared_dir).map_err(|_| ())?;
-    let probe = run_ffprobe_observed(state, &input_path, observe_lifecycle)?;
+    let source = run_ffprobe_observed(
+        state,
+        &input_path,
+        preview_seconds.is_some(),
+        observe_lifecycle,
+    )?;
+    if let Some(seconds) = preview_seconds {
+        preview::check_duration(&source, seconds)?;
+    }
+    let probe = validate_probe_output(&source).map_err(|()| PrepareError::ProbeFailed)?;
     let renditions = probe.renditions();
     // ffmpeg writes `$RepresentationID$/...` but never creates the directories.
     for representation_id in 0..renditions.len() {
@@ -623,6 +650,9 @@ fn run_prepare_observed(
             segment_count,
         });
     }
+    if let Some(seconds) = preview_seconds {
+        preview::encode(state, &operation_root, &probe, seconds, observe_lifecycle)?;
+    }
     Ok(PreparedMediaOutput {
         schema: OUTPUT_SCHEMA_V2,
         renditions: prepared,
@@ -632,21 +662,22 @@ fn run_prepare_observed(
 fn run_ffprobe_observed(
     state: &ConfiguredMediaProvider,
     input_path: &Path,
+    preview: bool,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> Result<ValidatedProbeOutput, PrepareError> {
+) -> Result<ProbeOutput, PrepareError> {
     let mut cmd = Command::new(&state.ffprobe_path);
+    if preview {
+        preview::limit_input(&mut cmd);
+    }
     cmd.arg("-v")
         .arg("error")
         .arg("-print_format")
         .arg("json")
         .arg("-show_entries")
-        .arg(concat!(
-            "format=duration",
-            ":stream=codec_type,width,height,avg_frame_rate,r_frame_rate",
-            // What the audio plan decides on.
-            ",codec_name,profile,channels,channel_layout,sample_rate",
-            // Distinguishes embedded cover art from a real video track.
-            ":stream_disposition=attached_pic",
+        .arg(format!(
+            "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,\
+             codec_name,profile,channels,channel_layout,sample_rate{}:stream_disposition=attached_pic",
+            if preview { ",duration" } else { "" },
         ))
         .arg(input_path)
         .stdin(Stdio::null())
@@ -670,9 +701,7 @@ fn run_ffprobe_observed(
             ))
         }
     };
-    let probe = serde_json::from_slice::<ProbeOutput>(&output.stdout)
-        .map_err(|_| PrepareError::ProbeFailed)?;
-    validate_probe_output(&probe).map_err(|()| PrepareError::ProbeFailed)
+    serde_json::from_slice::<ProbeOutput>(&output.stdout).map_err(|_| PrepareError::ProbeFailed)
 }
 
 /// What a failed tool run means. A tool that fails `-version` too is broken

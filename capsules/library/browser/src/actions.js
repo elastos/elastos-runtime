@@ -100,11 +100,31 @@ export function buildCreatorHandoffQuery(object) {
   return creatorHandoffQueryWithinHomeBounds(query);
 }
 
+/** Returns a non-colliding filename such as `report (2).pdf` within `existingNames` (case-insensitive). */
+export function resolveUploadCollisionName(name, existingNames) {
+  const raw = String(name || "").trim();
+  if (!raw || !(existingNames instanceof Set) || !existingNames.has(raw.toLowerCase())) {
+    return raw;
+  }
+  const dot = raw.lastIndexOf(".");
+  const hasExt = dot > 0 && dot < raw.length - 1;
+  const stem = hasExt ? raw.slice(0, dot) : raw;
+  const ext = hasExt ? raw.slice(dot) : "";
+  for (let n = 2; n < 10000; n += 1) {
+    const candidate = `${stem} (${n})${ext}`;
+    if (!existingNames.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return `${stem} (${Date.now()})${ext}`;
+}
+
 export function createLibraryActions({
   clearSelection,
   closeSelf,
   confirmDestructive,
   confirmPublish,
+  confirmUploadCollision,
   currentFolderReadOnly,
   deliverToTarget,
   downloadObjectRaw,
@@ -281,10 +301,32 @@ export function createLibraryActions({
       return;
     }
     const destinationUri = state.currentUri;
+    const existingNames = new Set(
+      (Array.isArray(state.objects) ? state.objects : [])
+        .filter((obj) => obj && parentUri(obj.uri) === destinationUri && typeof obj.name === "string")
+        .map((obj) => obj.name.toLowerCase()),
+    );
     const batch = ++uploadBatchId;
-    const uploads = list.map((file, index) => ({
+    const targets = [];
+    for (const file of list) {
+      let targetName = file.name;
+      if (existingNames.has(targetName.toLowerCase())) {
+        const suggestedName = resolveUploadCollisionName(targetName, existingNames);
+        const choice = typeof confirmUploadCollision === "function"
+          ? await confirmUploadCollision({ name: targetName, suggestedName, destinationUri })
+          : "keep_both";
+        if (choice === "cancel") continue;
+        if (choice !== "replace") {
+          targetName = suggestedName;
+        }
+      }
+      existingNames.add(targetName.toLowerCase());
+      targets.push({ file, targetName });
+    }
+    if (!targets.length) return;
+    const uploads = targets.map(({ targetName, file }, index) => ({
       id: `${batch}:${index}`,
-      name: file.name,
+      name: targetName,
       progress: 0,
       completed_bytes: 0,
       total_bytes: file.size,
@@ -296,14 +338,18 @@ export function createLibraryActions({
     for (const upload of uploads) activeUploads.add(upload);
     renderUploads();
     try {
-      for (let index = 0; index < list.length; index += 1) {
-        const file = list[index];
+      for (let index = 0; index < targets.length; index += 1) {
+        const { file, targetName } = targets[index];
         const upload = uploads[index];
         try {
-          setStatus(`Uploading ${file.name}...`);
+          setStatus(
+            targetName !== file.name
+              ? `Saving as ${targetName} to keep your existing file...`
+              : `Uploading ${targetName}...`,
+          );
           setUploadProgress(upload.id, { status: "Preparing", progress: 0 });
           await uploadObject({
-            uri: childUri(destinationUri, file.name),
+            uri: childUri(destinationUri, targetName),
             file,
             mime: file.type || "application/octet-stream",
             onProgress: (fraction) => {

@@ -516,6 +516,7 @@ pub(super) fn community_presence_request_notification(
         created_at: issued_at,
         passkey_approval: false,
         step_up_request: None,
+        ..Default::default()
     })
 }
 

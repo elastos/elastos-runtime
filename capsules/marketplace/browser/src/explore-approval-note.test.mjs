@@ -16,14 +16,17 @@ function emptyShelfBranch() {
   const source = readFileSync(PAGE, "utf8");
   const start = source.indexOf("function renderExploreSections()");
   assert.ok(start > 0, "renderExploreSections is in marketplace.js");
-  const from = source.indexOf("if (!listings.length)", start);
+  const from = source.indexOf("if (!listings.length", start);
   assert.ok(from > start, "the empty-shelf branch is in renderExploreSections");
   return source.slice(from, source.indexOf("return;", from));
 }
 
-test("empty Explore carries the market approval note", () => {
-  assert.match(emptyShelfBranch(), /marketNotice\(\)/, "the empty shelf must say the market needs approval");
-  assert.match(emptyShelfBranch(), /bindAppActions\(els\.storeSections\)/);
+test("empty Explore carries the market approval note without claiming an empty catalog", () => {
+  const branch = emptyShelfBranch();
+  assert.match(branch, /catalogNeedsApproval/);
+  assert.match(branch, /marketNotice\(\)/, "the empty shelf must say the market needs approval");
+  assert.match(branch, /bindAppActions\(els\.storeSections\)/);
+  assert.doesNotMatch(branch, /No items in the catalog yet/);
   const source = readFileSync(PAGE, "utf8");
   const start = source.indexOf("function marketNotice()");
   const notice = source.slice(start, source.indexOf("\n  function ", start + 1));

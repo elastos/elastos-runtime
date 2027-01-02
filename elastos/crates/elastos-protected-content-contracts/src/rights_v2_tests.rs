@@ -183,8 +183,7 @@ fn wallet_signature_over(message: &str, seed: u8) -> Vec<u8> {
         .unwrap()
         .sign_prehash_recoverable(&elastos_auth::ethereum_signed_message_hash(
             message.as_bytes(),
-        ))
-        .unwrap();
+        ));
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery_id.to_byte());
     bytes

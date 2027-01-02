@@ -77,10 +77,18 @@ let eip6963Overflow = false;
 
 installEip6963Discovery();
 
-// This is a read hint. Each Wallet frame reads its own scoped account summary.
+// This is a read hint. Each Wallet frame reads its own scoped account summary,
+// and Player wakes a pending rights_approval wait immediately on approval changes.
 export function notifyOpenWallets(context, broadcast) {
-  if (context?.kind !== "app-frame" || !["wallet", "wallet-walletconnect", ...CONNECTOR_IDS].includes(context.targetId)) return;
-  broadcast([{kind:"wallet.accounts.changed",scope:"wallet",at:Math.floor(Date.now()/1000)}]);
+  const target = context?.targetId;
+  if (context?.kind !== "app-frame") return;
+  const at = Math.floor(Date.now() / 1000);
+  if (["wallet", "wallet-walletconnect", ...CONNECTOR_IDS].includes(target)) {
+    broadcast([
+      { kind: "wallet.accounts.changed", scope: "wallet", at },
+      { kind: "wallet.approvals.changed", scope: "wallet", at },
+    ]);
+  }
 }
 
 export function handleHomeWalletConnectorEffect(event, context, data) {

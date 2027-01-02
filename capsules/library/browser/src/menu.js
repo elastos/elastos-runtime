@@ -1,6 +1,12 @@
 export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) {
+  const SUBMENU_FLYOUT_WIDTH = 226;
+  const MENU_VIEWPORT_MARGIN = 8;
   // Item URIs the rendered menu acts on; its actions never run once any is hidden (#441).
   let targetUris = [];
+
+  function isInlineSubmenuMode() {
+    return contextMenu.dataset.submenuSide === "inline";
+  }
 
   function menuAction(label, action, options = {}) {
     const children = Array.isArray(options.children)
@@ -35,9 +41,67 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
     return normalized;
   }
 
+  function positionFlyoutSubmenu(wrapper, submenu) {
+    if (!submenu || isInlineSubmenuMode()) {
+      if (submenu) submenu.style.top = "";
+      return;
+    }
+    submenu.style.top = "";
+    const subRect = submenu.getBoundingClientRect();
+    const maxBottom = window.innerHeight - MENU_VIEWPORT_MARGIN;
+    if (subRect.bottom > maxBottom) {
+      const shiftUp = subRect.bottom - maxBottom;
+      const wrapperTop = wrapper.getBoundingClientRect().top;
+      const clampedOffset = Math.max(MENU_VIEWPORT_MARGIN - wrapperTop, -5 - shiftUp);
+      submenu.style.top = `${Math.round(clampedOffset)}px`;
+    }
+  }
+
+  function clampMenuVertically(submenuToReveal = null) {
+    if (contextMenu.classList.contains("hidden")) return;
+    const rect = contextMenu.getBoundingClientRect();
+    const currentTop = Number.parseFloat(contextMenu.style.top) || rect.top || MENU_VIEWPORT_MARGIN;
+    const maxTop = Math.max(MENU_VIEWPORT_MARGIN, window.innerHeight - rect.height - MENU_VIEWPORT_MARGIN);
+    const nextTop = Math.max(MENU_VIEWPORT_MARGIN, Math.min(currentTop, maxTop));
+    contextMenu.style.top = `${nextTop}px`;
+    if (submenuToReveal && typeof submenuToReveal.scrollIntoView === "function") {
+      submenuToReveal.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function positionMenu(x, y) {
+    const rect = contextMenu.getBoundingClientRect();
+    const margin = MENU_VIEWPORT_MARGIN;
+    const left = Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin));
+    const top = Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin));
+    contextMenu.style.left = left + "px";
+    contextMenu.style.top = top + "px";
+    const isPhone = document.documentElement?.dataset?.elFormFactor === "phone";
+    const fitsRight = left + rect.width + SUBMENU_FLYOUT_WIDTH <= window.innerWidth - margin;
+    const fitsLeft = left - SUBMENU_FLYOUT_WIDTH >= margin;
+    contextMenu.dataset.submenuSide = isPhone || (!fitsRight && !fitsLeft)
+      ? "inline"
+      : fitsRight
+        ? "right"
+        : "left";
+  }
+
+  // A rotated phone or resized Home window can leave a fixed menu off-screen.
+  // Keep the same controls, selection and keyboard focus as the window changes.
+  function refitMenu() {
+    const { left, top } = contextMenu.getBoundingClientRect();
+    positionMenu(left, top);
+    const entry = contextMenu.querySelector(".menu-entry[data-open='true']");
+    if (!entry) return;
+    const submenu = entry.querySelector(":scope > .menu-submenu");
+    if (isInlineSubmenuMode()) clampMenuVertically(submenu);
+    else positionFlyoutSubmenu(entry, submenu);
+  }
+
   function renderMenu(actions, x, y, targets = []) {
     const startedAt = performance.now();
     contextMenu.innerHTML = "";
+    contextMenu.scrollTop = 0;
     targetUris = targets;
     const menuActions = normalizedMenuActions(actions);
     if (!menuActions.length) {
@@ -47,19 +111,33 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
     renderMenuEntries(contextMenu, menuActions);
     contextMenu.style.visibility = "hidden";
     contextMenu.classList.remove("hidden");
-    const rect = contextMenu.getBoundingClientRect();
-    const margin = 8;
-    const left = Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin));
-    const top = Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin));
-    contextMenu.style.left = left + "px";
-    contextMenu.style.top = top + "px";
-    contextMenu.dataset.submenuSide = left + rect.width + 226 > window.innerWidth ? "left" : "right";
+    positionMenu(x, y);
+    window.addEventListener("resize", refitMenu);
     contextMenu.style.visibility = "";
     perf.menuRenderCount += 1;
     perf.lastMenuRender = {
       durationMs: performance.now() - startedAt,
       actionCount: countMenuActions(menuActions),
     };
+  }
+
+  function setSubmenuOpen(wrapper, button, submenu, open) {
+    if (open) {
+      closeSiblingSubmenus(wrapper);
+    }
+    wrapper.dataset.open = open ? "true" : "false";
+    button.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      if (isInlineSubmenuMode()) {
+        clampMenuVertically(submenu);
+      } else {
+        positionFlyoutSubmenu(wrapper, submenu);
+      }
+    } else if (isInlineSubmenuMode()) {
+      clampMenuVertically();
+    } else if (submenu) {
+      submenu.style.top = "";
+    }
   }
 
   function renderMenuEntries(container, actions) {
@@ -89,26 +167,33 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
         markNode.textContent = "\u2713";
         button.appendChild(markNode);
       }
+      let submenu = null;
       if (children.length) {
+        button.setAttribute("aria-haspopup", "menu");
+        button.setAttribute("aria-expanded", "false");
         const arrowNode = document.createElement("span");
         arrowNode.className = "menu-item-mark menu-item-arrow";
         arrowNode.textContent = "\u203a";
         button.appendChild(arrowNode);
-        const openSubmenu = () => {
-          closeSiblingSubmenus(wrapper);
-          wrapper.dataset.open = "true";
+        const openFlyout = () => {
+          if (isInlineSubmenuMode()) return;
+          setSubmenuOpen(wrapper, button, submenu, true);
         };
-        button.addEventListener("pointerenter", openSubmenu);
-        button.addEventListener("mouseenter", openSubmenu);
-        button.addEventListener("focus", openSubmenu);
+        button.addEventListener("pointerenter", openFlyout);
+        button.addEventListener("mouseenter", openFlyout);
+        button.addEventListener("focus", openFlyout);
       }
       const runnable = typeof action === "function";
       button.disabled = !!disabled || (!children.length && !runnable);
       button.addEventListener("click", (event) => {
         event.stopPropagation();
         if (children.length) {
-          closeSiblingSubmenus(wrapper);
-          wrapper.dataset.open = "true";
+          if (isInlineSubmenuMode()) {
+            const nextOpen = wrapper.dataset.open !== "true";
+            setSubmenuOpen(wrapper, button, submenu, nextOpen);
+          } else {
+            setSubmenuOpen(wrapper, button, submenu, true);
+          }
           return;
         }
         if (button.disabled || !runnable) return;
@@ -119,17 +204,17 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
       });
       wrapper.appendChild(button);
       if (children.length) {
-        const submenu = document.createElement("div");
+        submenu = document.createElement("div");
         submenu.className = "menu-submenu";
         renderMenuEntries(submenu, children);
         wrapper.appendChild(submenu);
         wrapper.addEventListener("mouseenter", () => {
-          closeSiblingSubmenus(wrapper);
-          wrapper.dataset.open = "true";
+          if (isInlineSubmenuMode()) return;
+          setSubmenuOpen(wrapper, button, submenu, true);
         });
         wrapper.addEventListener("focusin", () => {
-          closeSiblingSubmenus(wrapper);
-          wrapper.dataset.open = "true";
+          if (isInlineSubmenuMode()) return;
+          setSubmenuOpen(wrapper, button, submenu, true);
         });
       }
       container.appendChild(wrapper);
@@ -138,7 +223,12 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
 
   function closeSiblingSubmenus(wrapper) {
     for (const entry of wrapper.parentElement?.querySelectorAll(":scope > .menu-entry[data-open='true']") || []) {
-      if (entry !== wrapper) entry.dataset.open = "false";
+      if (entry === wrapper) continue;
+      entry.dataset.open = "false";
+      const trigger = entry.querySelector(":scope > .menu-item[aria-expanded]");
+      if (trigger) trigger.setAttribute("aria-expanded", "false");
+      const sub = entry.querySelector(":scope > .menu-submenu");
+      if (sub) sub.style.top = "";
     }
   }
 
@@ -150,8 +240,13 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
   }
 
   function hideMenu() {
+    window.removeEventListener("resize", refitMenu);
     for (const entry of contextMenu.querySelectorAll(".menu-entry[data-open='true']")) {
       entry.dataset.open = "false";
+      const trigger = entry.querySelector(":scope > .menu-item[aria-expanded]");
+      if (trigger) trigger.setAttribute("aria-expanded", "false");
+      const sub = entry.querySelector(":scope > .menu-submenu");
+      if (sub) sub.style.top = "";
     }
     contextMenu.classList.add("hidden");
   }

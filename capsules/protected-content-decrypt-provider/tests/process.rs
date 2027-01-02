@@ -182,6 +182,13 @@ fn process_accepts_init_status_and_shutdown_without_stderr() {
     let status_after = process.request_json(json!({"op": "status"}));
     assert_eq!(status_after["status"], "ok");
     assert_eq!(status_after["data"]["configured"], true);
+    assert_eq!(status_after["data"]["isolation_tier"], "native_sandboxed");
+    assert_eq!(status_after["data"]["attestation_supported"], false);
+    assert!(status_after["data"]["supported_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op == "open_local_pool_viewer_session"));
 
     process.shutdown_and_assert_clean();
 }

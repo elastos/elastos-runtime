@@ -323,7 +323,7 @@ fs.writeFileSync(output + '/signing-input.json', JSON.stringify({ source: { comm
 // 180.49s, integrate-b-mac-behaviour-repeat.log 183.53s, rc1-followup-behaviour.log
 // 143.15s. Allow 600s headroom when sharded or running alongside parallel lanes.
 // Each command keeps its 60s deadline and run-node-tests enforces a 20m upper limit.
-describe('release publication', { concurrency: 6, timeout: 600_000 }, () => {
+describe('release publication', { concurrency: 3, timeout: 600_000 }, () => {
 for (const selected of [[], ['aarch64-darwin', 'x86_64-linux'], ['aarch64-darwin']]) {
   test(`prepare passes each platform once: ${selected.join(',') || 'all'}`, async t => {
     const f = fixture(t);

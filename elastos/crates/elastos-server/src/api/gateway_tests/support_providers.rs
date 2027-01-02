@@ -485,7 +485,7 @@ fn mock_managed_evm_signing_key(index: usize) -> Result<EvmSigningKey, ProviderE
 
 fn mock_managed_evm_address(index: usize) -> Result<String, ProviderError> {
     let key = mock_managed_evm_signing_key(index)?;
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let digest = Keccak256::digest(&point.as_bytes()[1..]);
     Ok(format!("0x{}", hex::encode(&digest[12..])))
 }
@@ -533,9 +533,7 @@ fn mock_sign_eip155_transaction(payload: &Value) -> Result<String, ProviderError
     let from = required_test_str(payload, "from")?;
     let signing_key = mock_managed_evm_key_for_address(from)?;
     let signing_hash = Keccak256::digest(signing_payload);
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&signing_hash)
-        .map_err(|err| ProviderError::Provider(err.to_string()))?;
+    let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
     let signature = signature.to_bytes();
     let v = chain_id
         .checked_mul(2)
@@ -593,6 +591,21 @@ fn mock_chain_uncertain_broadcasts() -> &'static std::sync::Mutex<HashSet<String
     static TRANSACTIONS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
         std::sync::OnceLock::new();
     TRANSACTIONS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mock_chain_reverted_receipt_hashes() -> &'static std::sync::Mutex<HashSet<String>> {
+    static HASHES: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    HASHES.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_mock_chain_receipt_reverted(transaction_hash: &str, reverted: bool) {
+    let mut hashes = mock_chain_reverted_receipt_hashes().lock().unwrap();
+    if reverted {
+        hashes.insert(transaction_hash.to_ascii_lowercase());
+    } else {
+        hashes.remove(&transaction_hash.to_ascii_lowercase());
+    }
 }
 
 fn mock_chain_hidden_transaction_hashes() -> &'static std::sync::Mutex<HashSet<String>> {
@@ -1395,6 +1408,10 @@ impl Provider for MockChainProvider {
                         }
                     }));
                 }
+                let reverted = mock_chain_reverted_receipt_hashes()
+                    .lock()
+                    .unwrap()
+                    .contains(&hash.to_ascii_lowercase());
                 Ok(json!({
                     "status": "ok",
                     "data": {
@@ -1405,7 +1422,7 @@ impl Provider for MockChainProvider {
                         "hash": hash,
                         "receipt": {
                             "transactionHash": hash,
-                            "status": "0x1",
+                            "status": if reverted { "0x0" } else { "0x1" },
                             "blockNumber": "0x2a",
                             "logs": []
                         }
@@ -6475,6 +6492,18 @@ impl MockWalletProvider {
                         }
                     }));
                 }
+                let reason = required_test_str(request, "reason")?;
+                let trimmed_reason = reason.trim();
+                if trimmed_reason.is_empty()
+                    || trimmed_reason.len() > 160
+                    || trimmed_reason.chars().any(char::is_control)
+                {
+                    return Ok(json!({
+                        "status": "error",
+                        "code": "invalid_request",
+                        "message": "reason must be 1-160 characters and contain no control characters"
+                    }));
+                }
                 let approval = json!({
                     "schema": "elastos.wallet.approval_request/v1",
                     "request_id": request_id,
@@ -6486,7 +6515,7 @@ impl MockWalletProvider {
                     "capsule_id": required_test_str(request, "capsule_id")?,
                     "requested_by_actor": required_test_str(request, "capsule_id")?,
                     "resource": required_test_str(request, "resource")?,
-                    "reason": required_test_str(request, "reason")?,
+                    "reason": reason,
                     "account_id": account_id,
                     "chain_namespace": chain_namespace,
                     "address": account.get("address").cloned().unwrap_or(json!("0x0")),
@@ -6553,8 +6582,7 @@ impl MockWalletProvider {
                         &rights_request
                             .signing_hash()
                             .map_err(|err| ProviderError::Provider(format!("{err:?}")))?,
-                    )
-                    .map_err(|err| ProviderError::Provider(err.to_string()))?;
+                    );
                 let mut signature_bytes = signature.to_bytes().to_vec();
                 signature_bytes.push(recovery_id.to_byte());
                 let signed = elastos_protected_content_contracts::WalletSignedRightsRequestV1::new(

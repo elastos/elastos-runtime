@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 ENTITLEMENTS="${SCRIPT_DIR}/entitlements.plist"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -12,6 +13,10 @@ fi
 if [[ $# -eq 0 ]]; then
   echo "usage: $0 /path/to/browser-vz-engine-supervisor [...]" >&2
   exit 2
+fi
+
+if [[ -n "${ELASTOS_MACOS_SIGN_IDENTITY:-}" || "${ELASTOS_MACOS_SIGN_REQUIRED:-0}" == "1" ]]; then
+  exec "${ROOT}/scripts/macos-codesign.sh" --entitlements "$ENTITLEMENTS" "$@"
 fi
 
 for binary in "$@"; do

@@ -23,9 +23,8 @@ fn input() -> WalletProofInput {
 
 fn sign_with(key: u8, message: &str) -> Vec<u8> {
     let key = SigningKey::from_bytes((&[key; 32]).into()).unwrap();
-    let (signature, recovery) = key
-        .sign_prehash_recoverable(&ethereum_signed_message_hash(message.as_bytes()))
-        .unwrap();
+    let (signature, recovery) =
+        key.sign_prehash_recoverable(&ethereum_signed_message_hash(message.as_bytes()));
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery.to_byte());
     bytes
@@ -416,7 +415,7 @@ fn malleable_high_s_signature_is_refused() {
     let mut sig = sign_with(7, c.message());
     let parsed = Signature::try_from(&sig[..64]).unwrap();
     let high_s = Signature::from_scalars(parsed.r().to_bytes(), (-parsed.s()).to_bytes()).unwrap();
-    assert!(high_s.normalize_s().is_some());
+    assert!(high_s.normalize_s() != high_s);
     sig[..64].copy_from_slice(&high_s.to_bytes());
     sig[64] ^= 1;
     assert!(matches!(

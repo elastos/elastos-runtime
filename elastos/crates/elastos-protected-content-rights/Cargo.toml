@@ -17,6 +17,6 @@ thiserror = "1.0"
 [dev-dependencies]
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 elastos-auth = { path = "../elastos-auth" }
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
 sha3 = "0.10"
 x-wing = { version = "=0.1.0", features = ["hazmat", "zeroize"] }

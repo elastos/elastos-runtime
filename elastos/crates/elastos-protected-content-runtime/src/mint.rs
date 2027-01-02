@@ -13,12 +13,12 @@ use elastos_protected_content_contracts::{
     validate_custody_epoch_against_pool_at, CanonicalContract, ContentAccessIdV1, ContractError,
     CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIssuerKeyV1,
     CustodyNodeProvisioningRecordV1, Digest32, NodeCustodyPublicKeyV1, NodePublicKey,
-    PoolMintShareStatementV2, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
-    RuntimeCustodyProvisioningStatementV1, RuntimeOperationIssuerKeyV1,
-    SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1, SignedCustodyPoolV1,
-    SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV2,
-    SignedRuntimeCustodyProvisioningV1, MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS,
-    PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
+    PoolMintShareStatementV2, PoolMintShareStatementV3, ProtectionExecutionPolicyV1,
+    RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
+    RuntimeOperationIssuerKeyV1, SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1,
+    SignedCustodyPoolV1, SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1,
+    SignedPoolMintShareV2, SignedPoolMintShareV3, SignedRuntimeCustodyProvisioningV1,
+    MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS, PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
     CustodyProviderRequestV1, PoolCustodyRequestV1, RemoteShareProvisionRequestV1,
@@ -333,13 +333,13 @@ pub struct RuntimeMintCoordinator<'a> {
 #[derive(Debug, Clone)]
 pub struct RuntimeMintHandoffPair {
     mint_id: Digest32,
-    tickets: [elastos_protected_content_contracts::SignedPoolMintHandoffV1; 2],
+    tickets: [elastos_protected_content_contracts::SignedPoolMintHandoffAnyV1; 2],
 }
 impl RuntimeMintHandoffPair {
     pub const fn mint_id(&self) -> Digest32 {
         self.mint_id
     }
-    pub fn tickets(&self) -> &[elastos_protected_content_contracts::SignedPoolMintHandoffV1; 2] {
+    pub fn tickets(&self) -> &[elastos_protected_content_contracts::SignedPoolMintHandoffAnyV1; 2] {
         &self.tickets
     }
 }
@@ -373,8 +373,9 @@ impl RuntimeMintPoolProvisioning {
 }
 
 /// This Runtime's signed share statement for one item of the descriptor's
-/// pool (Plan B POOL-MINT). It has no clock, so signing it again gives the
-/// same bytes (Ed25519 is deterministic).
+/// pool (Plan B POOL-MINT), defaulting new mints to `LocalProviderV1` (#776).
+/// It has no clock, so signing it again gives the same bytes (Ed25519 is
+/// deterministic).
 pub fn sign_pool_mint_share(
     descriptor: &SignedPoolDescriptorAnyV1,
     key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
@@ -384,20 +385,62 @@ pub fn sign_pool_mint_share(
     issuer: RuntimeOperationIssuerKeyV1,
     sign_statement: &(dyn Fn(&[u8]) -> [u8; 64] + Send + Sync),
 ) -> Result<SignedPoolMintShareAnyV1, RuntimeMintCoordinatorError> {
-    let statement = PoolMintShareStatementV2::new(
+    sign_pool_mint_share_with_policy(
+        descriptor,
+        key_envelope,
+        content_access_id,
+        origin_chain_id,
+        rights_contract,
+        ProtectionExecutionPolicyV1::LocalProviderV1,
+        issuer,
+        sign_statement,
+    )
+}
+
+/// Signs a V3 pool mint share for `LocalProviderV1`, or a V2 pool mint share
+/// (accepted by both RC4 and RC5 custody nodes) for `PoolServedV2`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_pool_mint_share_with_policy(
+    descriptor: &SignedPoolDescriptorAnyV1,
+    key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
+    content_access_id: ContentAccessIdV1,
+    origin_chain_id: u64,
+    rights_contract: [u8; 20],
+    execution_policy: ProtectionExecutionPolicyV1,
+    issuer: RuntimeOperationIssuerKeyV1,
+    sign_statement: &(dyn Fn(&[u8]) -> [u8; 64] + Send + Sync),
+) -> Result<SignedPoolMintShareAnyV1, RuntimeMintCoordinatorError> {
+    if execution_policy == ProtectionExecutionPolicyV1::PoolServedV2 {
+        let statement = PoolMintShareStatementV2::new(
+            *descriptor.pool(),
+            issuer,
+            key_envelope.clone(),
+            content_access_id,
+            origin_chain_id,
+            rights_contract,
+        )?;
+        let signature = sign_statement(
+            &statement
+                .canonical_bytes()
+                .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?,
+        );
+        return Ok(SignedPoolMintShareV2::new(statement, signature.to_vec())?.into());
+    }
+    let statement = PoolMintShareStatementV3::new(
         *descriptor.pool(),
         issuer,
         key_envelope.clone(),
         content_access_id,
         origin_chain_id,
         rights_contract,
+        execution_policy,
     )?;
     let signature = sign_statement(
         &statement
             .canonical_bytes()
             .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?,
     );
-    Ok(SignedPoolMintShareV2::new(statement, signature.to_vec())?.into())
+    Ok(SignedPoolMintShareV3::new(statement, signature.to_vec())?.into())
 }
 
 impl fmt::Debug for RuntimeMintCoordinator<'_> {
@@ -541,7 +584,10 @@ impl<'a> RuntimeMintCoordinator<'a> {
             .pool
             .as_ref()
             .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?;
-        if !matches!(pool.share, SignedPoolMintShareAnyV1::V2(_)) {
+        if !matches!(
+            pool.share,
+            SignedPoolMintShareAnyV1::V2(_) | SignedPoolMintShareAnyV1::V3(_)
+        ) {
             return Err(RuntimeMintCoordinatorError::OperationAuthority);
         }
         // Validate launch authority before a fresh provider effect.
@@ -723,8 +769,8 @@ impl<'a> RuntimeMintCoordinator<'a> {
         policy_expires_at: u64,
     ) -> Result<RuntimeMintHandoffPair, RuntimeMintCoordinatorError> {
         use elastos_protected_content_contracts::{
-            PoolMintHandoffStatementV1, SignedPoolMintHandoffV1,
-            MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
+            PoolMintHandoffStatementV1, PoolMintHandoffStatementV2, SignedPoolMintHandoffAnyV1,
+            SignedPoolMintHandoffV1, SignedPoolMintHandoffV2, MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
         };
         self.require_selected_match_draft(draft)?;
         validate_pq_hybrid_envelope(draft, envelope)?;
@@ -732,9 +778,12 @@ impl<'a> RuntimeMintCoordinator<'a> {
             .pool
             .as_ref()
             .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?;
-        let SignedPoolMintShareAnyV1::V2(mint_share) = &pool.share else {
+        if !matches!(
+            &pool.share,
+            SignedPoolMintShareAnyV1::V2(_) | SignedPoolMintShareAnyV1::V3(_)
+        ) {
             return Err(RuntimeMintCoordinatorError::OperationAuthority);
-        };
+        }
         if pool.share.pool() != pool.descriptor.pool()
             || pool.share.minter_runtime_issuer() != self.expected_runtime_issuer
         {
@@ -813,16 +862,35 @@ impl<'a> RuntimeMintCoordinator<'a> {
             .min(descriptor.expires_at());
         let mut tickets = Vec::with_capacity(2);
         for holder in holders {
-            let statement = PoolMintHandoffStatementV1::new(
-                mint_share.clone(),
-                record.clone(),
-                original_provisioning.clone(),
-                holder,
-                now,
-                expires_at,
-            )?;
-            let signature = (self.sign_statement)(&statement.canonical_bytes()?);
-            let ticket = SignedPoolMintHandoffV1::new(statement, signature.to_vec())?;
+            let ticket: SignedPoolMintHandoffAnyV1 = match &pool.share {
+                SignedPoolMintShareAnyV1::V2(mint_share) => {
+                    let statement = PoolMintHandoffStatementV1::new(
+                        mint_share.clone(),
+                        record.clone(),
+                        original_provisioning.clone(),
+                        holder,
+                        now,
+                        expires_at,
+                    )?;
+                    let signature = (self.sign_statement)(&statement.canonical_bytes()?);
+                    SignedPoolMintHandoffV1::new(statement, signature.to_vec())?.into()
+                }
+                SignedPoolMintShareAnyV1::V3(_) => {
+                    let statement = PoolMintHandoffStatementV2::new(
+                        pool.share.clone(),
+                        record.clone(),
+                        original_provisioning.clone(),
+                        holder,
+                        now,
+                        expires_at,
+                    )?;
+                    let signature = (self.sign_statement)(&statement.canonical_bytes()?);
+                    SignedPoolMintHandoffV2::new(statement, signature.to_vec())?.into()
+                }
+                SignedPoolMintShareAnyV1::V1(_) => {
+                    return Err(RuntimeMintCoordinatorError::OperationAuthority);
+                }
+            };
             ticket
                 .verify_at(now)
                 .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
@@ -2064,10 +2132,10 @@ mod tests {
                 &mint_share.canonical_bytes().unwrap(),
             )
             .unwrap();
-            let elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(mint_share) =
+            let elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V3(mint_share) =
                 decoded
             else {
-                panic!("new pool mint share was not V2");
+                panic!("new pool mint share was not V3");
             };
             let signed = mint_share.verify_signature().unwrap();
             assert_eq!(signed.minter_runtime_issuer(), runtime_issuer());
@@ -2075,6 +2143,10 @@ mod tests {
             assert_eq!(signed.key_envelope(), draft.key_envelope());
             assert_eq!(signed.origin_chain_id(), 8453);
             assert_eq!(signed.rights_contract(), &[0x11; 20]);
+            assert_eq!(
+                signed.execution_policy(),
+                elastos_protected_content_contracts::ProtectionExecutionPolicyV1::LocalProviderV1
+            );
         }
         let loaded = RuntimeMintJournal::new(&journal_root)
             .load(draft.mint_id())
@@ -2825,5 +2897,48 @@ mod tests {
     mod audit_j1_mint_retry;
     mod handoff_pair_tests {
         include!("mint/tests/handoff_pair.rs");
+    }
+
+    #[test]
+    fn sign_pool_mint_share_with_policy_emits_v2_for_pool_served_and_v3_for_local() {
+        let env = envelope();
+        let draft = draft_for(&env);
+        let pool = pool_provisioning(&draft);
+        let issuer = runtime_issuer();
+        let access = draft.content_access_id();
+        let contract = [0x44; 20];
+        let v2 = sign_pool_mint_share_with_policy(
+            pool.descriptor(),
+            draft.key_envelope(),
+            access,
+            8453,
+            contract,
+            ProtectionExecutionPolicyV1::PoolServedV2,
+            issuer,
+            &|_| [0x55; 64],
+        )
+        .unwrap();
+        assert!(matches!(v2, SignedPoolMintShareAnyV1::V2(_)));
+        assert_eq!(
+            v2.execution_policy(),
+            ProtectionExecutionPolicyV1::PoolServedV2
+        );
+
+        let v3 = sign_pool_mint_share_with_policy(
+            pool.descriptor(),
+            draft.key_envelope(),
+            access,
+            8453,
+            contract,
+            ProtectionExecutionPolicyV1::LocalProviderV1,
+            issuer,
+            &|_| [0x55; 64],
+        )
+        .unwrap();
+        assert!(matches!(v3, SignedPoolMintShareAnyV1::V3(_)));
+        assert_eq!(
+            v3.execution_policy(),
+            ProtectionExecutionPolicyV1::LocalProviderV1
+        );
     }
 }

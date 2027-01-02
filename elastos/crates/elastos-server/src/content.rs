@@ -27,6 +27,7 @@ const AVAILABILITY_RECEIPT_SCHEMA: &str = "elastos.content.availability.receipt/
 const AVAILABILITY_RECEIPT_DOMAIN: &str = "elastos.content.availability.receipt.v1";
 const AVAILABILITY_DASHBOARD_SCHEMA: &str = "elastos.content.availability.dashboard/v1";
 mod admission_receipt;
+mod local_retain;
 pub(crate) use admission_receipt::MINT_HANDOFF_PROTOCOL;
 const CONTENT_ADMISSION_DOMAIN: &str = "elastos.content.admission.v1";
 /// The policies a publisher sends when it asks one admitted peer to hold one
@@ -3021,33 +3022,15 @@ pub(crate) async fn retain_local_via_provider(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> Result<(), ProviderError> {
-    if !is_valid_cid(cid) {
-        return Err(ProviderError::Provider(
-            "local content retention requires a valid CID".into(),
-        ));
-    }
-    let response = registry
-        .invoke_provider(ProviderInvocation {
-            source: "content-provider".to_string(),
-            target: "ipfs".to_string(),
-            op: "pin".to_string(),
-            request: json!({"op":"pin", "cid":cid}),
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Local,
-        })
-        .await?;
-    if response.get("status").and_then(Value::as_str) != Some("ok") {
-        return Err(ProviderError::Provider(format!(
-            "local content pin was not confirmed: {}",
-            response
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("invalid_response")
-        )));
-    }
-    Ok(())
+    local_retain::retain_local_via_provider(registry, cid).await
+}
+
+pub(crate) async fn retain_local_via_provider_in_data_dir(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> Result<(), ProviderError> {
+    local_retain::retain_local_via_provider_in(Some(data_dir), registry, cid).await
 }
 
 /// Read from this node's IPFS repo only, refused once the file passes
@@ -3893,8 +3876,23 @@ impl ContentProvider {
             .get("data")
             .and_then(|data| data.get("availability"))
             .cloned();
+        let payload = provider_response_payload(&response, "availability provider", transfer)?;
+        let fetched_bytes = match &payload {
+            ContentFetchPayload::Bytes(encoded) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or_else(|_| (encoded.len() as u64 * 3) / 4),
+            ContentFetchPayload::Stream(stream) => stream
+                .get("size_bytes")
+                .or_else(|| stream.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        crate::protected_content_runtime::playback_telemetry::record_content_remote_availability_fetch(
+            fetched_bytes,
+        );
         Ok(Some(ContentFetchResult {
-            payload: provider_response_payload(&response, "availability provider", transfer)?,
+            payload,
             availability,
             transfer: provider_transfer_value(&response),
         }))

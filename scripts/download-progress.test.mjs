@@ -117,7 +117,7 @@ test("changed capsule entry points retain download progress and current cache ve
   const { readFile } = await import("node:fs/promises");
   for (const [name, entry, version, progressModule] of [
     ["system", "system.js", "wallet-signin-2", "transfer-progress.js"],
-    ["library", "src/app.js", "download-progress-20261112", "model.js"],
+    ["library", "src/app.js", "library-20261229b", "model.js"],
     ["archive-manager", "archive-manager.js", "download-progress-20261112", "byte-format.js"],
     ["browser", "browser.js", "download-progress-20261112", "browser-status.js"],
   ]) {

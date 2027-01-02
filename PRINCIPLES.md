@@ -105,14 +105,17 @@ The repo should not hide competing behaviors behind undocumented fallbacks.
 
 - one runtime expectation per command
 - one canonical install/update/publication path
+- Runtime owns authoritative state; callers derive identities and outcomes from canonical Runtime records rather than parallel representations
 - explicit model-provider selection and fallback policy for inference
 - explicit failure when the intended path is not ready
+- any fallback that changes authority, privacy, execution model, or ownership requires explicit review before landing (and explicit user consent for privacy or network boundaries)
+- every compatibility exception must document its justification, exact scope, and concrete retirement condition
 
 ## 11. Fail closed, then explain
 
 The system should prefer explicit failure over quiet degradation.
 
-- no silent downgrade to weaker trust paths
+- no silent downgrade to weaker trust paths or older execution architectures
 - no pretending a feature is supported when it is only half-implemented
 - error messages should explain what is missing and what the correct path is
 
@@ -122,7 +125,7 @@ Documentation, code, tests, and operator workflows must describe the same
 contract.
 
 - docs should describe actual behavior
-- tests should enforce the intended boundary
+- tests should enforce the intended boundary through behavioral assertions rather than brittle source-text regexes wherever practical
 - operator workflows should not depend on hidden exceptions
 - drift should be treated as a bug
 

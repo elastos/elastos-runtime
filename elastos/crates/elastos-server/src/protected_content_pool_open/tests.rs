@@ -51,7 +51,6 @@ const RUNTIME_SOURCE: &str = concat!(
     include_str!("../protected_content_runtime/viewer_lifecycle.rs"),
 );
 const SERVER_INFRA_SOURCE: &str = include_str!("../server_infra.rs");
-const LIBRARY_SOURCE: &str = include_str!("../library.rs");
 /// The chain the fixture policy names.
 const POLICY_CHAIN: u64 = 11155111;
 
@@ -443,9 +442,8 @@ impl<'a> FakePorts<'a> {
 }
 
 fn wallet_sign(request: &RightsRequestV2) -> WalletSignedRightsRequestV2 {
-    let (signature, recovery_id) = wallet_signing_key(WALLET_SEED)
-        .sign_prehash_recoverable(&request.signing_hash().unwrap())
-        .unwrap();
+    let (signature, recovery_id) =
+        wallet_signing_key(WALLET_SEED).sign_prehash_recoverable(&request.signing_hash().unwrap());
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(recovery_id.to_byte());
     WalletSignedRightsRequestV2::new(request.clone(), bytes).unwrap()
@@ -705,7 +703,7 @@ fn pool_route_when_the_pool_resolves() {
         .find("home_pool_resolver(data_dir, registry.clone())")
         .expect("the resolve");
     let pool_branch = open
-        .find("open_runtime_custody_pool_viewer(RuntimeCustodyPoolOpenInput")
+        .find("open_runtime_custody_pool_viewer(")
         .expect("the pool branch");
     let composition = open
         .find("load_runtime_custody_composition(data_dir, registry.clone())")
@@ -840,7 +838,7 @@ async fn every_server_refusing_prepare_answers_no_eligible_server_without_local_
     // pcr returns the pool branch's answer as it is: no local fallback.
     let open = fn_body(RUNTIME_SOURCE, "open_runtime_custody_viewer");
     let pool_branch = open
-        .find("return open_runtime_custody_pool_viewer(")
+        .find("return Box::pin(open_runtime_custody_pool_viewer(")
         .expect("the pool branch returns");
     assert!(open[pool_branch..].contains(".await;"));
 }
@@ -1400,7 +1398,9 @@ async fn open_sends_the_delivery_key_the_wallet_signed() {
         // F3: the key whose identity the Wallet signed.
         assert_eq!(
             open.delivery_public_key.identity(),
-            authenticated.delivery_key()
+            authenticated
+                .delivery_key()
+                .expect("v2 pool open carries delivery key")
         );
         // Only this server's contributions, under a receipt over the
         // operation hash (L1) that this Runtime signed.
@@ -2300,7 +2300,10 @@ async fn rights_expiry_answers_renewal_required_once_and_the_open_prompts_once()
     // pcr maps the end to the typed code the Player and Reader read.
     let read = fn_body(RUNTIME_SOURCE, "read_runtime_custody_pool_part");
     assert!(read.contains("RuntimeCustodyPoolSessionRenewalRequired::error()"));
-    assert!(LIBRARY_SOURCE.contains("RuntimeCustodyPoolSessionRenewalRequired::is(error)"));
+    let renewal = crate::library::provider_error_from_for_test(
+        &crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::error(),
+    );
+    assert_eq!(renewal["code"], POOL_SESSION_RENEWAL_REQUIRED);
     assert_eq!(
         POOL_SESSION_RENEWAL_REQUIRED,
         "pool_session_renewal_required"

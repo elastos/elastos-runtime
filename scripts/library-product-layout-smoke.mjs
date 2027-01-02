@@ -150,7 +150,9 @@ function contentType(filePath) {
 }
 
 function createAppServer() {
-  return createServer(async (req, res) => {
+  const folderObjects = [...objects];
+  const mkdirCalls = [];
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (url.pathname === "/api/provider/object/events/stream") {
       res.writeHead(200, {
@@ -173,10 +175,15 @@ function createAppServer() {
         let data = {};
         if (op === "roots") {
           data = { roots };
+        } else if (op === "mkdir") {
+          mkdirCalls.push(payload);
+          const created = object(`${payload.parent_uri || documentsUri}/${payload.name}`, payload.name, "directory");
+          folderObjects.push(created);
+          data = { object: created };
         } else if (op === "list") {
           data = {
             uri: payload.uri || documentsUri,
-            objects,
+            objects: folderObjects,
             object: {
               schema: "elastos.library.object/v1",
               uri: payload.uri || documentsUri,
@@ -232,6 +239,8 @@ function createAppServer() {
       res.end("Not found");
     }
   });
+  server.mkdirCalls = mkdirCalls;
+  return server;
 }
 
 async function assertNoHorizontalOverflow(page, label) {
@@ -534,6 +543,139 @@ async function run() {
       phoneSearch.width >= 240 && phoneSearch.fontSize === "16px",
       `Library phone: Search takes the navigation row at 16 px. Got ${JSON.stringify(phoneSearch)}`,
     );
+    await page.locator("#search-toggle-button").click();
+    await page.locator("#toolbar-search:not(.open)").waitFor();
+    await page.waitForTimeout(SEARCH_SETTLE_MS);
+
+    // #790: verify More -> New / Sort By / View submenus stay completely in bounds
+    // and readable on narrow/short phone viewports (320x568, 360x640, 390x844) and
+    // landscape (844x390), and exercise real phone actions + dismissal.
+    const menuViewports = [
+      { width: 320, height: 568, phone: true, label: "phone-320x568" },
+      { width: 360, height: 640, phone: true, label: "phone-360x640" },
+      { width: 390, height: 844, phone: true, label: "phone-390x844" },
+      { width: 844, height: 390, phone: false, label: "landscape-844x390" },
+    ];
+    for (const vp of menuViewports) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await setPhoneFormFactor(page, vp.phone);
+      await page.locator("#more-button").click();
+      await page.locator("#context-menu:not(.hidden)").waitFor();
+      for (const submenuLabel of ["New", "Sort By", "View"]) {
+        const entry = page.locator("#context-menu .menu-entry-has-children").filter({ hasText: submenuLabel }).first();
+        const trigger = entry.locator(":scope > .menu-item");
+        await trigger.scrollIntoViewIfNeeded();
+        await trigger.click();
+        const submenu = entry.locator(":scope > .menu-submenu");
+        await submenu.waitFor({ state: "visible" });
+        const check = await submenu.evaluate(async (node) => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const subRect = node.getBoundingClientRect();
+          const items = [];
+          for (const btn of node.querySelectorAll(".menu-item")) {
+            btn.scrollIntoView({ block: "nearest" });
+            const r = btn.getBoundingClientRect();
+            const label = btn.querySelector(".menu-item-label");
+            items.push({
+              text: label?.textContent?.trim() || "",
+              left: Math.round(r.left),
+              right: Math.round(r.right),
+              top: Math.round(r.top),
+              bottom: Math.round(r.bottom),
+              clippedX: label ? label.scrollWidth > label.clientWidth + 1 : false,
+            });
+          }
+          return {
+            vw,
+            vh,
+            side: document.getElementById("context-menu")?.dataset.submenuSide || "",
+            subLeft: Math.round(subRect.left),
+            subRight: Math.round(subRect.right),
+            items,
+          };
+        });
+        assert(
+          check.subLeft >= 0 && check.subRight <= check.vw,
+          `${vp.label} ${submenuLabel}: submenu horizontally out of bounds (${JSON.stringify(check)})`,
+        );
+        for (const item of check.items) {
+          assert(
+            item.left >= 0 && item.right <= check.vw && item.top >= 0 && item.bottom <= check.vh && !item.clippedX,
+            `${vp.label} ${submenuLabel}: item "${item.text}" clipped or unreachable (${JSON.stringify(item)} in ${check.vw}x${check.vh})`,
+          );
+        }
+        await assertNoHorizontalOverflow(page, `${vp.label} ${submenuLabel}`);
+        if (check.side === "inline") {
+          await trigger.scrollIntoViewIfNeeded();
+          await trigger.click();
+        }
+      }
+      await page.keyboard.press("Escape");
+      await page.locator("#context-menu.hidden").waitFor({ state: "attached" });
+    }
+
+    // Rotation must preserve the open menu and its currently expanded choices.
+    await setPhoneFormFactor(page, true);
+    await page.locator("#more-button").click();
+    const menu = page.locator("#context-menu");
+    await menu.locator('button[title="View"]').click();
+    const icons = menu.locator('.menu-submenu button[title="Icons"]');
+    await icons.waitFor({ state: "visible" });
+    for (const [width, height] of [[390, 844], [844, 390]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const bounds = await menu.boundingBox();
+      assert(bounds && bounds.x >= 0 && bounds.y >= 0
+        && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height,
+        `Open Library menu after rotating to ${width}x${height}: ${JSON.stringify(bounds)}`);
+      await icons.click({ trial: true, timeout: 3000 });
+    }
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+
+    // Exercise real phone actions on 390x844: create folder, sort, switch view, dismiss by outside tap and Escape.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setPhoneFormFactor(page, true);
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.locator("#context-menu .menu-entry-has-children").filter({ hasText: "New" }).first().locator(":scope > .menu-item").click();
+    await page.locator("#context-menu .menu-submenu .menu-item").filter({ hasText: "Folder" }).first().click();
+    const nameInput = page.locator("#content input").first();
+    await nameInput.waitFor({ state: "visible" });
+    await nameInput.fill("Phone Folder");
+    await nameInput.press("Enter");
+    await page.locator(".item").filter({ hasText: "Phone Folder" }).first().waitFor({ state: "visible" });
+    assert(server.mkdirCalls.some((call) => call.name === "Phone Folder"), "Phone More -> New -> Folder must call mkdir");
+
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.locator("#context-menu .menu-entry-has-children").filter({ hasText: "Sort By" }).first().locator(":scope > .menu-item").click();
+    await page.locator("#context-menu .menu-submenu .menu-item").filter({ hasText: "Size" }).first().click();
+    assert((await page.locator("#sort-select").inputValue()) === "size", "Phone More -> Sort By -> Size must update sort");
+
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.locator("#context-menu .menu-entry-has-children").filter({ hasText: "View" }).first().locator(":scope > .menu-item").click();
+    await page.locator("#context-menu .menu-submenu .menu-item").filter({ hasText: "Icons" }).first().click();
+    assert((await page.locator("#content").getAttribute("data-view")) === "grid", "Phone More -> View -> Icons must switch to grid");
+
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.locator("#context-menu .menu-entry-has-children").filter({ hasText: "View" }).first().locator(":scope > .menu-item").click();
+    await page.locator("#context-menu .menu-submenu .menu-item").filter({ hasText: "Details" }).first().click();
+    assert((await page.locator("#content").getAttribute("data-view")) === "list", "Phone More -> View -> Details must switch to list");
+
+    // Dismiss by tapping outside the menu, then by Escape.
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.mouse.click(20, 420);
+    await page.locator("#context-menu.hidden").waitFor({ state: "attached" });
+
+    await page.locator("#more-button").click();
+    await page.locator("#context-menu:not(.hidden)").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator("#context-menu.hidden").waitFor({ state: "attached" });
     await setPhoneFormFactor(page, false);
 
     console.log("PASS Library product layout smoke");

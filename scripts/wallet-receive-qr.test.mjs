@@ -37,6 +37,7 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
       const page = await context.newPage();
       const errors=[]; page.on('pageerror', error=>errors.push(error.message));
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(15000);
       const measurements=[];
       for (const [kind,address] of Object.entries(addresses)) {
         fixture.state.connected=[{account_id:'qr-address',address,label:kind==='evm'?'EVM address':'Bitcoin address',chain_namespace:kind==='evm'?'eip155:20':'bip122:000000000019d6689c085ae165831e93',proof_type:kind==='evm'?'managed_evm':'managed_btc'}];

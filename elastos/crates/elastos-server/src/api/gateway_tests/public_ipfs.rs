@@ -824,9 +824,10 @@ async fn public_paused_card_when_not_offered() {
         set_config_flags(&fixture.data_dir, &[(flag, false)]);
         let entry = card(&fixture).await.unwrap();
         assert_eq!(entry["kind"], "public_metadata_paused", "{entry}");
+        assert_eq!(entry["decision_status"], "paused");
         assert_eq!(
             entry["body"],
-            format!("Metadata sharing is paused on this Home ({reason}). Your consent is kept.")
+            format!("Listing sharing is paused on this Home ({reason}). Your consent is kept.")
         );
         assert_eq!(entry["action_ref"]["action_id"], STOP_ACTION);
         assert_eq!(entry["passkey_approval"], Value::Null);
@@ -857,11 +858,38 @@ async fn public_no_offer_after_stop_when_not_offered() {
 }
 
 #[tokio::test]
-async fn public_offer_after_stop_when_offered() {
+async fn buyer_home_without_creator_open_has_no_public_metadata_inbox_card() {
     let fixture = public_ipfs_fixture();
-    // No record yet: the quiet standing offer.
+    // Before Creator is ever opened, a buyer Home's Inbox stays free of Creator
+    // metadata-sharing prompts.
+    assert!(card(&fixture).await.is_none());
+
+    // Opening Creator as the Home admin requests the offer card in Inbox.
+    let (status, read) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["gate_open"], true);
+    let entry = card(&fixture)
+        .await
+        .expect("Creator open should surface offer");
+    assert_eq!(entry["kind"], "public_metadata_consent");
+    assert_eq!(entry["body"], CONSENT_WORDING);
+    assert_eq!(entry["read"], true);
+    assert_eq!(entry["passkey_approval"], true);
+    assert_eq!(entry["step_up_request"], enable_step_up_request());
+}
+
+#[tokio::test]
+async fn public_stop_stays_off_until_exact_reapproval() {
+    let fixture = public_ipfs_fixture();
+    // Opening Creator records that this Home uses Creator before the standing
+    // offer appears in Inbox.
+    let (status, _) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
+    assert_eq!(status, StatusCode::OK);
     let entry = card(&fixture).await.unwrap();
     assert_eq!(entry["kind"], "public_metadata_consent");
+    assert_eq!(entry["approval_section"], "pending");
+    assert_eq!(entry["decision_status"], "pending");
+    let offered = signature(&fixture).unwrap();
     assert_eq!(entry["body"], CONSENT_WORDING);
     assert_eq!(entry["severity"], "info");
     assert_eq!(entry["read"], true);
@@ -883,8 +911,58 @@ async fn public_offer_after_stop_when_offered() {
     assert_eq!(status, StatusCode::OK);
     wait_withdrawn(&fixture).await;
     let entry = card(&fixture).await.unwrap();
-    assert_eq!(entry["kind"], "public_metadata_consent");
+    assert_eq!(entry["kind"], "public_metadata_off");
+    assert_eq!(entry["approval_section"], "permission");
+    assert_eq!(entry["decision_status"], "off");
+    assert_eq!(entry["body"], CONSENT_WORDING);
+    assert_eq!(entry["severity"], "info");
     assert_eq!(entry["read"], true);
+    assert_eq!(entry["passkey_approval"], true);
+    assert_eq!(entry["step_up_request"], enable_step_up_request());
+    assert_eq!(entry["action_ref"]["action_id"], ENABLE_ACTION);
+    assert_ne!(signature(&fixture).unwrap(), offered);
+
+    // Creator refreshes its read-only status even after a completed Stop.
+    let (status, read) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["consent_enabled"], false);
+    assert_eq!(card(&fixture).await.unwrap(), entry);
+    let (_, after) = public_ipfs_call(&fixture.app, &fixture.inbox, "GET", SUMMARY, None).await;
+    assert_eq!(
+        after["notifications"]["pending_count"].as_u64().unwrap() + 1,
+        summary["notifications"]["pending_count"].as_u64().unwrap()
+    );
+
+    let shown = entry["step_up_request"].clone();
+    let (status, _) = enable_with(&fixture, &fixture.inbox, None, shown.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!consent_enabled(&fixture.data_dir).unwrap());
+    let token = enable_token(&fixture, ENABLE_OPERATION, &shown);
+    let (status, answer) = enable_with(&fixture, &fixture.inbox, Some(token), shown).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(consent_enabled(&fixture.data_dir).unwrap());
+    assert_eq!(
+        card(&fixture).await.unwrap()["kind"],
+        "public_metadata_sharing"
+    );
+}
+
+#[tokio::test]
+async fn public_old_wording_still_requires_fresh_consent() {
+    let fixture = public_ipfs_fixture();
+    enable_consent_directly(&fixture.data_dir).await;
+    let mut record = read_consent(&fixture.data_dir).unwrap().unwrap();
+    record.wording_version -= 1;
+    crate::protected_content_runtime::write_owner_only_bytes(
+        &consent_path(&fixture.data_dir),
+        &serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    assert!(!consent_enabled(&fixture.data_dir).unwrap());
+    let entry = card(&fixture).await.unwrap();
+    assert_eq!(entry["kind"], "public_metadata_consent");
+    assert_eq!(entry["approval_section"], "pending");
+    assert_eq!(entry["step_up_request"], enable_step_up_request());
 }
 
 #[tokio::test]
@@ -897,6 +975,7 @@ async fn public_unreadable_consent_stop_recovers() {
     .unwrap();
     let entry = card(&fixture).await.unwrap();
     assert_eq!(entry["kind"], "public_metadata_unreadable");
+    assert_eq!(entry["decision_status"], "unknown");
     assert_eq!(
         entry["body"],
         "Metadata sharing state can't be read. Stop sharing to reset it."
@@ -910,10 +989,7 @@ async fn public_unreadable_consent_stop_recovers() {
         read_consent(&fixture.data_dir).unwrap().unwrap().state,
         ConsentState::Disabled
     );
-    assert_eq!(
-        card(&fixture).await.unwrap()["kind"],
-        "public_metadata_consent"
-    );
+    assert_eq!(card(&fixture).await.unwrap()["kind"], "public_metadata_off");
 }
 
 #[tokio::test]
@@ -923,6 +999,7 @@ async fn public_unreadable_marker_stop_recovers() {
     plant_unreadable_marker(&fixture.data_dir);
     let entry = card(&fixture).await.unwrap();
     assert_eq!(entry["kind"], "public_metadata_stopping");
+    assert_eq!(entry["approval_section"], "pending");
     assert_eq!(
         entry["body"],
         "Still stopping: the withdrawal state is unreadable. Your Home keeps trying."
@@ -942,7 +1019,7 @@ async fn public_unreadable_marker_stop_recovers() {
 }
 
 #[tokio::test]
-async fn public_marker_wins_over_enabled_consent() {
+async fn public_marker_wins_until_withdrawal_finishes() {
     let fixture = public_ipfs_fixture();
     enable_consent_directly(&fixture.data_dir).await;
     let held = acquire_public_state_lock(&fixture.data_dir, STATE_LOCK_BUDGET)
@@ -952,6 +1029,15 @@ async fn public_marker_wins_over_enabled_consent() {
     let entry = card(&fixture).await.unwrap();
     assert_eq!(entry["kind"], "public_metadata_stopping");
     assert_eq!(entry["body"], "Stopping…");
+    // Completion writes Disabled before it stops the store and clears the marker.
+    write_consent(
+        &fixture.data_dir,
+        ConsentState::Disabled,
+        "principal:earlier",
+        &held,
+    )
+    .unwrap();
+    assert_eq!(card(&fixture).await.unwrap(), entry);
     drop(held);
 }
 

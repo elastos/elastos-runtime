@@ -3,22 +3,32 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; child-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
   <title>Elacity Reader - ElastOS</title>
   <link rel="icon" href="icons/icon-64.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=reader-20261203a">
+  <link rel="stylesheet" href="style.css?v=reader-20261228a">
   <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js?v=three-0.160.0"}}</script>
 </head>
 <body>
   <main class="reader-shell">
     <header class="reader-bar">
-      <p id="reader-kind" class="reader-kind">Protected file</p>
-      <div id="reader-controls" class="reader-controls" hidden>
-        <button id="reader-previous" class="reader-step" type="button">Previous</button>
-        <p id="reader-position" class="reader-position" aria-live="polite"></p>
-        <button id="reader-next" class="reader-step" type="button">Next</button>
+      <div class="reader-title-group">
+        <p id="reader-kind" class="reader-kind">Protected file</p>
+        <span id="reader-format" class="reader-format" hidden></span>
       </div>
     </header>
+    <div id="reader-actions" class="reader-actions" hidden>
+      <div id="reader-view-tools" class="reader-view-tools" hidden>
+        <button id="reader-zoom-out" class="reader-tool" type="button" aria-label="Zoom out" title="Zoom out">&minus;</button>
+        <span id="reader-zoom-value" class="reader-zoom-value" aria-live="polite">100%</span>
+        <button id="reader-zoom-in" class="reader-tool" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+      </div>
+      <div id="reader-controls" class="reader-controls" hidden>
+        <button id="reader-previous" class="reader-step" type="button" aria-label="Previous page" title="Previous page">&lsaquo;</button>
+        <p id="reader-position" class="reader-position" role="status" aria-live="polite" aria-atomic="true"></p>
+        <button id="reader-next" class="reader-step" type="button" aria-label="Next page" title="Next page">&rsaquo;</button>
+      </div>
+      <button id="reader-fullscreen" class="reader-tool" type="button" aria-label="Toggle fullscreen" title="Toggle fullscreen">&#x26F6;</button>
+    </div>
     <div id="reader-direct-launch" class="view view-empty reader-direct-launch" hidden>
       <p id="reader-direct-launch-copy">Open a file from your Library to read it here.</p>
       <button id="reader-open-library" class="reader-action" type="button">Open Library</button>
@@ -27,6 +37,6 @@
     <p id="reader-status" class="reader-status" role="status" aria-live="polite">Opening the file...</p>
   </main>
 
-  <script type="module" src="reader.js?v=reader-20261203a"></script>
+  <script type="module" src="reader.js?v=reader-20261229c"></script>
 </body>
 </html>

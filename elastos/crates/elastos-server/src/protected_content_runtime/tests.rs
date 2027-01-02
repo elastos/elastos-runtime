@@ -73,7 +73,8 @@ use super::{
     publish_runtime_custody_library_object_content, publish_runtime_custody_library_source,
     read_runtime_object_source, register_custody_host_provider, register_custody_provider,
     register_custody_runtime_provider_target, register_protect_provider,
-    register_protected_content_decrypt_provider, resolve_runtime_rights_policy,
+    register_protected_content_decrypt_provider,
+    register_unconfined_mock_decrypt_provider_for_tests, resolve_runtime_rights_policy,
     runtime_custody_object_chunk_for_read, runtime_media_source_digest, runtime_media_staging_root,
     runtime_mint_journal, runtime_protected_content_id, runtime_purchase_lock_path,
     runtime_purchase_lock_test_overlap_detected, runtime_purchase_path, runtime_viewer_object_path,
@@ -2032,6 +2033,68 @@ fn require_media_dash_part_enforces_the_interleave() {
             "Runtime custody viewer media part is invalid"
         );
     }
+}
+
+#[test]
+fn seek_media_dash_part_and_v1_reposition_within_budget() {
+    let (head, _, _) = fake_dash_package(&[DASH_VIDEO, DASH_AUDIO], &[4, 4]);
+    let mut record = dash_test_record();
+    // Forward seek to segment 2 starts at rendition 0 of segment 2 and resumes interleave.
+    assert_eq!(
+        record.seek_media_dash_part(&head, Some(2)).unwrap(),
+        (0, Some(2))
+    );
+    record.mark_media_part_read(crate::auth::now_ts()).unwrap();
+    assert_eq!(
+        record.require_media_dash_part(&head, Some(2)).unwrap(),
+        (1, Some(2))
+    );
+    record.mark_media_part_read(crate::auth::now_ts()).unwrap();
+    assert_eq!(
+        record.require_media_dash_part(&head, Some(3)).unwrap(),
+        (0, Some(3))
+    );
+    // Backward seek to segment 0 repositions cleanly without losing interleave.
+    assert_eq!(
+        record.seek_media_dash_part(&head, Some(0)).unwrap(),
+        (0, Some(0))
+    );
+    // Init seek and out-of-bounds seeks are refused.
+    assert!(record.seek_media_dash_part(&head, None).is_err());
+    assert!(record.seek_media_dash_part(&head, Some(4)).is_err());
+    // Budget exhaustion requires session renewal.
+    record.parts_read = super::RuntimeCustodyViewerRecord::max_media_parts_budget(10);
+    let err = record.seek_media_dash_part(&head, Some(1)).unwrap_err();
+    assert!(
+        err.to_string().contains("expired")
+            || err.to_string().contains("renewal")
+            || err.to_string().contains("session")
+    );
+
+    let mut v1 = dash_test_record();
+    let v1_zero_json = serde_json::to_value(&v1).expect("v1 record encodes");
+    assert!(
+        v1_zero_json.get("parts_read").is_none(),
+        "zero parts_read should stay omitted for v1 fixture compatibility"
+    );
+    v1.seek_media_part_index(Some(2), 4).unwrap();
+    assert_eq!(v1.next_media_part_index, 3);
+    v1.mark_media_part_read(crate::auth::now_ts()).unwrap();
+    assert_eq!(v1.next_media_part_index, 4);
+    let v1_nonzero_json = serde_json::to_value(&v1).expect("v1 record encodes");
+    assert_eq!(v1_nonzero_json.get("parts_read"), Some(&json!(1)));
+    let v1_round_trip: super::RuntimeCustodyViewerRecord =
+        serde_json::from_value(v1_nonzero_json.clone()).expect("v1 record decodes");
+    assert_eq!(v1_round_trip.parts_read, 1);
+    let mut with_future_field = v1_nonzero_json;
+    with_future_field["future_field"] = json!(true);
+    let forward_compat: super::RuntimeCustodyViewerRecord =
+        serde_json::from_value(with_future_field).expect("future field is ignored");
+    assert_eq!(forward_compat.parts_read, 1);
+    v1.seek_media_part_index(Some(0), 4).unwrap();
+    assert_eq!(v1.next_media_part_index, 1);
+    assert!(v1.seek_media_part_index(None, 4).is_err());
+    assert!(v1.seek_media_part_index(Some(4), 4).is_err());
 }
 
 #[cfg(unix)]

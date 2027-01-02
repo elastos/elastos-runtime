@@ -1,4 +1,11 @@
+#[path = "library/projection_cache.rs"]
+mod projection_cache;
 mod quorum_listing;
+mod typed_errors;
+use projection_cache::{
+    cached_library_file_projection, invalidate_library_file_projection,
+    store_library_file_projection,
+};
 #[cfg(test)]
 pub(crate) use quorum_listing::record_runtime_custody_publication_for_test;
 use quorum_listing::{listing_confirmation_pending, record_listing};
@@ -6,6 +13,7 @@ pub(crate) use quorum_listing::{
     listing_publication_recorded, quorum_listing_publication_recorded,
     quorum_listing_recovery_recorded,
 };
+use typed_errors::attach_typed_library_error;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -215,9 +223,9 @@ struct LibraryEvent {
 /// binding is keyed on it — are refused there instead of trusting it.
 ///
 /// This is deliberately NOT the same signal as the gateway Wallet authority:
-/// the proxy passes `gateway_authority: None` for `open_viewer`/`read_viewer`/
-/// `close_viewer` (it only builds a Wallet authority for protected `publish`
-/// and `buy`), so keying off that would reject the verified route itself.
+/// the proxy omits `gateway_authority` for `read_viewer`/`close_viewer` (and only
+/// supplies it best-effort on `open_viewer` to adopt secondary-market grants), so
+/// keying admission off that would reject the verified route itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryRequestRoute {
     /// The gateway provider proxy, after home-launch-token verification.
@@ -446,6 +454,14 @@ enum ObjectProviderRequest {
         seller: String,
         agreed: crate::protected_content_market::RuntimeMarketAgreedTerms,
     },
+    /// Subscribe to one plan of a channel on the terms the person agreed to.
+    /// `channel`, `plan_id` and `agreed` are claims; the chain decides.
+    SubscribePlan {
+        principal_id: String,
+        channel: String,
+        plan_id: u8,
+        agreed: crate::protected_content_subscription::RuntimeSubscribeAgreedTerms,
+    },
     /// Rebuild the local copy of an item this principal owns.
     ///
     /// A `.ddrm` capsule is made out of public material: the metadata document
@@ -512,6 +528,9 @@ enum ObjectProviderRequest {
         /// media session — never accepted and ignored.
         #[serde(default)]
         chunk_index: Option<u32>,
+        /// Reposition the active media session to `segment_index` before reading.
+        #[serde(default)]
+        seek: bool,
     },
     CloseViewer {
         principal_id: String,
@@ -531,10 +550,14 @@ enum ObjectProviderRequest {
 }
 
 impl ObjectProviderRequest {
-    /// A buy the Marketplace page asks for (`buy`, `buy_offer`): its answers
-    /// must never carry this Home's account (D14, R31).
+    /// A payment the Marketplace page asks for (`buy`, `buy_offer`,
+    /// `subscribe_plan`): its answers must never carry this Home's account
+    /// (D14, R31).
     fn is_marketplace_buy(&self) -> bool {
-        matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
+        matches!(
+            self,
+            Self::Buy { .. } | Self::BuyOffer { .. } | Self::SubscribePlan { .. }
+        )
     }
 }
 
@@ -611,6 +634,8 @@ struct LibraryPublishListingRequest {
     tags: Vec<String>,
     #[serde(default)]
     thumbnail: Option<LibraryPublishThumbnailRequest>,
+    #[serde(default)]
+    preview_seconds: Option<u16>,
     /// Must total exactly `RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS`. The protocol's
     /// own 50 units are minted by the contracts and are not the creator's to
     /// set, so they never appear here.
@@ -802,6 +827,7 @@ impl Provider for ObjectProvider {
             | ObjectProviderRequest::UnfinishedProtections { .. }
             | ObjectProviderRequest::Buy { .. }
             | ObjectProviderRequest::BuyOffer { .. }
+            | ObjectProviderRequest::SubscribePlan { .. }
             | ObjectProviderRequest::DownloadOwnedCopy { .. }
             | ObjectProviderRequest::OpenViewer { .. }
             | ObjectProviderRequest::ReadViewer { .. }
@@ -853,6 +879,7 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
@@ -1120,6 +1147,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         | ObjectProviderRequest::UnfinishedProtections { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
@@ -1981,6 +2009,7 @@ fn handle_library_request(
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => {
@@ -2118,6 +2147,29 @@ async fn handle_runtime_custody_library_request(
             )
             .await
         }
+        ObjectProviderRequest::SubscribePlan {
+            principal_id,
+            channel,
+            plan_id,
+            agreed,
+        } => {
+            let Some((state, authority)) = gateway_authority else {
+                anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
+                );
+            };
+            crate::api::gateway::runtime_subscribe_plan_via_gateway(
+                state,
+                authority,
+                crate::protected_content_subscription::RuntimeSubscribePlanInput {
+                    principal_id,
+                    channel,
+                    plan_id,
+                    agreed,
+                },
+            )
+            .await
+        }
         ObjectProviderRequest::OpenViewer {
             principal_id,
             mint_id,
@@ -2127,18 +2179,29 @@ async fn handle_runtime_custody_library_request(
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::open_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
-                    principal_id,
-                    mint_id,
-                    executable_actor: executable_actor.unwrap_or_default(),
-                    launch_id,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                },
+            if let Some((state, authority)) = gateway_authority {
+                crate::api::gateway::try_adopt_runtime_custody_granted_open(
+                    state,
+                    authority,
+                    &principal_id,
+                    &mint_id,
+                )
+                .await;
+            }
+            Box::pin(
+                crate::protected_content_runtime::open_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                        principal_id,
+                        mint_id,
+                        executable_actor: executable_actor.unwrap_or_default(),
+                        launch_id,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                    },
+                ),
             )
             .await
         }
@@ -2153,20 +2216,24 @@ async fn handle_runtime_custody_library_request(
             grant_id,
             segment_index,
             chunk_index,
+            seek,
         } => {
-            crate::protected_content_runtime::read_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                executable_actor.as_deref().unwrap_or_default(),
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
-                segment_index,
-                chunk_index,
+            Box::pin(
+                crate::protected_content_runtime::read_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                    segment_index,
+                    chunk_index,
+                    seek,
+                ),
             )
             .await
         }
@@ -2384,6 +2451,7 @@ async fn run_runtime_custody_publish(
     loaded: &LoadedRuntimeCustodyPublishInput,
     terms_source: crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource,
     source_storage: &str,
+    if_revision: Option<&str>,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
@@ -2409,6 +2477,9 @@ async fn run_runtime_custody_publish(
     // can be bought and opened exactly like a media one.
     if content_type.starts_with("video/") || content_type.starts_with("audio/") {
         let runtime_input = crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput {
+            expected_revision: if_revision
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
             object_uri: target.uri.clone(),
             principal_id: principal_id.to_string(),
             source_file_path: target.path.clone(),
@@ -2465,6 +2536,28 @@ async fn run_runtime_custody_publish(
         )
         .await
     }
+}
+
+fn apply_listing_package_terms(
+    security: &mut serde_json::Value,
+    quantity: &str,
+    price: &str,
+    pay_token: &str,
+) {
+    if security.get("terms").is_some() {
+        return;
+    }
+    let access_method = if quantity == "0x0" {
+        "free"
+    } else {
+        "buy_once"
+    };
+    security["terms"] = json!({
+        "access_method": access_method,
+        "copies": quantity,
+        "price": price,
+        "pay_token": pay_token,
+    });
 }
 
 async fn library_publish(
@@ -2588,6 +2681,7 @@ async fn library_publish(
                 &loaded,
                 terms_source,
                 &source_storage,
+                if_revision,
             ))
         };
         let facts = match publish().await {
@@ -2659,6 +2753,23 @@ async fn library_publish(
             }),
         )?;
         let mut security = record.content_security;
+        if let Ok(Some(listing)) =
+            crate::protected_content_runtime::load_runtime_custody_listing(data_dir, facts.mint_id)
+        {
+            if security.get("terms").is_none() {
+                apply_listing_package_terms(
+                    &mut security,
+                    &listing.package.quantity,
+                    &listing.package.price,
+                    &listing.package.pay_token,
+                );
+            }
+            if security.get("seller_address").is_none()
+                && !listing.package.seller_address.trim().is_empty()
+            {
+                security["seller_address"] = json!(listing.package.seller_address);
+            }
+        }
         if crate::api::gateway::creator_publish_continuation_completed(
             facts.mint_id,
             authority,
@@ -4593,6 +4704,7 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
         | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::SubscribePlan { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => false,
@@ -4639,12 +4751,27 @@ fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Res
     let mut blocked_reason = None;
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
+    } else if let Some(cached) =
+        cached_library_file_projection(data_dir, &target.path, principal_id, metadata.as_ref())
+    {
+        (cached.0, cached.1, Some(cached.2))
     } else {
         match read_library_file_bytes(data_dir, principal_id, &target) {
             Ok(bytes) => {
-                let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
-                let content_cid = raw_sha256_cid(&bytes)?;
-                (bytes.len() as u64, revision, Some(content_cid))
+                let digest = Sha256::digest(&bytes);
+                let revision = format!("rev:{}", hex::encode(digest));
+                let content_cid = raw_sha256_cid_from_digest(&digest)?;
+                let plaintext_size = bytes.len() as u64;
+                store_library_file_projection(
+                    data_dir,
+                    &target.path,
+                    principal_id,
+                    metadata.as_ref(),
+                    plaintext_size,
+                    &revision,
+                    &content_cid,
+                );
+                (plaintext_size, revision, Some(content_cid))
             }
             Err(err) if is_unencrypted_principal_root_object(&err) => {
                 blocked_reason = Some("protected_principal_root_object_not_encrypted".to_string());
@@ -4861,9 +4988,8 @@ fn is_public_uri(localhost_root: &str, uri: &str) -> bool {
     uri == public_root || uri.starts_with(&format!("{public_root}/"))
 }
 
-fn raw_sha256_cid(bytes: &[u8]) -> anyhow::Result<String> {
-    let digest = Sha256::digest(bytes);
-    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, &digest)
+fn raw_sha256_cid_from_digest(digest: &[u8]) -> anyhow::Result<String> {
+    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, digest)
         .map_err(|err| anyhow!("failed to build raw content CID: {err}"))?;
     Ok(cid::Cid::new_v1(0x55, multihash).to_string())
 }
@@ -4973,6 +5099,7 @@ fn write_library_file_bytes(
         }
         Err(err) => return Err(err),
     }
+    invalidate_library_file_projection(&target.path);
     let object = library_object(data_dir, principal_id, &target.uri)?;
     append_library_event(
         data_dir,
@@ -4984,6 +5111,16 @@ fn write_library_file_bytes(
         }),
     )?;
     Ok(object)
+}
+
+#[cfg(test)]
+pub(crate) fn test_write_library_file_bytes(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    write_library_file_bytes(data_dir, principal_id, uri, None, None, false, bytes).map(|_| ())
 }
 
 fn library_download_object(
@@ -8034,6 +8171,15 @@ fn validate_runtime_custody_publish_input(
     }
     let _ = (data_dir, principal_id);
     let listing = listing.map(validate_runtime_custody_listing).transpose()?;
+    if listing
+        .as_ref()
+        .is_some_and(|terms| terms.preview_seconds.is_some())
+    {
+        let mime = mime_for_name(&target.uri);
+        if !mime.starts_with("audio/") && !mime.starts_with("video/") {
+            bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+        }
+    }
     let pool_did = pool_did
         .map(|did| did.trim().to_string())
         .filter(|did| !did.is_empty());
@@ -8110,6 +8256,12 @@ fn validate_runtime_custody_listing(
         bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
     }
 
+    if listing
+        .preview_seconds
+        .is_some_and(|seconds| !(5..=60).contains(&seconds) || seconds % 5 != 0)
+    {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
     let thumbnail = match listing.thumbnail {
         None => None,
         Some(thumbnail) => {
@@ -8193,6 +8345,8 @@ fn validate_runtime_custody_listing(
             .filter(|tag| !tag.is_empty())
             .collect(),
         thumbnail,
+        preview_seconds: listing.preview_seconds,
+        preview: None,
         royalties,
         access_method,
         reseller_cut: listing.reseller_cut,
@@ -8717,6 +8871,8 @@ fn move_library_file(
         &bytes,
     )?;
     fs::remove_file(&from.path)?;
+    invalidate_library_file_projection(&from.path);
+    invalidate_library_file_projection(&to.path);
     move_publish_record(data_dir, principal_id, &from.uri, &to.uri)
 }
 
@@ -9647,7 +9803,7 @@ fn now_nanos() -> u128 {
 /// `ffmpeg -h demuxer=<name>` / `ffmpeg -h muxer=<name>` (ffmpeg 7.1.1) for the
 /// A/V container formats. Image-only extensions that ffmpeg's `mov` demuxer
 /// also claims (`avif`, `heic`, `heif`) are deliberately NOT treated as media.
-fn mime_for_name(name: &str) -> &'static str {
+pub(crate) fn mime_for_name(name: &str) -> &'static str {
     let lower = name.to_lowercase();
     // Two-part suffix: checked before the single-extension table below.
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
@@ -9664,6 +9820,7 @@ fn mime_for_name(name: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
         "tar" => "application/x-tar",
         "zip" => "application/zip",
         // Video containers (ffmpeg demuxers: mov, m4v, matroska, webm, ogg,
@@ -9798,147 +9955,6 @@ pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
     provider_error_from("library_error", error)
 }
 
-fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
-    // The typed error's own sentence. It is product text for the caller.
-    // A generic cause chain stays in the Runtime log.
-    let mut typed_sentence = quorum_listing::attach_handoff_recovery(response, error);
-    if let Some(blocked) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
-    {
-        response["creator_mint"] = blocked.as_json();
-        typed_sentence = Some(blocked.to_string());
-    }
-    // An attempt that cannot continue as it stands. Refused, and answered by
-    // Start over: the field is what tells an app to offer it.
-    if let Some(conflict) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
-    {
-        response["attempt_conflict"] = conflict.as_json();
-        if let Some(failure) = conflict.media_failure() {
-            response["media_preparation"] = json!({"reason": failure.code()});
-        }
-        typed_sentence = Some(conflict.to_string());
-    }
-    if let Some(unusable) = error
-        .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyWalletDefaultUnusable>(
-    ) {
-        response["wallet_default"] = unusable.as_json();
-        typed_sentence = Some(unusable.to_string());
-    }
-    // A mint bound to an account the wallet no longer defaults to. Its own key,
-    // not `wallet_default`: the default here is fine, and an app that conflated
-    // the two would tell the creator to set a default they have already set.
-    if let Some(drift) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorWalletDrift>()
-    {
-        response["wallet_drift"] = drift.as_json();
-        typed_sentence = Some(drift.to_string());
-    }
-    // A waiting state, not a failure. Carried as data so an app stops deciding
-    // control flow by matching the word "pending" in a sentence written for a
-    // person to read.
-    if let Some(pending) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyEffectPending>()
-    {
-        response["effect_pending"] = pending.as_json();
-        typed_sentence = Some(pending.to_string());
-    }
-    // The buy twin of `open_progress`. A purchase is a sequence of waits, and
-    // an app has to tell "approve this in your wallet" from "the network is
-    // confirming it" from "you declined". All three arrived as one sentence
-    // that Marketplace then dropped, so a purchase in progress read as a
-    // purchase that had failed.
-    if let Some(progress) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyBuyProgress>()
-    {
-        response["buy_progress"] = progress.as_json();
-        typed_sentence = Some(progress.to_string());
-    }
-    // A market buy refused before anything was raised (§5.3). Its typed code
-    // replaces the generic one: `code` is the field Marketplace branches on,
-    // and `terms_changed` carries the offer the buyer has to decide on anew.
-    if let Some(refusal) = error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>() {
-        refusal.project_onto(response);
-    }
-    // An item whose pool this Home cannot reach (Plan B T4.7): the page says
-    // so from `code` rather than reporting a failure.
-    if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(error) {
-        response["code"] = Value::String(
-            crate::protected_content_runtime::RuntimeCustodyElsewhere::CODE.to_string(),
-        );
-    }
-    // Plan B T4.5 (C3): a pool session at its end. The Player or Reader
-    // keeps its place and runs the open once, from `code`.
-    if crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::is(error) {
-        response["code"] = Value::String(
-            crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::CODE
-                .to_string(),
-        );
-    }
-    // OPEN-LOOP F2: a pool open that failed after the Wallet signed. The
-    // Player or Reader offers Retry and opens nothing on its own, from `code`.
-    if crate::protected_content_runtime::RuntimeCustodyPoolContentUnavailable::is(error) {
-        response["code"] = Value::String(
-            crate::protected_content_runtime::RuntimeCustodyPoolContentUnavailable::CODE
-                .to_string(),
-        );
-    }
-    // J3-F10 (D6): a pool read that got no part before the session's end.
-    // The Player asks it again a few times on a short backoff, from `code`.
-    if crate::protected_content_runtime::RuntimeCustodyPoolReadUnavailable::is(error) {
-        response["code"] = Value::String(
-            crate::protected_content_runtime::RuntimeCustodyPoolReadUnavailable::CODE.to_string(),
-        );
-    }
-    // A download refused for a reason a person can act on: the page says
-    // what is missing from `code`.
-    if let Some(refusal) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyDownloadRefusal>()
-    {
-        response["code"] = Value::String(refusal.code().to_string());
-    }
-    // The opposite of pending: an approval that is finished and did not
-    // succeed. Its own key, so an app polling for completion can tell "stop
-    // waiting" from "keep waiting" without reading either sentence.
-    if let Some(closed) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyApprovalClosed>()
-    {
-        response["approval_closed"] = closed.as_json();
-        typed_sentence = Some(closed.to_string());
-    }
-    // How far an open has got. A viewer reads `resumable` here to choose
-    // between waiting for the person's Wallet approval and offering them a
-    // retry, so that choice stops depending on the words in `message`.
-    if let Some(progress) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyOpenProgress>()
-    {
-        response["open_progress"] = progress.as_json();
-        typed_sentence = Some(progress.to_string());
-    }
-    // A mint whose metadata did not reach the public IPFS store, so no
-    // approval was raised: the typed code says why, and its progress names
-    // the `public_metadata` stage that failed.
-    if let Some(failure) =
-        error.downcast_ref::<crate::public_metadata_publisher::PublicMetadataFailure>()
-    {
-        response["public_metadata"] = failure.as_json();
-        typed_sentence = Some(failure.to_string());
-    }
-    // STAB-33: a pool node refused the mint's key share for its host storage.
-    // Creator names the pool and the host action, and offers the publish again.
-    if let Some(refused) =
-        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyMintPoolNodeRefused>()
-    {
-        response["pool_node_refused"] = refused.as_json();
-        typed_sentence = Some(refused.to_string());
-    }
-    if let Some(sentence) = typed_sentence {
-        if !sentence.is_empty() && !hides_a_local_path(&sentence) {
-            response["detail"] = Value::String(sentence);
-        }
-    }
-}
-
 fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String) -> Value {
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
@@ -9958,7 +9974,7 @@ fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String)
     if !detail.is_empty() && !hides_a_local_path(&detail) {
         response["detail"] = Value::String(detail);
     }
-    attach_typed_library_error(&mut response, error);
+    typed_errors::attach_typed_library_error(&mut response, error);
     response
 }
 
@@ -10565,14 +10581,18 @@ mod tests {
         assert_eq!(value["detail"], actionable);
         assert!(actionable.contains("metamask"), "{actionable}");
 
-        // A managed approval is outstanding too, but nobody has to act on it.
+        // A managed approval also waits for the person in Inbox or Wallet
+        // (`external_signer: false`).
         let managed =
             crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_wallet_approval(
                 false, None,
             );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        let managed_text = managed.to_string();
+        assert!(managed_text.contains("Inbox or Wallet"), "{managed_text}");
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["effect_pending"]["awaits_person"], false);
+        assert_eq!(value["effect_pending"]["awaits_person"], true);
+        assert_eq!(value["effect_pending"]["external_signer"], false);
 
         // A chain wait states no signer at all: the signer already did their
         // part, and the site that raises it has no account in hand to describe.
@@ -10656,8 +10676,8 @@ mod tests {
         assert_eq!(value["detail"], actionable);
         assert!(actionable.contains("metamask"), "{actionable}");
 
-        // A managed approval is outstanding too, and nobody has to act on it.
-        // The open still resumes, so the viewer keeps waiting either way.
+        // A managed approval also waits for the person in Inbox or Wallet
+        // (`external_signer: false`), and resumes once they approve.
         let managed =
             crate::protected_content_runtime::RuntimeCustodyOpenProgress::awaiting_rights_approval(
                 false,
@@ -10665,9 +10685,12 @@ mod tests {
                 "approval-8",
                 1_700_000_290,
             );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        let managed_text = managed.to_string();
+        assert!(managed_text.contains("Inbox or Wallet"), "{managed_text}");
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["open_progress"]["awaits_person"], false);
+        assert_eq!(value["open_progress"]["awaits_person"], true);
+        assert_eq!(value["open_progress"]["external_signer"], false);
         assert_eq!(value["open_progress"]["resumable"], true);
         assert_eq!(
             value["open_progress"]["connector_id"],
@@ -10749,16 +10772,18 @@ mod tests {
         assert_eq!(value["buy_progress"]["stage"], "allowance_approval");
         assert_eq!(value["buy_progress"]["awaits_person"], true);
 
-        // A managed account has an approval outstanding too, and nobody has to
-        // act on it.
+        // A managed account also waits for the person in Inbox or Wallet
+        // (`external_signer: false`).
         let managed = RuntimeCustodyBuyProgress::awaiting_approval(
             RuntimeCustodyBuyStage::PurchaseApproval,
             false,
             None,
         );
-        assert!(!managed.awaits_person());
+        assert!(managed.awaits_person());
+        assert!(managed.to_string().contains("Inbox or Wallet"));
         let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
-        assert_eq!(value["buy_progress"]["awaits_person"], false);
+        assert_eq!(value["buy_progress"]["awaits_person"], true);
+        assert_eq!(value["buy_progress"]["external_signer"], false);
         assert_eq!(value["buy_progress"]["resumable"], true);
 
         // Two waits that name nobody: the chain, and the right becoming
@@ -10826,6 +10851,24 @@ mod tests {
             "0xab5028bdbb0826ad6f1885478e421db677b0001a"
         );
         assert_eq!(terms.royalties.len(), 2);
+    }
+
+    #[test]
+    fn preview_is_opt_in_and_only_accepts_bounded_five_second_steps() {
+        let validate = |value| super::validate_runtime_custody_listing(listing_request(value));
+        assert_eq!(
+            validate(valid_listing_json()).unwrap().preview_seconds,
+            None
+        );
+        for seconds in [0, 1, 5, 6, 15, 59, 60, 61] {
+            let mut value = valid_listing_json();
+            value["preview_seconds"] = json!(seconds);
+            let answer = validate(value);
+            match seconds {
+                5 | 15 | 60 => assert_eq!(answer.unwrap().preview_seconds, Some(seconds)),
+                _ => assert!(answer.is_err()),
+            }
+        }
     }
 
     #[test]
@@ -10964,6 +11007,32 @@ mod tests {
     /// them, so a resume that also carried some would be asking for terms it
     /// will not get.
     #[test]
+    fn apply_listing_package_terms_populates_authoritative_base_units() {
+        let mut paid = json!({});
+        super::apply_listing_package_terms(
+            &mut paid,
+            "0x3",
+            "0x4c4b40",
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        );
+        assert_eq!(
+            paid["terms"],
+            json!({
+                "access_method": "buy_once",
+                "copies": "0x3",
+                "price": "0x4c4b40",
+                "pay_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            })
+        );
+        let mut existing = json!({ "terms": { "access_method": "free" } });
+        super::apply_listing_package_terms(&mut existing, "0x1", "0x5", "0x0");
+        assert_eq!(existing["terms"]["access_method"], "free");
+        let mut free = json!({});
+        super::apply_listing_package_terms(&mut free, "0x0", "0x0", "0x0");
+        assert_eq!(free["terms"]["access_method"], "free");
+    }
+
+    #[test]
     fn a_resume_carries_no_terms() {
         let request: super::LibraryPublishProtectionRequest =
             serde_json::from_value(json!({ "mode": "runtime_custody_resume" }))
@@ -11094,6 +11163,7 @@ mod tests {
             ("shot.jpeg", "image/jpeg"),
             ("shot.gif", "image/gif"),
             ("book.pdf", "application/pdf"),
+            ("book.epub", "application/epub+zip"),
             ("bundle.tar", "application/x-tar"),
             ("bundle.tar.gz", "application/gzip"),
             ("bundle.tgz", "application/gzip"),
@@ -13149,5 +13219,23 @@ mod publish_tests {
         assert!(
             validate_shared_access_recipient_proof("person:local:alice", Some(&proof)).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn library_object_projection_cache_reuses_and_invalidates_on_write() {
+        let home = home("did:key:z6MkProjCache").await;
+        home.write("Documents/sample.txt", b"hello-first").await;
+        let first = home.stat("Documents/sample.txt").await;
+        let second = home.stat("Documents/sample.txt").await;
+        assert_eq!(first["size"], second["size"]);
+        assert_eq!(first["revision"], second["revision"]);
+        assert_eq!(first["content_cid"], second["content_cid"]);
+
+        home.write("Documents/sample.txt", b"hello-updated-payload")
+            .await;
+        let third = home.stat("Documents/sample.txt").await;
+        assert_eq!(third["size"], 21);
+        assert_ne!(third["revision"], first["revision"]);
+        assert_ne!(third["content_cid"], first["content_cid"]);
     }
 }

@@ -60,7 +60,7 @@ import {
   toggleLauncher,
   updateDesktopMarquee,
   updateTaskbarState,
-} from "./shell-surface.js?v=home-20261101d";
+} from "./shell-surface.js?v=home-20261226a";
 import {
   assistantFaceActive,
   assistantSpaceActive,
@@ -137,7 +137,7 @@ import {
   walletRailFrame,
   walletRailOpen,
   walletRailSessionMounted,
-} from "./shell-wallet-rail.js?v=home-20261101d";
+} from "./shell-wallet-rail.js?v=home-20261226a";
 import {
   bindInboxRail,
   retireInboxRail,
@@ -147,7 +147,7 @@ import {
   inboxRailFrame,
   inboxRailOpen,
   inboxRailSessionMounted,
-} from "./shell-inbox-rail.js?v=home-20261101d";
+} from "./shell-inbox-rail.js?v=home-20261226a";
 import { bindFormFactor, FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
 import { bindPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { bindPhoneStage, resetPhoneStage } from "./shell-phone-stage.js?v=home-20261101d";
@@ -358,6 +358,9 @@ export function openHomeGuiTarget(target, options = {}) {
     // An Open from the inbox rail must reveal the target, not leave the
     // rail covering it (#92).
     hideInboxRail({ restoreFocus: false });
+  } else {
+    const caller = homeGuiWindowEntryForToken(options.inboxCaller);
+    options = { query: options.query, inboxCaller: caller?.id };
   }
   openTarget(target, options);
 }
@@ -500,15 +503,38 @@ function broadcastHomeGuiUiPreferences(preferences) {
 }
 
 export function broadcastHomeGuiRuntimeEvents(events) {
+  const projected = Array.isArray(events)
+    ? events
+        .filter((event) => event && typeof event === "object")
+        .map((event) => ({
+          kind: typeof event.kind === "string" ? event.kind : "",
+          scope: typeof event.scope === "string" ? event.scope : "",
+          at: event.at,
+        }))
+    : [];
   const message = {
     type: "elastos:runtime-events",
     schema: "elastos.home.runtime-events/v1",
-    events,
+    events: projected,
   };
+  let browserMessage = null;
   for (const entry of shellState.windows.values()) {
     const frame = entry?.node?.querySelector(".window-frame");
+    let outbound = message;
+    if (entry?.targetId === "browser") {
+      if (!browserMessage) {
+        const filtered = projected.filter(
+          (event) => !event.kind.startsWith("wallet."),
+        );
+        if (filtered.length === 0) {
+          continue;
+        }
+        browserMessage = { ...message, events: filtered };
+      }
+      outbound = browserMessage;
+    }
     try {
-      frame?.contentWindow?.postMessage(message, OPAQUE_FRAME_TARGET);
+      frame?.contentWindow?.postMessage(outbound, OPAQUE_FRAME_TARGET);
     } catch (error) {
       console.warn("could not deliver runtime event to app frame", error);
     }

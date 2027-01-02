@@ -25,7 +25,15 @@ fn audit_j2_f2_a_minted_row_the_index_has_not_read_yet_still_reaches_explore() {
         "name": "1717998-uhd_3840_2160_25fps",
         "metadata": null
     }] } } });
-    let items = market_catalog_from_payload(&payload, &usdc).unwrap();
+    let items = market_catalog_from_payload(
+        &payload,
+        &MarketCatalogSource {
+            pay_tokens: usdc,
+            ..MarketCatalogSource::default()
+        },
+    )
+    .unwrap()
+    .0;
     assert_eq!(
         items.len(),
         1,
@@ -36,9 +44,9 @@ fn audit_j2_f2_a_minted_row_the_index_has_not_read_yet_still_reaches_explore() {
 /// J2-F4. Inside the finality window a card's listing read asks the head
 /// whether the item is minted (`classify_market_listing_finality`). Any
 /// error of that read is answered `unbound` (404, gateway_marketplace_listing
-/// .rs:896-931), which the page treats as final (market-access.js
-/// FINAL_LISTING_CODES), so one failed head read leaves the card
-/// "Unavailable" for the life of the page. (Pinned the other way by
+/// .rs:896-931), which the page's former card access watch treated as
+/// final, so one failed head read left the card "Unavailable" for the life
+/// of the page. (Pinned the other way by
 /// `listing_object_stays_unbound_when_the_head_cannot_say_otherwise`.)
 #[tokio::test]
 async fn audit_j2_f4_a_failed_head_read_answers_unavailable_not_unbound() {

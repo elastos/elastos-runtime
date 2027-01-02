@@ -9,6 +9,10 @@ pub(super) const PROTECTED_CONTENT_POLICY_SCHEMA: &str =
     "elastos.chain.protected-content-policy/v1";
 pub(super) const PROTECTED_CONTENT_CREATOR_MINT_SCHEMA: &str =
     "elastos.chain.protected-content-creator-mint/v1";
+pub(super) const PROTECTED_CONTENT_CHANNEL_CREATE_SCHEMA: &str =
+    "elastos.chain.protected-content-channel-create/v1";
+pub(super) const PROTECTED_CONTENT_CHANNEL_CREATE_RECEIPT_SCHEMA: &str =
+    "elastos.chain.protected-content-channel-create-receipt/v1";
 pub(super) const PROTECTED_CONTENT_CREATOR_MINT_SOURCE_SCHEMA: &str =
     "elastos.chain.protected-content-creator-mint-source/v1";
 pub(super) const PROTECTED_CONTENT_MARKET_SOURCE_SCHEMA: &str =
@@ -25,6 +29,7 @@ pub(super) const PROTECTED_CONTENT_ITEM_OFFERS_SCHEMA: &str =
 pub(super) const PROTECTED_CONTENT_OFFERS_MAX: usize = 32;
 pub(super) const PROTECTED_CONTENT_ITEM_FINALITY_SCHEMA: &str =
     "elastos.chain.protected-content-item-finality/v1";
+pub(super) const CHANNEL_SUBSCRIPTION_SCHEMA: &str = "elastos.chain.channel-subscription/v1";
 pub(super) const PROTECTED_CONTENT_PURCHASE_SCHEMA: &str =
     "elastos.chain.protected-content-purchase/v1";
 pub(super) const PROTECTED_CONTENT_PURCHASE_ACCESS_SCHEMA: &str =
@@ -497,6 +502,17 @@ pub(super) enum Request {
         token_uri: String,
         op_type_code: u16,
     },
+    ResolveProtectedContentChannelCreate {
+        creator: String,
+        name: String,
+        #[serde(default)]
+        uri: String,
+    },
+    ResolveProtectedContentChannelCreateReceipt {
+        network: String,
+        hash: String,
+        creator: String,
+    },
     ResolveProtectedContentVerifiedListing {
         network: String,
         seller: String,
@@ -545,20 +561,22 @@ pub(super) enum Request {
         network: String,
         operative: String,
     },
-    /// What this account already has on a set of channels, so a surface knows
-    /// which of them to offer a subscription for. Read at the head and
-    /// corroborated: it decides what a card OFFERS, never what anyone may do.
-    ResolveProtectedContentChannelAccess {
-        network: String,
-        account: String,
-        channels: Vec<String>,
-    },
     ResolveProtectedContentPurchase {
         seller: String,
         chain_namespace: String,
         network: String,
         ledger: String,
         token_id: String,
+    },
+    /// A v3 channel subscription plan: its terms, its payment steps and
+    /// whether `subscriber` owns the channel or already holds an active
+    /// subscription. Read-only, corroborated like the purchase listing.
+    ResolveChannelSubscription {
+        chain_namespace: String,
+        network: String,
+        channel: String,
+        plan_id: u8,
+        subscriber: String,
     },
     ResolveProtectedContentPurchaseAccess {
         request_id: String,
@@ -580,6 +598,47 @@ pub(super) enum Request {
         ledger: String,
         token_id: String,
         block: ProtectedContentAccessBlock,
+    },
+    ReadProtectedContentEarnings {
+        network: String,
+        account: String,
+        operatives: Vec<String>,
+        pay_tokens: Vec<String>,
+    },
+    ResolveProtectedContentWithdrawRewards {
+        network: String,
+        account: String,
+        operative: String,
+        pay_token: String,
+    },
+    ReadProtectedContentResaleTerms {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+    },
+    ResolveProtectedContentResaleList {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+        quantity: String,
+        price: String,
+        pay_token: String,
+    },
+    ResolveProtectedContentResaleCancel {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
+        #[serde(default)]
+        quantity: Option<String>,
+    },
+    ResolveProtectedContentResaleRevoke {
+        network: String,
+        account: String,
+        ledger: String,
+        token_id: String,
     },
     Proof {
         network: String,
@@ -800,7 +859,9 @@ impl RuntimeInvocationEnvelope {
 /// request is decoded (the request enum rejects unknown fields, so it cannot
 /// pass through). A frame that predeclares `_runtime_transfer` is refused:
 /// that field is reserved for the Runtime's response side.
-pub(super) fn decode_request_frame(line: &str) -> Result<Request, Response> {
+pub(super) fn decode_request_frame(
+    line: &str,
+) -> Result<(Request, Option<super::RpcReadDeadline>), Response> {
     let mut value = serde_json::from_str::<Value>(line)
         .map_err(|err| Response::error("invalid_request", &err.to_string()))?;
     let Some(object) = value.as_object_mut() else {
@@ -827,8 +888,41 @@ pub(super) fn decode_request_frame(line: &str) -> Result<Request, Response> {
             .validate_for_op(&op)
             .map_err(|err| Response::error("invalid_runtime_invocation", &err))?;
     }
-    serde_json::from_value::<Request>(value)
-        .map_err(|err| Response::error("invalid_request", &err.to_string()))
+    let deadline = object.remove("market_deadline_unix_ms");
+    let request = serde_json::from_value::<Request>(value)
+        .map_err(|err| Response::error("invalid_request", &err.to_string()))?;
+    let Some(deadline) = deadline else {
+        return Ok((request, None));
+    };
+    if !matches!(
+        request,
+        Request::ResolveProtectedContentVerifiedListing { .. }
+            | Request::ResolveProtectedContentItem { .. }
+            | Request::ResolveProtectedContentKidBinding { .. }
+            | Request::ResolveProtectedContentItemOffers { .. }
+            | Request::ClassifyProtectedContentItemFinality { .. }
+            | Request::ResolveProtectedContentPurchaseAccess { .. }
+            | Request::ResolveProtectedContentItemAccess { .. }
+            | Request::Balance { .. }
+            | Request::ContractCall { .. }
+    ) {
+        return Err(Response::error(
+            "invalid_request",
+            "unexpected market deadline",
+        ));
+    }
+    let deadline = super::RpcReadDeadline::market(
+        deadline
+            .as_u64()
+            .ok_or_else(|| Response::error("invalid_request", "invalid market deadline"))?,
+    );
+    if deadline.passed() {
+        return Err(Response::error(
+            "upstream_unreachable",
+            "market deadline passed",
+        ));
+    }
+    Ok((request, Some(deadline)))
 }
 
 impl Response {

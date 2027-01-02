@@ -55,7 +55,7 @@ pub use journal::{
 };
 pub use mint::{
     prepare_remote_share_provision_request, resolve_recorded_runtime_mint_selected_nodes,
-    resolve_runtime_mint_selected_nodes, sign_pool_mint_share,
+    resolve_runtime_mint_selected_nodes, sign_pool_mint_share, sign_pool_mint_share_with_policy,
     RuntimeMintConfiguredCustodyProvider, RuntimeMintCoordinator, RuntimeMintCoordinatorError,
     RuntimeMintCoordinatorOutcome, RuntimeMintDeferredPoolOutcome, RuntimeMintHandoffPair,
     RuntimeMintNonterminalReason, RuntimeMintPoolProvisioning, RuntimeMintSelectedNode,

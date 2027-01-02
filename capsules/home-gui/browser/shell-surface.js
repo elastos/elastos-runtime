@@ -85,7 +85,8 @@ import {
   dismissWithMotion,
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
-import { inboxRailAvailable, showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+import { inboxRailAvailable, showInboxRail } from "./shell-inbox-rail.js?v=home-20261226a";
+import { askInNotice } from "./shell-window-question.js?v=home-20261226a";
 import { closeExpose, isExposeOpen } from "./shell-expose.js?v=home-20261101d";
 import { syncPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
@@ -636,15 +637,97 @@ function glideDockSlots(slotsBefore) {
   }
 }
 
+// Hold redraws of icons while a pointer is pressed on them (matches v3
+// `waitsForIconPress`): a background summary refresh must never replace a
+// button between pointerdown and pointerup.
+const ICON_PLACES = "#taskbar-targets, #launcher-grid, #desktop-shortcuts, #phone-home";
+const iconPresses = new Set();
+const redrawsAfterPress = new Set();
+let iconPressGuardBound = false;
+
+function waitsForIconPress(redraw) {
+  if (iconPresses.size === 0) {
+    return false;
+  }
+  redrawsAfterPress.add(redraw);
+  return true;
+}
+
+function endIconPress(pointerId) {
+  if (!iconPresses.delete(pointerId)) {
+    return;
+  }
+  // The click arrives right after pointerup, before this timer fires.
+  window.setTimeout(() => {
+    if (iconPresses.size > 0) {
+      return;
+    }
+    const redraws = [...redrawsAfterPress];
+    redrawsAfterPress.clear();
+    for (const redraw of redraws) {
+      if (shellState.currentSummary) {
+        redraw(shellState.currentSummary);
+      }
+    }
+  }, 0);
+}
+
+function bindIconPressGuard() {
+  if (iconPressGuardBound) {
+    return;
+  }
+  iconPressGuardBound = true;
+  document.addEventListener("pointerdown", (event) => {
+    if (event.target.closest?.(ICON_PLACES)) {
+      iconPresses.add(event.pointerId);
+    }
+  }, true);
+  document.addEventListener("pointerup", (event) => {
+    endIconPress(event.pointerId);
+  }, true);
+  document.addEventListener("pointercancel", (event) => {
+    endIconPress(event.pointerId);
+  }, true);
+  window.addEventListener("blur", () => {
+    [...iconPresses].forEach(endIconPress);
+  });
+}
+
+let lastTaskbarSignature = "";
+
+function computeTaskbarSignature(summary) {
+  const pinnedIds = new Set(shellState.shellLayoutState.taskbar);
+  const phone = isPhone();
+  const notificationCounts = notificationCountsBySourceApp(summary);
+  const parts = [phone ? "p" : "d"];
+  for (const targetId of phone ? phoneDockIds(summary) : visibleTaskbarTargets(summary)) {
+    const app = targetById(summary, targetId);
+    if (!app) continue;
+    const openCount = browserWindowCount(app.target);
+    const badgeLabel = formatBadgeCount(notificationCounts.get(app.target) || 0);
+    parts.push(`${app.target}:${app.title}:${pinnedIds.has(targetId) ? 1 : 0}:${openCount}:${badgeLabel}`);
+  }
+  return parts.join("|");
+}
+
 export function renderTaskbar(summary) {
+  const populated = taskbarTargets.childElementCount > 0;
+  const signature = computeTaskbarSignature(summary);
+  if (populated && signature === lastTaskbarSignature) {
+    syncAssistantFaceAvailability(summary);
+    return;
+  }
+  if (populated && waitsForIconPress(renderTaskbar)) {
+    return;
+  }
   // Motion only between two populated docks (pin/unpin, running set). The
   // first population on load renders at its final width: easing from the
   // empty pill would slide the icons in from outside it.
-  const populated = taskbarTargets.childElementCount > 0;
   const slotsBefore = populated ? snapshotDockSlots() : null;
   const dockWidthBefore = populated ? measureDockPillWidth() : 0;
   syncAssistantFaceAvailability(summary);
   renderTaskbarEntries(summary);
+  lastTaskbarSignature = signature;
   easeDockPillWidth(dockWidthBefore);
   glideDockSlots(slotsBefore);
 }
@@ -2561,8 +2644,9 @@ export function renderInboxBadge(summary) {
     return;
   }
   const notifications = summary && summary.notifications ? summary.notifications : {};
-  const semanticCount =
-    Number(notifications.attention_count || 0) || Number(notifications.unread_count || 0);
+  const semanticCount = Number.isSafeInteger(notifications.pending_count)
+    ? notifications.pending_count
+    : (Number(notifications.attention_count || 0) || Number(notifications.unread_count || 0));
   const badgeCount = Math.max(0, semanticCount);
   const badgeLabel = formatBadgeCount(badgeCount);
   toolbarInboxCount.hidden = !badgeLabel;
@@ -2593,6 +2677,17 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
   ["community_presence_request", "Community presence request"],
 ]);
 const INBOX_REQUEST_TOAST_BODY = "A request waits for your answer in Inbox.";
+const ANSWERED_IN_NOTICE = new Set([
+  "wallet_approval_request",
+  "contact_request",
+  "room_access_request",
+  "service_access_request",
+  "capability_request",
+  "hosted_route_decision",
+  "external_http_request",
+]);
+let endNoticeQuestion = null;
+let noticeQuestionBusy = false;
 
 export function maybeShowInboxRequestToast(previousSummary, summary) {
   if (!previousSummary || !targetById(summary, "inbox")) {
@@ -2638,16 +2733,53 @@ function showHomeNotificationToast(entry) {
     lastHomeNotificationToastId = inboxRequestKey(entry);
     return;
   }
+  // Avoid popping an approval banner over an already-open Wallet or Inbox rail.
+  if (
+    entry?.kind === "wallet_approval_request"
+    && document.querySelector?.("#wallet-rail:not([hidden]), #inbox-rail:not([hidden])")
+  ) {
+    lastHomeNotificationToastId = inboxRequestKey(entry);
+    return;
+  }
   bindHomeNotificationToast();
   lastHomeNotificationToastId = inboxRequestKey(entry);
   homeNotificationTitle.textContent = INBOX_REQUEST_TOAST_TITLES.get(entry.kind);
   homeNotificationBody.textContent = INBOX_REQUEST_TOAST_BODY;
   homeNotificationAction.hidden = false;
   homeNotificationAction.textContent = "Review";
+  endNoticeQuestion?.();
+  endNoticeQuestion = null;
+  noticeQuestionBusy = false;
+  const answerHere = ANSWERED_IN_NOTICE.has(entry?.kind) && inboxRailAvailable() && Boolean(entry?.id);
+  homeNotificationToast.dataset.answers = answerHere ? "here" : "inbox";
+  if (answerHere) {
+    endNoticeQuestion = askInNotice(homeNotificationToast, String(entry.id), {
+      over: hideHomeNotificationToast,
+      failed: () => {
+        if (homeNotificationToast) {
+          homeNotificationToast.dataset.answers = "inbox";
+        }
+      },
+      busy: (isBusy) => {
+        noticeQuestionBusy = isBusy;
+        if (!isBusy) keepHomeNotificationToast();
+      },
+    });
+  }
   setOverlayOpen(homeNotificationToast, true);
   playUiSound("notification");
+  keepHomeNotificationToast();
+}
+
+function keepHomeNotificationToast() {
   window.clearTimeout(homeNotificationToastTimer);
-  homeNotificationToastTimer = window.setTimeout(hideHomeNotificationToast, HOME_NOTIFICATION_TOAST_MS);
+  homeNotificationToastTimer = window.setTimeout(() => {
+    if (noticeQuestionBusy || homeNotificationToast?.matches?.(":hover, :focus-within")) {
+      keepHomeNotificationToast();
+    } else {
+      hideHomeNotificationToast();
+    }
+  }, HOME_NOTIFICATION_TOAST_MS);
 }
 
 function bindHomeNotificationToast() {
@@ -2670,10 +2802,14 @@ function bindHomeNotificationToast() {
   homeNotificationDismiss.addEventListener("click", hideHomeNotificationToast);
 }
 
-function hideHomeNotificationToast() {
+export function hideHomeNotificationToast() {
   if (!homeNotificationToast) {
     return;
   }
+  endNoticeQuestion?.();
+  endNoticeQuestion = null;
+  noticeQuestionBusy = false;
+  delete homeNotificationToast.dataset.answers;
   window.clearTimeout(homeNotificationToastTimer);
   homeNotificationToast._overlayInvoker = null;
   setOverlayOpen(homeNotificationToast, false);
@@ -3026,6 +3162,7 @@ export function bindShellSurfaceDom(options = {}) {
     return;
   }
   shellSurfaceDomBound = true;
+  bindIconPressGuard();
   registerShellPopover("launcher", () => hideLauncher());
   registerShellPopover("context-menu", () => hideDesktopContextMenu());
   registerShellPopover("notification-toast", () => hideHomeNotificationToast());

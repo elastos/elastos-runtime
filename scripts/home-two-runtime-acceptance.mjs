@@ -487,13 +487,22 @@ async function completeRecoverySetup(side) {
   const downloadPromise = side.page.waitForEvent("download", { timeout: 45_000 });
   downloadPromise.catch(() => {});
   try {
-    const [systemFrame, download] = await Promise.all([
-      openAppWindow(side, "system"),
-      downloadPromise,
-    ]);
+    const systemFrame = await openAppWindow(side, "system");
     await systemFrame.locator('button[data-settings="security"].active').waitFor({
       state: "visible", timeout: 10_000,
     });
+    await systemFrame.locator("#recovery-password").waitFor({ state: "visible", timeout: 10_000 });
+    await systemFrame.waitForFunction(
+      () => !document.querySelector("#recovery-download")?.disabled
+        && document.activeElement?.id === "recovery-password",
+      null,
+      { timeout: 10_000 },
+    );
+    assertOk(downloads === 0, `${side.prefix}: opening System Security must not save a Recovery Kit automatically`, { download_count: downloads });
+    const [, download] = await Promise.all([
+      systemFrame.locator("#recovery-download").click(),
+      downloadPromise,
+    ]);
     const downloadTarget = recoveryDownloadPath(side);
     mkdirSync(join(side.fixture.dataRoot, "acceptance-recovery"), { recursive: true, mode: 0o700 });
     await download.saveAs(downloadTarget);

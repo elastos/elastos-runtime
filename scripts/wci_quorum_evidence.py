@@ -90,7 +90,10 @@ def retained_delivery(data_dir, cid, missing, holder_hash, signed_mint_hash, iss
     pending = json.loads(path.read_bytes())[missing['operation']]
     assert pending['cid'] == cid and pending['delivered'] is False
     ticket = base64.b64decode(pending['handoff'], validate=True)
-    fields = signed_contract(ticket, 'pool-mint-handoff', issuer, verify)
+    domain = ticket.partition(b'\0')[0]
+    assert re.fullmatch(rb'elastos\.protected-content\.pool-mint-handoff/v[12]', domain)
+    version = domain.rsplit(b'/', 1)[1].decode()
+    fields = signed_contract(ticket, 'pool-mint-handoff', issuer, verify, version)
     mint, fields = nested(fields)
     record, fields = nested(fields)
     provision, fields = nested(fields)
@@ -136,7 +139,10 @@ def check_mint_pool(record_path, signed_mint_hash, pool_fingerprint, issuer, ver
     saved = json.loads(record_path.read_bytes())
     mint = base64.b64decode(saved['mint_share_base64'], validate=True)
     assert hashlib.sha256(mint).hexdigest() == signed_mint_hash
-    fields = signed_contract(mint, 'pool-mint-share', issuer, verify, 'v2')
+    domain = mint.partition(b'\0')[0]
+    assert re.fullmatch(rb'elastos\.protected-content\.pool-mint-share/v[23]', domain)
+    version = domain.rsplit(b'/', 1)[1].decode()
+    fields = signed_contract(mint, 'pool-mint-share', issuer, verify, version)
     assert len(fields) >= 32 and 'sha256:' + hashlib.sha256(fields[:32]).hexdigest() == pool_fingerprint, (
         'Signed mint names a different custody pool')
 
@@ -255,10 +261,26 @@ def local_pins(data_dir, cids):
     return True
 
 
+def has_verified_audio(sample):
+    if sample.get('audio_muted'):
+        return False
+    if float(sample.get('audio_volume', 0) or 0) <= 0:
+        return False
+    decoded = int(sample.get('audio_decoded_bytes', 0) or 0)
+    peak = max(
+        float(sample.get('audio_max_peak', 0) or 0),
+        float(sample.get('audio_peak', 0) or 0),
+    )
+    if sample.get('audio_context_state') == 'running' and peak <= 0.001:
+        return False
+    return decoded > 0 or peak > 0.001
+
+
 def fresh_playback(play, mint, started_ms):
     assert play['same_mint'] == mint and HEX_ID.fullmatch(play['viewer_handle_sha256'])
     assert started_ms <= play['open_requested_at'] <= play['first_read_requested_at']
     assert play['presented_frames'] > 2 and play['successful_reads'] > 0
+    assert has_verified_audio(play), 'Playback proof missing genuine non-silent decoded audio'
 
 
 def failover_read(before, result, mint, handle, stopped_ms):
@@ -266,6 +288,13 @@ def failover_read(before, result, mint, handle, stopped_ms):
     assert before['viewer_handle_sha256'] == result['viewer_handle_sha256'] == handle
     assert result['after']['time'] > before['old_buffer_end'] and not result['after']['error']
     assert result['after']['presented_frames'] > before['presented_frames'] > 2
+    assert has_verified_audio(result['after']), 'Failover proof missing genuine non-silent decoded audio'
+    assert (
+        int(result['after'].get('audio_decoded_bytes', 0) or 0)
+        > int(before.get('audio_decoded_bytes', 0) or 0)
+        or float(result['after'].get('audio_peak', 0) or 0) > 0.001
+        or float(result['after'].get('audio_max_peak', 0) or 0) > 0.001
+    ), 'Failover proof did not advance decoded audio'
     matches = [row for row in result['fresh_successful_reads']
                if row['requested_at'] >= stopped_ms and row['app'] == 'elacity-player'
                and row['mint_id'] == mint and row['viewer_handle_sha256'] == handle

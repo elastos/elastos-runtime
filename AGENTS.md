@@ -62,6 +62,22 @@ finding, evidence and fix only after the fix is deployed.
 - Durable product instructions, licences, test fixtures and artifact provenance
   stay with their code or package. They do not carry a second work queue.
 
+### Architectural Compliance And Merge Criteria
+
+Every change must satisfy these rules before merge:
+
+- Keep one canonical path per operation, with Runtime owning authoritative state.
+- Any fallback that changes authority, privacy, execution model, or ownership
+  requires explicit review (and explicit user consent for privacy or network
+  boundaries).
+- Every compatibility exception must document its justification, scope, and
+  retirement condition in the code and PR description.
+- Add behavioral regression tests that fail when an enforced boundary breaks;
+  replace brittle source-text regex assertions with behavioral checks wherever
+  practical.
+- Keep `scripts/check-runtime-custody-boundary.py` and
+  `scripts/inbox-marketplace-property-tests.mjs` green in CI and local pre-push.
+
 ### Acceptance record
 
 The owning issue keeps one record, edited in place, with these six items:

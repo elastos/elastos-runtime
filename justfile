@@ -230,6 +230,7 @@ product-ui-browser:
     node scripts/assistant-convergence-browser-smoke.mjs
     node scripts/people-product-layout-smoke.mjs
     node scripts/inbox-product-layout-smoke.mjs
+    node scripts/run-node-tests.mjs scripts/inbox-viewer-return.test.mjs
     node scripts/archive-product-layout-smoke.mjs
     node scripts/creator-dialog-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
@@ -269,6 +270,7 @@ verify-release:
 # Validate capsule metadata, component profiles and signed catalog bindings.
 product-data:
     node scripts/check-product-data.mjs
+    node scripts/check-ux-guardrails.mjs
 
 # Verify the checked-in ElastOS Bus contract and real Component fixture
 bus-conformance:

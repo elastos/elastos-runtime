@@ -1029,11 +1029,13 @@ async fn runtime_custody_viewer_open_replays_exact_active_session_without_provid
         .keys()
         .map(String::as_str)
         .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(open["display_title"], "protected-video.mp4");
     assert_eq!(
         open_keys,
         std::collections::BTreeSet::from([
             "codecs",
             "content_kind",
+            "display_title",
             "expires_at",
             "has_init_segment",
             "mime_type",
@@ -1272,6 +1274,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1300,6 +1303,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -1323,6 +1327,7 @@ async fn runtime_custody_viewer_read_close_and_replay_settle_exactly() {
         Some("grant:alpha"),
         Some(1),
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -1517,6 +1522,7 @@ async fn runtime_custody_viewer_open_read_and_close_reject_wrong_principal_witho
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .expect_err("expected wrong-principal read rejection");
@@ -2111,12 +2117,14 @@ async fn runtime_custody_viewer_expiry_reconciles_exact_cleanup_before_read() {
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("Runtime custody viewer session is unavailable"));
+    assert!(
+        super::super::RuntimeCustodyPoolSessionRenewalRequired::is(&err),
+        "expired active local viewer session must request renewal after cleanup: {err:#}"
+    );
     assert_eq!(close_provider.requests().await.len(), 1);
     assert_exact_runtime_decrypt_invocation(
         &close_provider.requests().await[0],
@@ -2288,6 +2296,7 @@ async fn runtime_custody_viewer_read_and_close_reject_substituted_session_withou
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -2377,6 +2386,7 @@ async fn runtime_custody_viewer_read_and_close_reject_malformed_binding_without_
         Some("grant:alpha"),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -3739,6 +3749,7 @@ async fn object_mid_file_decrypt_failure_preserves_the_persisted_cursor() {
         Some("grant:object-mid-file"),
         None,
         Some(5),
+        false,
     )
     .await
     .unwrap_err();
@@ -3939,13 +3950,16 @@ async fn dash_open_replays_an_active_session_with_the_v2_answer_and_no_provider_
     .unwrap();
     assert_eq!(
         open,
-        super::super::runtime_custody_viewer_media_dash_public_response(
-            &viewer.harness.components.head,
-            viewer.mint_id(),
-            viewer.session.viewer_session_handle(),
-            viewer.session.expires_at(),
+        super::super::with_viewer_display_title(
+            super::super::runtime_custody_viewer_media_dash_public_response(
+                &viewer.harness.components.head,
+                viewer.mint_id(),
+                viewer.session.viewer_session_handle(),
+                viewer.session.expires_at(),
+            )
+            .unwrap(),
+            "protected-video.mp4",
         )
-        .unwrap()
     );
     assert_eq!(open["schema"], "elastos.library.runtime-custody-viewer/v2");
     assert!(viewer
@@ -4358,10 +4372,25 @@ fn every_viewer_reply_matches_the_shared_viewer_contract() {
     let built = [
         ("open", "object", open(&object)),
         ("open", "object from the pool", pool_open(&object)),
+        (
+            "open",
+            "object with display title",
+            super::super::with_viewer_display_title(open(&object), "Field Notes"),
+        ),
         ("open", "media v1", open(&media)),
         ("open", "media v1 from the pool", pool_open(&media)),
+        (
+            "open",
+            "media v1 with display title",
+            super::super::with_viewer_display_title(open(&media), "Harbor Session"),
+        ),
         ("open", "dash v2", open(&dash)),
         ("open", "dash v2 from the pool", pool_open(&dash)),
+        (
+            "open",
+            "dash v2 with display title",
+            super::super::with_viewer_display_title(open(&dash), "Sundown on the Sound"),
+        ),
         (
             "part",
             "object chunk",
@@ -4406,6 +4435,29 @@ fn every_viewer_reply_matches_the_shared_viewer_contract() {
             "{section} {name}: Runtime and the viewer contract differ"
         );
     }
+}
+
+#[test]
+fn viewer_display_title_sanitizes_control_chars_whitespace_and_length() {
+    assert_eq!(
+        super::super::sanitize_viewer_display_title("  Harbor\u{0000}\n Session \u{0085} "),
+        Some("Harbor Session".to_string())
+    );
+    assert_eq!(
+        super::super::sanitize_viewer_display_title(" \t\r\n "),
+        None
+    );
+    let long_title = "é".repeat(150);
+    let sanitized = super::super::sanitize_viewer_display_title(&long_title).unwrap();
+    assert_eq!(sanitized.chars().count(), 120);
+    let base = json!({ "schema": "elastos.library.runtime-custody-viewer/v1" });
+    assert!(super::super::with_viewer_display_title(base.clone(), "   ")
+        .get("display_title")
+        .is_none());
+    assert_eq!(
+        super::super::with_viewer_display_title(base, "Field Notes")["display_title"],
+        "Field Notes"
+    );
 }
 
 /// A pending open is kept for the approval window, but the Wallet request it
