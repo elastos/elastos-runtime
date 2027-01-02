@@ -1836,14 +1836,16 @@ async fn unraised_resale_and_withdraw_prepare_failures_retire_attempt_without_lo
     );
 
     // 3) Unraised cancel and withdraw prepare failures retire cleanly and allow retry.
-    let mut state_b = EarningsResaleChainState::default();
-    state_b.approved_for_all = true;
-    state_b.active_listing = Some(json!({
-        "quantity": "0x1",
-        "price": "0x5b8d80",
-        "pay_token": USDC,
-    }));
-    state_b.fail_prepare = true;
+    let state_b = EarningsResaleChainState {
+        approved_for_all: true,
+        active_listing: Some(json!({
+            "quantity": "0x1",
+            "price": "0x5b8d80",
+            "pay_token": USDC,
+        })),
+        fail_prepare: true,
+        ..Default::default()
+    };
     let env_b = EarningsResaleEnv::new(true, state_b).await;
 
     let (cancel_fail_status, cancel_fail) = env_b
