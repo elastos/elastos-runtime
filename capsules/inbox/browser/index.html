@@ -571,7 +571,7 @@
       overflow: hidden;
     }
 
-    @media (max-width: 900px) and (min-height: 260px) {
+    @media (max-width: 900px) {
       html[data-inbox-presentation="window"] .shell {
         grid-template-columns: 1fr;
         grid-template-rows: auto minmax(0, 1fr);
@@ -599,16 +599,6 @@
         min-width: 0;
         overflow: hidden;
         border-radius: 8px;
-      }
-    }
-
-    @media (max-height: 259px) {
-      html[data-inbox-presentation="window"] .shell {
-        grid-template-columns: 1fr;
-      }
-
-      html[data-inbox-presentation="window"] .sidebar {
-        display: none;
       }
     }
 
@@ -662,7 +652,8 @@
       }
 
       .summary-stack {
-        grid-template-columns: 1fr;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
       }
     }
 

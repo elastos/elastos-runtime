@@ -219,7 +219,8 @@ textarea {
   color: var(--ink);
 }
 
-.stepper-item.done:not(.active) .stepper-num {
+.stepper-item.done:not(.active) .stepper-num,
+.stepper-item.done[data-step-target="step-done"] .stepper-num {
   background: var(--good);
   border-color: var(--good);
   color: #0b1116;

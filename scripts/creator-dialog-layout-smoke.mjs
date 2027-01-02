@@ -527,6 +527,8 @@ async function run() {
     assert.equal(await frame.locator("#step-publish").isVisible(), false);
     assert.equal(await frame.locator("#progress-steps li.done:not([hidden])").count(), 5);
     assert.equal(await frame.locator('[data-stage="public_metadata"]').isVisible(), false);
+    assert.equal(await frame.locator(".listing-uri-details").evaluate((el) => el.open), false);
+    await frame.locator(".listing-uri-details > summary").click();
     assert.equal(await frame.locator("#listing-uri-text").innerText(), listing_uri);
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: PHONE_VIEWPORT.height });

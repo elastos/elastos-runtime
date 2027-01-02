@@ -5013,7 +5013,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (typeof currentOfferListing !== "undefined" && typeof refreshOfferSheetItem === "function"
           && currentOfferListing && String(currentOfferListing.item?.chainNamespace || "").toLowerCase() === chainNamespace.toLowerCase()) {
-        void refreshOfferSheetItem(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, {});
+        void refreshOfferSheetItem(currentOfferListing.item.ledger, currentOfferListing.item.tokenId, { silent: true });
       }
       for (const [other, pending] of [...pendingOfferBuys.entries()]) {
         if (pending.body?.item?.chain_namespace === chainNamespace && pending.subject !== next && !pending.paused) {
@@ -5670,11 +5670,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (outcome.adoption === "custody_elsewhere") {
           markListingCustodyUnresolved(listing);
         }
+        if (offerSheetShowingItem(listing.item) && currentOfferListing) {
+          currentOfferListing.accessState = "purchased";
+          currentOfferListing.offers = [];
+          if (outcome.adoption === "foreign") {
+            currentOfferListing.asset = { ...currentOfferListing.asset, readability: "foreign" };
+          }
+          if (outcome.adoption === "custody_elsewhere") {
+            currentOfferListing.custodyRoute = "unresolved";
+          }
+          renderOfferSheetIfShowing(listing.item);
+        }
         showToast(offerCompletionMessage(outcome.adoption), false);
         await Promise.all([loadMediaData(), state.catalogLoaded ? loadCatalogItems() : Promise.resolve()]);
-        if (typeof refreshOfferSheetItem === "function" && offerSheetShowingItem(listing.item)) {
-          await refreshOfferSheetItem(listing.item.ledger, listing.item.tokenId, {});
-        }
         render();
         return;
       }
@@ -5954,6 +5962,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return row.item;
     }
     const key = catalogLedgerKey({ ledger, tokenId });
+    if (typeof currentOfferListing !== "undefined" && currentOfferListing?.item && catalogLedgerKey(currentOfferListing.item) === key) {
+      return currentOfferListing.item;
+    }
     if (catalogListingLoading.has(key)) {
       return null;
     }
@@ -6079,7 +6090,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     resolveDetailReturnFocus(returnTarget)?.focus?.({ preventScroll: true });
   }
 
-  async function refreshOfferSheetItem(ledger, tokenId, { triggerAction = "", triggerButton = null } = {}) {
+  async function refreshOfferSheetItem(ledger, tokenId, { triggerAction = "", triggerButton = null, silent = false } = {}) {
     const key = catalogLedgerKey({ ledger, tokenId });
     if (catalogListingLoading.has(key)) {
       return;
@@ -6096,7 +6107,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     try {
       const result = await readMarketListing({ item: { ledger, token_id: tokenId } }, actionId);
       if (result.legacy) {
-        showToast("That item could not be loaded.", true);
+        if (!silent) showToast("That item could not be loaded.", true);
         return;
       }
       if (result.listing.accessUnknown) {
@@ -6113,7 +6124,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       }
       if (!offerSheetOwnershipCopy(result.listing.accessState) && !result.listing.offers.length) {
         result.listing.checkAvailability = true;
-        showToast("No copies are currently listed.", false);
+        if (!silent) showToast("No copies are currently listed.", false);
       }
       if (currentOfferListing?.manageResale) result.listing.manageResale = true;
       renderOfferSheetContent(result.listing, {});
@@ -6125,7 +6136,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (error?.code === "unbound") {
           setCardOverride(row || { ledger, tokenId }, "not_for_sale");
         }
-        showToast(publicError(error.message, "That item could not be loaded."), true);
+        if (!silent) showToast(publicError(error.message, "That item could not be loaded."), true);
       }
       if (triggerButton?.isConnected) {
         triggerButton.removeAttribute("aria-busy");

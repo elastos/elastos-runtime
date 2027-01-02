@@ -618,16 +618,19 @@ async function runInboxHomeChromeSmoke() {
 
   // Inbox can only sign with a built-in wallet after a passkey, so Approve
   // appears only on a request the server marks as passkey-approvable. An
-  // external wallet (MetaMask) request goes to Wallet instead.
+  // external wallet (MetaMask) request goes to Wallet instead. Ordinary titles
+  // and prices (e.g. 404, 500) stay visible and approvable; an empty body falls
+  // back to Review in Wallet.
   for (const [passkeyApproval, expected, body = "Open protected content."] of [
     [undefined, ["Review in Wallet", "Reject"]],
     [true, ["Approve", "Review in Wallet", "Reject"]],
-    [true, ["Review in Wallet", "Reject"], 'List 1 copy of "Projection 404" at 6 USDC.'],
-    [true, ["Review in Wallet", "Reject"], "Withdraw 500 USDC."],
+    [true, ["Approve", "Review in Wallet", "Reject"], 'List 1 copy of "Projection 404" at 6 USDC.'],
+    [true, ["Approve", "Review in Wallet", "Reject"], "Withdraw 500 USDC."],
+    [true, ["Review in Wallet", "Reject"], ""],
   ]) {
     context.fetch = async () => jsonResponse({ notifications: { entries: [{
       id: "entry-wallet-approval", kind: "wallet_approval_request", title: "Wallet approval request",
-      body: `Marketplace requests wallet approval for ${body}`, severity: "attention", read: false,
+      body: body ? `Marketplace requests wallet approval for ${body}` : "", severity: "attention", read: false,
       action_ref: { action_id: "wallet-approve-request:wallet-request-2" },
       ...(passkeyApproval === undefined ? {} : { passkey_approval: passkeyApproval }),
     }] } });

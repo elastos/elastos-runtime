@@ -295,26 +295,74 @@ async function run() {
     assert(secondSelection.detailTitle === inboxSummary().notifications.entries[1].title, "row selection must drive the detail panel", secondSelection);
 
     await page.setViewportSize({ width: 820, height: 760 });
-    const compact = await page.evaluate(() => ({
-      splitColumns: getComputedStyle(document.getElementById("entry-split")).gridTemplateColumns,
-      sidebarHidden: getComputedStyle(document.querySelector(".sidebar")).display === "none",
-      detailHidden: getComputedStyle(document.getElementById("entry-detail")).display === "none",
-    }));
-    assert(compact.sidebarHidden, "compact window must hide the sidebar filter column", compact);
+    const compact = await page.evaluate(() => {
+      const box = (node) => {
+        const rect = node.getBoundingClientRect();
+        return {
+          top: Math.round(rect.top),
+          bottom: Math.round(rect.bottom),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+      };
+      const sidebar = document.querySelector(".sidebar");
+      const split = document.getElementById("entry-split");
+      return {
+        splitColumns: getComputedStyle(split).gridTemplateColumns,
+        splitTop: Math.round(split.getBoundingClientRect().top),
+        sidebarDisplay: getComputedStyle(sidebar).display,
+        segments: [...document.querySelectorAll(".summary-card[data-filter]")].map(box),
+        detailHidden: getComputedStyle(document.getElementById("entry-detail")).display === "none",
+      };
+    });
+    assert(compact.sidebarDisplay !== "none", "compact window must show the filter bar", compact);
+    assert(
+      compact.segments.length === 4 &&
+        compact.segments.every((segment) =>
+          segment.width > 0 &&
+          segment.height > 0 &&
+          segment.top === compact.segments[0].top &&
+          segment.bottom <= compact.splitTop),
+      "compact window must show all 4 filters in one unclipped row above the split",
+      compact,
+    );
     assert(compact.splitColumns.split(" ").length >= 2, "compact window must keep list/detail visible", compact);
     assert(!compact.detailHidden, "compact window must keep the detail panel visible", compact);
     await noHorizontalOverflow(page, "compact");
 
     await page.setViewportSize({ width: 520, height: 900 });
     const mobile = await page.evaluate(() => {
+      const box = (node) => {
+        const rect = node.getBoundingClientRect();
+        return {
+          top: Math.round(rect.top),
+          bottom: Math.round(rect.bottom),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+      };
+      const sidebar = document.querySelector(".sidebar");
       const rows = document.getElementById("entry-rows").getBoundingClientRect();
       const detail = document.getElementById("entry-detail").getBoundingClientRect();
       return {
+        sidebarDisplay: getComputedStyle(sidebar).display,
+        segments: [...document.querySelectorAll(".summary-card[data-filter]")].map(box),
         splitColumns: getComputedStyle(document.getElementById("entry-split")).gridTemplateColumns,
-        rowsTop: rows.top,
-        detailTop: detail.top,
+        rowsTop: Math.round(rows.top),
+        detailTop: Math.round(detail.top),
       };
     });
+    assert(mobile.sidebarDisplay !== "none", "mobile must show the filter bar", mobile);
+    assert(
+      mobile.segments.length === 4 &&
+        mobile.segments.every((segment) => segment.width > 0 && segment.height > 0) &&
+        mobile.segments[0].top === mobile.segments[1].top &&
+        mobile.segments[2].top > mobile.segments[0].top &&
+        mobile.segments[2].top === mobile.segments[3].top &&
+        mobile.segments[3].bottom <= mobile.rowsTop,
+      "mobile must arrange the 4 filters in a 2x2 grid above the list",
+      mobile,
+    );
     assert(mobile.splitColumns === "520px" || mobile.splitColumns.split(" ").length === 1, "mobile must stack the list/detail split", mobile);
     assert(mobile.detailTop > mobile.rowsTop, "mobile detail must sit below the list", mobile);
     await noHorizontalOverflow(page, "mobile");

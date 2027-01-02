@@ -110,7 +110,10 @@ export function shopActionMarkup(shop, formatPrice) {
   const money = plan && typeof formatPrice === "function"
     ? formatPrice({ price: plan.price, payToken: plan.payToken })
     : null;
-  const price = money ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}` : "";
+  const duration = formatPlanDuration(plan?.duration);
+  const price = money
+    ? ` · ${money.value}${money.unit ? ` ${money.unit}` : ""}${duration ? ` ${duration}` : ""}`
+    : "";
   return `<button class="store-pill" type="button" data-action="subscribe-channel" data-shop="${escapeAttr(shop.address)}" title="See this channel's plans">Subscribe${escapeHtml(price)}</button>`;
 }
 

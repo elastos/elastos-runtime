@@ -4240,9 +4240,11 @@ async function run() {
       { adoptedToast },
     );
     assert(
-      !(await frame.locator("#detail-modal").evaluate((node) => node.classList.contains("active"))),
-      "A completed purchase must close the sheet that was showing it",
+      await frame.locator('#detail-modal.active [data-action="open-catalog-item"]').count() === 1
+        && await frame.locator('#detail-modal.active [data-action="buy-offer"]').count() === 0,
+      "A completed purchase must keep the sheet open with a primary Open button and no remaining Buy buttons",
     );
+    await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
 
     // Readability is advisory (shared-context.md D8): a foreign asset still
     // opens the same sheet, and says only where it opens.
@@ -4373,6 +4375,7 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerA);
     await waitForToast("Bought. It opens on ela.city.");
+    await closeSheet();
 
     // `ipfs://<cid>/<file>` is the folder's link with a file named inside
     // it: the page asks for the folder (UI-M16).
@@ -4473,6 +4476,7 @@ async function run() {
     await frame.locator("#detail-modal.active .offer-list").waitFor();
     await pressBuy(marketSellerUnknownOk);
     await waitForToast("Bought. The item is in your Library.");
+    await closeSheet();
 
     // The scenario item: one seller per typed refusal.
     await pasteLink(marketScenarioLink);
@@ -4576,6 +4580,7 @@ async function run() {
     // Bought, and adoption still pending (UI-I2, R45): the toast names the
     // control that finishes it rather than promising it arrives by itself.
     await waitForToast(pendingAdoptionToast);
+    await closeSheet();
 
     // R44: after a reload the page learns of a recorded purchase only from
     // `attempt_in_progress`, and that purchase's seller may no longer list
@@ -4688,6 +4693,7 @@ async function run() {
       goneContinueRequest,
     );
     await waitForToast(pendingAdoptionToast);
+    await closeSheet();
 
     // A purchase in progress through the other path names no seller: the
     // sheet says so as a whole, and holds every Buy.

@@ -2885,10 +2885,9 @@ function phoneTouchMenuFailures(run) {
 }
 
 // Closed event stream on a portrait phone: the host keeps reconnecting and
-// refreshing its summary, and each refresh rebuilds the Dock. A finger holds a
-// Dock tile while the next refresh lands; the redraw must come before the
-// long-press fires, and the release must open that app's menu and launch
-// nothing.
+// refreshing its summary while a finger holds a Dock tile. The icon press
+// guard must keep the pressed tile connected through the refresh, and the
+// release must open that app's menu without launching it.
 const CLOSED_STREAM_REFRESH_TIMEOUT_MS = 10_000;
 const CLOSED_STREAM_PROFILE = PROFILES.find((profile) => profile.id === "phone-portrait");
 
@@ -2914,7 +2913,11 @@ async function runClosedStream(browser, engineId, origin) {
       "the next reconnect's summary refresh");
     const startedAt = Date.now();
     const target = await pressApp(frame, ".taskbar-item[data-target]");
+    const repliesBeforeRelease = fixture.summaryReplies;
     releaseHeldSummaries();
+    await waitFor(() => fixture.summaryReplies > repliesBeforeRelease, CLOSED_STREAM_REFRESH_TIMEOUT_MS,
+      "the reconnect's summary refresh to land during the Dock hold");
+    const summaryRepliesDuringHold = fixture.summaryReplies - repliesBeforeRelease;
     await sleep(Math.max(0, LONG_PRESS_HOLD_MS - (Date.now() - startedAt)));
     const tileRemovedAfterMs = await frame.evaluate(() => window.__smokeTileRemovedAfterMs);
     await frame.evaluate(() => window.__smokeReleaseLongPress());
@@ -2932,7 +2935,16 @@ async function runClosedStream(browser, engineId, origin) {
     await screenshot(page, dir, "closed-stream-dock-hold");
     const windowsAfter = await frame.locator(".window").count();
     await pressEscape(frame);
-    return { engine: engineId, target, expectedTitle, tileRemovedAfterMs, menu, windowsBefore, windowsAfter };
+    return {
+      engine: engineId,
+      target,
+      expectedTitle,
+      summaryRepliesDuringHold,
+      tileRemovedAfterMs,
+      menu,
+      windowsBefore,
+      windowsAfter,
+    };
   } finally {
     fixture.closeEventStream = false;
     releaseHeldSummaries();
@@ -2942,15 +2954,18 @@ async function runClosedStream(browser, engineId, origin) {
 
 function closedStreamFailures(run) {
   const label = `${run.engine}/phone-portrait/closed-stream`;
-  if (run.tileRemovedAfterMs === null || run.tileRemovedAfterMs >= LONG_PRESS_MS) {
-    return [`${label}: the reconnect's summary refresh must redraw the Dock under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
-  }
   const failures = [];
+  if (run.summaryRepliesDuringHold < 1) {
+    failures.push(`${label}: the reconnect's summary refresh must land during the Dock hold. Got ${JSON.stringify(run)}`);
+  }
+  if (run.tileRemovedAfterMs !== null) {
+    failures.push(`${label}: the Dock press guard must keep the held tile connected during a summary refresh. Got ${JSON.stringify(run)}`);
+  }
   if (!run.menu.open || !run.menu.sheet || run.menu.title !== run.expectedTitle) {
-    failures.push(`${label}: a long-press held through a Dock redraw must open the held app's menu. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: a long-press held through a summary refresh must open the held app's menu. Got ${JSON.stringify(run)}`);
   }
   if (run.windowsAfter !== run.windowsBefore) {
-    failures.push(`${label}: the release after a long-press held through a Dock redraw must not launch the app. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: the release after a long-press held through a summary refresh must not launch the app. Got ${JSON.stringify(run)}`);
   }
   return failures;
 }

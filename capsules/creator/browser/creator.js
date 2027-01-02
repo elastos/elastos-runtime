@@ -3612,21 +3612,24 @@ function bootCreatorApp() {
   function validateStepChoose() {
     if (isPaidMethod()) {
       const priceRaw = String(els.priceInput?.value || "").trim();
-      if (priceRaw) {
+      if (priceRaw && !/^\d+\.$/.test(priceRaw)) {
         const token = selectedPayToken();
         if (!token) {
-          setActiveStep("step-choose");
-          setStatus("Choose a payment currency before continuing.", "err");
-          els.currency?.focus();
-          return false;
-        }
-        try {
-          scaleAmountToBaseUnits(priceRaw, token.decimals, token.symbol);
-        } catch (err) {
-          setActiveStep("step-choose");
-          setStatus(err?.message || "Enter a valid price before continuing.", "err");
-          els.priceInput?.focus();
-          return false;
+          if (offeredPayTokens.length > 0) {
+            setActiveStep("step-choose");
+            setStatus("Choose a payment currency before continuing.", "err");
+            els.currency?.focus();
+            return false;
+          }
+        } else {
+          try {
+            scaleAmountToBaseUnits(priceRaw, token.decimals, token.symbol);
+          } catch (err) {
+            setActiveStep("step-choose");
+            setStatus(err?.message || "Enter a valid price before continuing.", "err");
+            els.priceInput?.focus();
+            return false;
+          }
         }
       }
       const copiesRaw = String(els.copiesInput?.value || "").trim();
