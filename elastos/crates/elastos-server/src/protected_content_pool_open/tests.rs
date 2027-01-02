@@ -51,7 +51,6 @@ const RUNTIME_SOURCE: &str = concat!(
     include_str!("../protected_content_runtime/viewer_lifecycle.rs"),
 );
 const SERVER_INFRA_SOURCE: &str = include_str!("../server_infra.rs");
-const LIBRARY_SOURCE: &str = include_str!("../library.rs");
 /// The chain the fixture policy names.
 const POLICY_CHAIN: u64 = 11155111;
 
@@ -2301,7 +2300,10 @@ async fn rights_expiry_answers_renewal_required_once_and_the_open_prompts_once()
     // pcr maps the end to the typed code the Player and Reader read.
     let read = fn_body(RUNTIME_SOURCE, "read_runtime_custody_pool_part");
     assert!(read.contains("RuntimeCustodyPoolSessionRenewalRequired::error()"));
-    assert!(LIBRARY_SOURCE.contains("RuntimeCustodyPoolSessionRenewalRequired::is(error)"));
+    let renewal = crate::library::provider_error_from_for_test(
+        &crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::error(),
+    );
+    assert_eq!(renewal["code"], POOL_SESSION_RENEWAL_REQUIRED);
     assert_eq!(
         POOL_SESSION_RENEWAL_REQUIRED,
         "pool_session_renewal_required"

@@ -45,8 +45,9 @@ fn audit_j3_f10_a_dropped_pool_read_answers_the_typed_transient_code() {
         .find("async fn read_runtime_custody_pool_part(")
         .unwrap();
     assert!(read[start..].contains("return Err(RuntimeCustodyPoolReadUnavailable::error())"));
-    assert!(
-        include_str!("../../library.rs").contains("RuntimeCustodyPoolReadUnavailable::is(error)")
+    assert_eq!(
+        crate::library::provider_error_from_for_test(&error)["code"],
+        RuntimeCustodyPoolReadUnavailable::CODE
     );
 }
 
